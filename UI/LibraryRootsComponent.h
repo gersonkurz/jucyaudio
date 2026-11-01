@@ -153,6 +153,20 @@ namespace jucyaudio
             void relocateSelectedRoot();
             void removeSelectedRoots();
             void scanSelectedRoots();
+
+            /// @brief Takes a backup before a scan, when the user asked for one (#69). Shows why and returns false
+            ///        when it did not succeed, so the scan is not started.
+            bool backUpBeforeScan();
+
+            /// @brief The database file the backup copies: the library's own. A member only so the self test can
+            ///        point it at a file that is not there, to see a failed backup stop the scan.
+            std::filesystem::path m_backupSource;
+
+            /// @brief Tells the user a scan was not started, and why. An alert in the app; the self test replaces it,
+            ///        so that a refusal it provokes on purpose does not leave a message box on the screen.
+            std::function<void(const juce::String &)> m_reportScanNotStarted;
+
+            friend struct LibraryRootsTestAccess;
             void loadRoots();
 
             database::ITrackDatabase &m_db;
@@ -166,6 +180,7 @@ namespace jucyaudio
             juce::TextButton m_removeRootButton;
             juce::ToggleButton m_forceRescanCheckbox;
             juce::ToggleButton m_removeMissingFilesToggle;
+            juce::ToggleButton m_backupFirstToggle; // #69
             juce::TableListBox m_rootFoldersTable;
             juce::TextButton m_scanButton;
             juce::TextButton m_refreshStatusButton;

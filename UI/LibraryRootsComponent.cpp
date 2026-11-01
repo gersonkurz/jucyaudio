@@ -1,4 +1,7 @@
 #include <Database/BackgroundService.h>
+#include <Database/DatabaseBackupManager.h>
+#include <Database/TrackLibrary.h>
+#include <UI/Settings.h>
 #include <Database/Includes/IAlbumManager.h>
 #include <Database/Sqlite/SqliteFolderDatabase.h>
 #include <UI/CustomColourIds.h>
@@ -59,6 +62,23 @@ namespace jucyaudio
                 "If checked, any audio files that are in the database but not found on disk during this scan will be permanently deleted from the library.");
             addAndMakeVisible(m_removeMissingFilesToggle);
 
+            // #69. Removing missing files deletes rows, so asking for that ticks this too; it can still be unticked.
+            m_backupFirstToggle.setButtonText("Back Up Database First");
+            m_backupFirstToggle.setTooltip("If checked, a copy of the database is taken before the scan starts, and the scan does not start if the copy fails.");
+            addAndMakeVisible(m_backupFirstToggle);
+            m_removeMissingFilesToggle.onClick = [this]
+            {
+                if (m_removeMissingFilesToggle.getToggleState())
+                {
+                    m_backupFirstToggle.setToggleState(true, juce::dontSendNotification);
+                }
+            };
+            m_backupSource = database::theTrackLibrary.getDatabaseFilePath();
+            m_reportScanNotStarted = [](const juce::String &message)
+            {
+                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Scan Not Started", message);
+            };
+
             addAndMakeVisible(m_rootFoldersTable);
             m_rootFoldersTable.setHeaderHeight(25);
             m_rootFoldersTable.getHeader().setSortColumnId(RootFolderTableColumns::Path, true);
@@ -107,7 +127,8 @@ namespace jucyaudio
             m_titleLabel.setBounds(area.removeFromTop(30));
             area.removeFromTop(10);
 
-            juce::Rectangle<int> bottomPanel = area.removeFromBottom(40);
+            // Tall enough for three checkbox rows at a readable 20 px each (#69); the buttons keep their 30 px.
+            juce::Rectangle<int> bottomPanel = area.removeFromBottom(60);
             juce::Rectangle<int> leftPanel = area.removeFromLeft(150);
             area.removeFromLeft(10);
             m_rootFoldersTable.setBounds(area);
@@ -123,20 +144,45 @@ namespace jucyaudio
             // Create a panel on the left side of the bottom bar for our toggles.
             juce::Rectangle<int> togglesPanel = bottomPanel.removeFromLeft(180);
 
-            // Split that panel into two vertical halves for the toggles.
-            m_forceRescanCheckbox.setBounds(togglesPanel.removeFromTop(togglesPanel.getHeight() / 2));
-            m_removeMissingFilesToggle.setBounds(togglesPanel); // Takes the remaining half
+            // Split that panel into three rows for the toggles.
+            const int toggleHeight = togglesPanel.getHeight() / 3;
+            m_forceRescanCheckbox.setBounds(togglesPanel.removeFromTop(toggleHeight));
+            m_removeMissingFilesToggle.setBounds(togglesPanel.removeFromTop(toggleHeight));
+            m_backupFirstToggle.setBounds(togglesPanel); // Takes the remaining third
             // --- END MODIFIED SECTION ---
 
-            m_scanButton.setBounds(bottomPanel.removeFromRight(150).reduced(0, 5));
+            m_scanButton.setBounds(bottomPanel.removeFromRight(150).reduced(0, 15));
             bottomPanel.removeFromRight(5);
-            m_refreshStatusButton.setBounds(bottomPanel.removeFromRight(120).reduced(0, 5));
+            m_refreshStatusButton.setBounds(bottomPanel.removeFromRight(120).reduced(0, 15));
         }
         
         void LibraryRootsComponent::parentHierarchyChanged()
         {
             m_forceRescanCheckbox.setLookAndFeel(CheckboxLookAndFeel::getInstance());
             m_removeMissingFilesToggle.setLookAndFeel(CheckboxLookAndFeel::getInstance());
+            m_backupFirstToggle.setLookAndFeel(CheckboxLookAndFeel::getInstance());
+        }
+
+        bool LibraryRootsComponent::backUpBeforeScan()
+        {
+            // Forced, because the schedule is beside the point: the user asked for a copy now. Pruning off, as the
+            // backfill and duration-repair commands do: a snapshot taken before a destructive operation must not be
+            // what pushes an older one out.
+            database::DatabaseBackupManager backupManager;
+            const auto backup = backupManager.performBackupCheck(config::theSettings, m_backupSource, false, true, true);
+            if (!backup.succeeded)
+            {
+                const auto reason = backup.errorMessage.empty() ? std::string{"No reason was reported."} : backup.errorMessage;
+                spdlog::error("Scan not started: the backup asked for first did not succeed. {}", reason);
+                m_reportScanNotStarted("The database could not be backed up, so the scan was not started.\n\n" + juce::String{reason});
+                return false;
+            }
+            spdlog::info("Backed up the database to {} before the scan.", pathToString(backup.backupFile));
+            if (!backup.warningMessage.empty())
+            {
+                spdlog::warn("{}", backup.warningMessage);
+            }
+            return true;
         }
 
         void LibraryRootsComponent::buttonClicked(juce::Button *button)
@@ -442,6 +488,12 @@ namespace jucyaudio
                         }
                     });
             };
+
+            // Before the scan, on this thread: a failed backup must stop it from starting at all.
+            if (m_backupFirstToggle.getToggleState() && !backUpBeforeScan())
+            {
+                return;
+            }
 
             const bool force = m_forceRescanCheckbox.getToggleState();
             const bool shouldRemove = m_removeMissingFilesToggle.getToggleState();

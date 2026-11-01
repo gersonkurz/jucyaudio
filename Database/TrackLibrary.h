@@ -51,6 +51,12 @@ namespace jucyaudio
                 return m_isInitialised;
             }
 
+            /// @brief The database file initialise() was given; empty before that. For a backup taken from the UI.
+            const std::filesystem::path &getDatabaseFilePath() const
+            {
+                return m_databaseFilePath;
+            }
+
             // --- Scanning API exposed by TrackLibrary ---
             /// @param scannedRoots If given, receives the roots that were actually walked - see
             ///        TrackScanner::scan, which states the two conditions on it: pass it empty, and
@@ -219,6 +225,7 @@ namespace jucyaudio
         private:
             TrackScanner *m_scanner{nullptr};
             bool m_isInitialised{false};
+            std::filesystem::path m_databaseFilePath;
             mutable std::string m_lastErrorMessage; // For getLastError()
 
             // Cache for track online status (trackId -> isOnline)

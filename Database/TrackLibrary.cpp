@@ -46,6 +46,7 @@ namespace jucyaudio
 
             spdlog::info("Initialising TrackLibrary with database: {}",
                          databaseFilePath.string());
+            m_databaseFilePath = databaseFilePath;
 
             DbResult connectResult = m_builtinDatabase.connect(databaseFilePath);
             if (!connectResult.isOk())

@@ -196,6 +196,39 @@ namespace jucyaudio
     {
         extern std::string g_strConfigFilename;
 
+        /// @brief The scan dialog's backup checkbox and what it drives, for the #69 checks.
+        struct LibraryRootsTestAccess
+        {
+            static juce::ToggleButton &backupFirst(LibraryRootsComponent &roots)
+            {
+                return roots.m_backupFirstToggle;
+            }
+            static juce::ToggleButton &removeMissing(LibraryRootsComponent &roots)
+            {
+                return roots.m_removeMissingFilesToggle;
+            }
+            static juce::TableListBox &table(LibraryRootsComponent &roots)
+            {
+                return roots.m_rootFoldersTable;
+            }
+            static std::filesystem::path &backupSource(LibraryRootsComponent &roots)
+            {
+                return roots.m_backupSource;
+            }
+            static bool backUp(LibraryRootsComponent &roots)
+            {
+                return roots.backUpBeforeScan();
+            }
+            static void scan(LibraryRootsComponent &roots)
+            {
+                roots.scanSelectedRoots();
+            }
+            static std::function<void(const juce::String &)> &reportScanNotStarted(LibraryRootsComponent &roots)
+            {
+                return roots.m_reportScanNotStarted;
+            }
+        };
+
         /// @brief The toolbar's filter box and its clear button, for the #71 checks.
         struct DynamicToolbarTestAccess
         {
@@ -9238,6 +9271,60 @@ namespace jucyaudio
                 report.check(Toolbar::filter(toolbar).isEmpty(), "#71: the clear button empties the filter box");
                 report.check(applied == std::vector<std::string>{""},
                     std::format("#71: and applies the empty filter once, as Return would ({} call(s))", applied.size()));
+            }
+
+            // --- 13. The scan dialog can back the database up first, and a failed backup stops the scan (#69) ---
+            {
+                using Roots = ui::LibraryRootsTestAccess;
+                ui::LibraryRootsComponent roots;
+                roots.setSize(900, 500);
+
+                report.check(!Roots::backupFirst(roots).getToggleState(), "#69: the backup checkbox starts unticked");
+                report.check(Roots::backupFirst(roots).getHeight() >= 20,
+                    std::format("#69: and has room for readable text ({} px high)", Roots::backupFirst(roots).getHeight()));
+                Roots::removeMissing(roots).triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                report.check(Roots::removeMissing(roots).getToggleState() && Roots::backupFirst(roots).getToggleState(),
+                    "#69: ticking Remove Missing Files ticks it too, since that scan deletes rows");
+
+                report.check(Roots::backupSource(roots) == theTrackLibrary.getDatabaseFilePath() && !Roots::backupSource(roots).empty(),
+                    std::format("#69: it backs up the library's own database ({})", pathToString(Roots::backupSource(roots))));
+                report.check(Roots::backUp(roots), "#69: and that backup succeeds");
+
+                // A backup that fails must stop the scan from starting. Remove Missing is unticked first, so that if
+                // the scan did start anyway it would at least not delete anything.
+                const auto windowNamed = [](const juce::String &name)
+                {
+                    for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                    {
+                        if (auto *window = juce::TopLevelWindow::getTopLevelWindow(i); window != nullptr && window->getName() == name)
+                        {
+                            return window;
+                        }
+                    }
+                    return static_cast<juce::TopLevelWindow *>(nullptr);
+                };
+                Roots::removeMissing(roots).setToggleState(false, juce::dontSendNotification);
+                Roots::backupSource(roots) = selfTestRoot / "no-such-database.db";
+                Roots::table(roots).updateContent();
+                const bool haveRoot = Roots::table(roots).getNumRows() > 0;
+                report.check(haveRoot, std::format("#69: the dialog lists a library root to scan ({})", Roots::table(roots).getNumRows()));
+                if (haveRoot)
+                {
+                    // The refusal is captured rather than shown: an alert provoked on purpose here would be left on the
+                    // screen of whoever runs the self test.
+                    std::vector<std::string> refusals;
+                    Roots::reportScanNotStarted(roots) = [&refusals](const juce::String &message)
+                    {
+                        refusals.push_back(message.toStdString());
+                    };
+                    Roots::table(roots).selectRow(0);
+                    Roots::scan(roots);
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
+                    report.check(refusals.size() == 1 && refusals.front().find("so the scan was not started") != std::string::npos,
+                        std::format("#69: a failed backup says the scan was not started ({} message(s))", refusals.size()));
+                    report.check(windowNamed("Scanning Library") == nullptr, "#69: and no scan was started");
+                }
             }
 
             writeResultsFile(resultsPath, "jucyaudio timeline self test", report);

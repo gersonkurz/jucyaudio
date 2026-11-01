@@ -58,6 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shuffle Selection** in the track context menu puts the selected tracks in random order among the rows they occupy; no other track moves
 
 ### Changed
+- The scan dialog has a "Back Up Database First" checkbox, ticked whenever "Remove Missing Files from DB" is; the scan does not start if the backup fails (#69)
 - The filter box in the toolbar takes the width the buttons leave, at least 200 px, instead of a fixed 200 px, and has a button that clears it and shows everything again (#71)
 - The export dialog can rename the mix, so renaming and exporting no longer need two dialogs. The track title, track number and output filename follow the new name unless you have edited them yourself
 - Updated JUCE from 9.0.0 to 9.0.2
