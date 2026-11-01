@@ -53,6 +53,7 @@
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
 #include <UI/DynamicColumnManager.h>
+#include <UI/DynamicToolbarComponent.h>
 #include <UI/EditMixMetaDataDialog.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
@@ -194,6 +195,23 @@ namespace jucyaudio
     namespace ui
     {
         extern std::string g_strConfigFilename;
+
+        /// @brief The toolbar's filter box and its clear button, for the #71 checks.
+        struct DynamicToolbarTestAccess
+        {
+            static juce::TextEditor &filter(DynamicToolbarComponent &toolbar)
+            {
+                return toolbar.m_filterTextEditor;
+            }
+            static juce::TextButton &clear(DynamicToolbarComponent &toolbar)
+            {
+                return toolbar.m_filterClearButton;
+            }
+            static constexpr int minimumWidth()
+            {
+                return DynamicToolbarComponent::minimumFilterWidth;
+            }
+        };
 
         /// @brief A plugin that refuses every bus layout, for the prepareToPlay checks.
         ///
@@ -9189,6 +9207,37 @@ namespace jucyaudio
                     std::format("#60: and the Config logger stays at warn ({})", spdlog::level::to_string_view(configLevel).data()));
                 report.check(spdlog::default_logger()->level() == levelBefore,
                     std::format("#60: (the level is back to {} for the rest of the run)", spdlog::level::to_string_view(levelBefore).data()));
+            }
+
+            // --- 12. The filter box takes the toolbar's free width, and clears with one click (#71) ---
+            {
+                using Toolbar = ui::DynamicToolbarTestAccess;
+                ui::DynamicToolbarComponent toolbar;
+                std::vector<std::string> applied;
+                toolbar.m_onFilterTextChanged = [&applied](const juce::String &text)
+                {
+                    applied.push_back(text.toStdString());
+                };
+
+                toolbar.setSize(1800, 40);
+                const auto wide = Toolbar::filter(toolbar).getWidth();
+                toolbar.setSize(2200, 40);
+                const auto wider = Toolbar::filter(toolbar).getWidth();
+                report.check(wide > Toolbar::minimumWidth() && wider - wide == 400,
+                    std::format("#71: the filter box grows with the window, by the width the window gained ({} px, then {} px)", wide, wider));
+
+                toolbar.setSize(500, 40);
+                const auto narrow = Toolbar::filter(toolbar).getWidth();
+                report.check(narrow == Toolbar::minimumWidth(),
+                    std::format("#71: and never gets narrower than {} px ({} px in a 500 px toolbar)", Toolbar::minimumWidth(), narrow));
+                report.check(Toolbar::clear(toolbar).getX() >= Toolbar::filter(toolbar).getRight(), "#71: the clear button sits right of the box");
+
+                Toolbar::filter(toolbar).setText("bpm:>120", false);
+                Toolbar::clear(toolbar).triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                report.check(Toolbar::filter(toolbar).isEmpty(), "#71: the clear button empties the filter box");
+                report.check(applied == std::vector<std::string>{""},
+                    std::format("#71: and applies the empty filter once, as Return would ({} call(s))", applied.size()));
             }
 
             writeResultsFile(resultsPath, "jucyaudio timeline self test", report);

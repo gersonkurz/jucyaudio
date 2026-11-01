@@ -28,6 +28,21 @@ namespace jucyaudio
             m_filterHelpButton.onClick = [this] { showFilterHelp(); };
             addAndMakeVisible(m_filterHelpButton);
 
+            // Clears the box and applies the cleared filter, the way Return applies a typed one. Clearing the text
+            // alone would leave the view filtered by a box that looks empty. Not through setFilterText, which does
+            // not notify.
+            m_filterClearButton.setButtonText(juce::String::fromUTF8("\xc3\x97")); // multiplication sign
+            m_filterClearButton.setTooltip("Clear the filter");
+            m_filterClearButton.onClick = [this]
+            {
+                m_filterTextEditor.clear();
+                if (m_onFilterTextChanged)
+                {
+                    m_onFilterTextChanged({});
+                }
+            };
+            addAndMakeVisible(m_filterClearButton);
+
             // Create all possible action buttons upfront (for consistent UI)
             const DataAction allActions[] = {
                 DataAction::Play,
@@ -152,20 +167,36 @@ namespace jucyaudio
         {
             auto bounds = getLocalBounds().reduced(5); // Add some padding
 
-            // Simple horizontal layout: Label, Filter Box, then Action Buttons
-            // A FlexBox would be more robust for complex layouts.
+            // Label, filter box, clear and help buttons, then the action buttons; the always-visible buttons sit
+            // at the right. The filter box gets whatever the buttons leave (#71), so the buttons are measured
+            // first and the box is placed last - and never narrower than minimumFilterWidth, so it does not
+            // collapse on a node with many actions. Its width follows the node's buttons as you navigate.
 
             const int labelWidth = 60;
-            const int filterBoxWidth = 200;
             const int buttonSpacing = 5;
             // Make buttons similar size to transport buttons (70% of toolbar height minus some padding)
             const int buttonSize = static_cast<int>(getHeight() * 0.7f) - 4;
 
+            const auto present = [](const std::vector<ActionButtonInfo> &buttons)
+            {
+                return static_cast<int>(std::count_if(buttons.begin(),
+                    buttons.end(),
+                    [](const ActionButtonInfo &info)
+                    {
+                        return info.button != nullptr;
+                    }));
+            };
+            const int alwaysVisibleWidth = present(m_alwaysVisibleButtons) * (buttonSize + buttonSpacing) + buttonSpacing * 2;
+            const int actionWidth = present(m_allActionButtons) * (buttonSize + buttonSpacing) + buttonSpacing * 2;
+            const int fixedWidth = labelWidth + 2 * buttonSize; // label, clear and help buttons
+            const int filterWidth = std::max(minimumFilterWidth, bounds.getWidth() - fixedWidth - actionWidth - alwaysVisibleWidth);
+
             m_filterLabel.setBounds(bounds.removeFromLeft(labelWidth));
-            m_filterTextEditor.setBounds(bounds.removeFromLeft(filterBoxWidth).reduced(0, 2)); // Reduce vertical padding a bit
+            m_filterTextEditor.setBounds(bounds.removeFromLeft(filterWidth).reduced(0, 2)); // Reduce vertical padding a bit
+            m_filterClearButton.setBounds(bounds.removeFromLeft(buttonSize).reduced(2, 2));
             m_filterHelpButton.setBounds(bounds.removeFromLeft(buttonSize).reduced(2, 2)); // "?" syntax-help button
 
-            // First, position the always-visible buttons on the right
+            // The always-visible buttons on the right
             const int buttonY = (bounds.getHeight() - buttonSize) / 2 + bounds.getY();
             int rightX = bounds.getRight();
             

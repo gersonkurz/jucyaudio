@@ -68,6 +68,12 @@ namespace jucyaudio
             juce::TextEditor m_filterTextEditor;
             juce::Label m_filterLabel;          // Optional label for the filter box
             juce::TextButton m_filterHelpButton; // "?" — opens the filter-syntax popup
+            juce::TextButton m_filterClearButton; // Clears the filter and applies the cleared filter (#71)
+
+            /// @brief The filter box never gets narrower than this, however many buttons the current node shows.
+            static constexpr int minimumFilterWidth = 200;
+
+            friend struct DynamicToolbarTestAccess;
             
             // Store all possible action buttons (for "show all with disabled state" approach)
             struct ActionButtonInfo
