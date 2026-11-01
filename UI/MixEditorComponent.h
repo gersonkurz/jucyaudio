@@ -143,8 +143,13 @@ namespace jucyaudio
             // Playback is now handled by PlaybackController
 
             void handleDeleteSelectedTrack();
+
+            /// @brief Rebuilds the timeline from `loader` the way the editor does it: the views, the ruler's length, the
+            ///        markers, and keyboard focus back on the timeline. Public so the timeline's own edits that rebuild
+            ///        it (removeAllTracksAfterSelected) refresh the same way - rebuilding destroys the focused track
+            ///        component, and without focus inside the editor Ctrl+Z never reaches it (#85).
+            void populateTimeline(audio::MixProjectLoader* loader);
             void handlePasteTracks(const std::vector<database::MixTrack>& tracks, int position, bool before);
-            void handleRemoveFollowingTracks(int afterOrder);
             void updatePlayhead();
 
         private:
@@ -182,7 +187,6 @@ namespace jucyaudio
              * @return What happened, for reporting.
              */
             RemovalOutcome removeUndecodableTracks(audio::MixProjectLoader &loader, const std::vector<TrackId> &undecodableTrackIds);
-            void populateTimeline(audio::MixProjectLoader* loader);
             
             // ScrollBar::Listener callbacks
             void scrollBarMoved(juce::ScrollBar* scrollBar, double newRangeStart) override;
@@ -192,6 +196,8 @@ namespace jucyaudio
             juce::AudioThumbnailCache m_thumbnailCache{200}; // 200 items in the cache - enough for large mixes
 
             MarkerRulerComponent m_markerRuler;
+
+            friend struct MixEditorTestAccess;
             TimelineComponent m_timeline;
             PlayheadOverlay m_playheadOverlay;  // Separate component for playhead
             juce::Viewport m_viewport;

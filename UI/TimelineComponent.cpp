@@ -569,12 +569,8 @@ namespace jucyaudio
                 spdlog::error("Could not find parent MixEditorComponent. Cannot stop playback engine.");
                 return;
             }
+            // Only needed to stop playback and resume it afterwards. Without one there is nothing playing to stop.
             auto* playbackController = editor->getPlaybackController();
-            if (!playbackController)
-            {
-                spdlog::error("Could not get PlaybackController from editor.");
-                return;
-            }
 
             // Find the selected track's orderInMix. This is robust against duplicate track IDs.
             const int selectedOrder = m_selectedTrack->getOrderInMix();
@@ -605,7 +601,7 @@ namespace jucyaudio
             }
 
             // --- FIX: Stop playback BEFORE any data model changes ---
-            const bool wasPlaying = playbackController->isPlaying();
+            const bool wasPlaying = playbackController != nullptr && playbackController->isPlaying();
             double playbackPosition = 0.0;
 
             if (wasPlaying)
@@ -630,10 +626,13 @@ namespace jucyaudio
                 {
                     // --- FIX: Reload the now-modified mix into the playback engine ---
                     spdlog::debug("TimelineComponent: Reloading mix in playback controller.");
-                    bool loadSuccess = playbackController->loadMix(m_mixLoader);
+                    const bool loadSuccess = playbackController != nullptr && playbackController->loadMix(m_mixLoader);
 
-                    // Refresh the UI
-                    populateFrom();
+                    // Through the editor, not populateFrom alone: rebuilding destroys every track component, including
+                    // the one whose menu started this, which had keyboard focus. The editor's refresh gives the
+                    // timeline focus back - without it Ctrl+Z never reached the editor and this looked impossible to
+                    // undo (#85) - and updates the ruler's length too.
+                    editor->populateTimeline(m_mixLoader);
 
                     // Note: do NOT fire onMixChanged here. The createOrUpdateMix call above
                     // already persisted the change and recorded an undo state.

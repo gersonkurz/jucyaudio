@@ -34,6 +34,10 @@ namespace jucyaudio
 
             // Set the total duration of the mix (needed for positioning)
             void setMixDuration(std::chrono::milliseconds duration);
+            std::chrono::milliseconds getMixDuration() const
+            {
+                return m_mixDuration;
+            }
 
             // Set the current playback position (for visual feedback)
             void setPlaybackPosition(double positionMs);

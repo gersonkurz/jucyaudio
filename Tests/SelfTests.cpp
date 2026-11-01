@@ -42,6 +42,7 @@
 #include <Database/Sqlite/SqliteTransaction.h>
 #include <Database/Sqlite/SqliteWorkingSetManager.h>
 #include <Database/Nodes/LibraryNode.h>
+#include <Database/UndoManager.h>
 #include <Database/Nodes/MixNode.h>
 #include <Database/Nodes/WorkingSetNode.h>
 #include <Database/TrackLibrary.h>
@@ -58,6 +59,7 @@
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
 #include <UI/MarkerEditDialog.h>
+#include <UI/MixEditorComponent.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
 #include <UI/TimelineComponent.h>
@@ -226,6 +228,23 @@ namespace jucyaudio
             static std::function<void(const juce::String &)> &reportScanNotStarted(LibraryRootsComponent &roots)
             {
                 return roots.m_reportScanNotStarted;
+            }
+        };
+
+        /// @brief What the #85 checks need of the mix editor: its confirmation, its ruler and the handler.
+        struct MixEditorTestAccess
+        {
+            static std::chrono::milliseconds rulerLength(MixEditorComponent &editor)
+            {
+                return editor.m_markerRuler.getMixDuration();
+            }
+            static void setRulerLength(MixEditorComponent &editor, std::chrono::milliseconds length)
+            {
+                editor.m_markerRuler.setMixDuration(length);
+            }
+            static TimelineComponent &timeline(MixEditorComponent &editor)
+            {
+                return editor.m_timeline;
             }
         };
 
@@ -9324,6 +9343,85 @@ namespace jucyaudio
                     report.check(refusals.size() == 1 && refusals.front().find("so the scan was not started") != std::string::npos,
                         std::format("#69: a failed backup says the scan was not started ({} message(s))", refusals.size()));
                     report.check(windowNamed("Scanning Library") == nullptr, "#69: and no scan was started");
+                }
+            }
+
+            // --- 14. Remove All Following Tracks refreshes the editor the way the editor refreshes itself (#85) ---
+            //
+            // The removal could always be undone; Ctrl+Z just never arrived. Repopulating the timeline destroys the
+            // track component whose menu started it, which had keyboard focus, and the editor's own refresh
+            // (populateTimeline) is what gives the timeline focus back. Focus itself needs a window on screen, so
+            // what is checked here is that the menu's handler, TimelineComponent::removeAllTracksAfterSelected, goes
+            // through populateTimeline - the ruler's length, which nothing else updates, is set from the mix again -
+            // and that the removal is undoable once Ctrl+Z gets there.
+            {
+                // A mix of its own, from tracks that all still exist, so its undo history starts here.
+                MixId undoMixId{0};
+                {
+                    std::vector<MixTrack> undoRows;
+                    for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
+                    {
+                        MixTrack row{};
+                        row.trackId = entry.second.trackId;
+                        row.orderInMix = static_cast<int>(undoRows.size());
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        undoRows.push_back(row);
+                    }
+                    MixInfo undoMix{};
+                    undoMix.name = "SelfTest Undo Following";
+                    if (undoRows.size() >= 3 && theTrackLibrary.getMixManager().createOrUpdateMix(undoMix, undoRows))
+                    {
+                        undoMixId = undoMix.mixId;
+                    }
+                }
+                report.check(undoMixId > 0, "#85: a mix of three or more tracks was created");
+                if (undoMixId > 0)
+                {
+                    using Editor = ui::MixEditorTestAccess;
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(undoMixId)};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(node);
+                        auto &loader = node->getMixProjectLoader();
+                        auto &timeline = Editor::timeline(editor);
+                        ui::MixTrackComponent *first = nullptr;
+                        for (int i = 0; first == nullptr && i < timeline.getNumChildComponents(); ++i)
+                        {
+                            auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                            if (component != nullptr && component->getOrderInMix() == 0)
+                            {
+                                first = component;
+                            }
+                        }
+                        report.check(first != nullptr, "#85: the timeline shows the mix's first track");
+                        const auto rowsBefore = loader.getMixTracks().size();
+                        // A value nothing would compute: the rows here all start at zero, so the mix is as long with
+                        // one track as with three, and only a refresh can put the computed length back.
+                        Editor::setRulerLength(editor, std::chrono::milliseconds{1});
+
+                        if (first != nullptr)
+                        {
+                            // What the track's context menu item calls.
+                            timeline.setSelectedTrack(first);
+                            timeline.removeAllTracksAfterSelected();
+                        }
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+
+                        const auto lengthAfter = Editor::rulerLength(editor);
+                        report.check(loader.getMixTracks().size() == 1,
+                            std::format("#85: Remove All Following Tracks keeps only the first of {} rows ({} left)", rowsBefore, loader.getMixTracks().size()));
+                        report.check(lengthAfter == loader.calculateMixDuration(),
+                            std::format("#85: and the editor refreshes itself as populateTimeline does: the ruler is set from the mix again ({} ms, mix {} ms)",
+                                lengthAfter.count(),
+                                loader.calculateMixDuration().count()));
+
+                        const bool undone = theTrackLibrary.getMixManager().getMixTracks(undoMixId).size() == 1 && theUndoManager.canUndo(undoMixId) &&
+                                            theUndoManager.undo(undoMixId);
+                        report.check(undone && theTrackLibrary.getMixManager().getMixTracks(undoMixId).size() == rowsBefore,
+                            std::format("#85: and the removal is undone once Undo is asked for ({} rows)", theTrackLibrary.getMixManager().getMixTracks(undoMixId).size()));
+                    }
+                    node->release(REFCOUNT_DEBUG_ARGS);
                 }
             }
 
