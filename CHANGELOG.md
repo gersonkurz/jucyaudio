@@ -110,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Opening, sorting or searching the Albums view no longer runs a database query per album and two per track (#86). Track counts and lengths of the albums shown come from grouped queries - one pass over the tracks for the whole view, indexed lookups for the albums a search leaves; on a library of 137k albums and 1.5M tracks the view issued millions of queries on the user interface thread
 - Reordering several tracks of a mix at once no longer writes a table of the whole mix into the log in every build (#97)
 - Sorting the track list by BPM reads the BPM index instead of sorting the whole library in a temporary table (#87). The sort asked for case-insensitive comparison on every column, which changes nothing for numbers but kept the database from using the index; text columns sort as before. Length, year, date added and size have no index, so sorting by them still needs the temporary table
+- Loading a page of the track list no longer writes the query's SQL, search term and parameter count to the log at info level; they are logged at debug, and the extra copy of the SQL made for the log is only made when debug logging is on (#90)
 - macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---

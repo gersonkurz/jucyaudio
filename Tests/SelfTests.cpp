@@ -5090,6 +5090,42 @@ namespace jucyaudio
                     std::format("#87: sorting by title still walks its NOCASE index ('{}')", titlePlan));
             }
 
+            // --- A track query does not log its SQL at info level (#90) ---
+            //
+            // createSelectStatement built the whole statement text and logged it, and the search term and
+            // parameter count with it, at info level for every query - every page of every view.
+            {
+                const auto previousLogger = spdlog::default_logger();
+                auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                auto captureSinks = previousLogger->sinks();
+                captureSinks.push_back(ring);
+                auto capture = std::make_shared<spdlog::logger>("selftest-capture", captureSinks.begin(), captureSinks.end());
+                capture->set_level(spdlog::level::info);
+                spdlog::set_default_logger(capture);
+
+                TrackQueryArgs args{};
+                args.searchTerms = {"selftest"};
+                args.sortBy = {SortOrderInfo{"title", false}};
+                args.usePaging = true;
+                std::vector<TrackInfo> page;
+                const auto pageRead = theTrackLibrary.getTrackDatabase().getTracks(args, page);
+                const int64_t matching = theTrackLibrary.getTrackDatabase().getTotalTrackCount(args);
+                const bool counted = matching >= 0;
+
+                spdlog::set_default_logger(previousLogger);
+                spdlog::drop("selftest-capture");
+
+                const auto lines = ring->last_formatted();
+                const auto logged = std::ranges::count_if(lines,
+                    [](const std::string &line)
+                    {
+                        return line.find("FTS5") != std::string::npos;
+                    });
+                report.check(pageRead.isOk() && counted && static_cast<int64_t>(page.size()) <= matching,
+                    std::format("#90: a search page and its count both ran ({} rows of {} matching)", page.size(), matching));
+                report.check(logged == 0, std::format("#90: and neither logs anything about its SQL at info level ({} lines)", logged));
+            }
+
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
             spdlog::info("[SelfTest] Finished with {} failure(s). Results: {}", report.failures(), pathToString(resultsPath));
             return report.failures() == 0 ? 0 : 1;
