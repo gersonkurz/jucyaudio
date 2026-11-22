@@ -462,22 +462,26 @@ namespace jucyaudio
             return outStats.totalAlbums > 0;
         }
 
+        bool DataViewComponent::isPlayingRow(const INavigationNode &node, RowIndex_t row, TrackId playingTrackId)
+        {
+            // The row's track id, not getTrackInfosForOperation. That copied a TrackInfo for every
+            // painted row while something played, and for a folder row in a folder view it loaded every
+            // track under that folder from the database, on the message thread, on every repaint (#94).
+            // It also lit up a folder whose first track was the one playing. A row that is not a track is
+            // not the playing track.
+            if (playingTrackId < 0)
+            {
+                return false;
+            }
+            return node.getTrackIdForRow(row) == playingTrackId;
+        }
+
         void DataViewComponent::paintRowBackground(
             juce::Graphics &g, int rowNumber, [[maybe_unused]] int width, [[maybe_unused]] int height, bool rowIsSelected)
         {
             auto &lf = getLookAndFeel();
 
-            // Check if this row is the currently playing track
-            bool isPlayingTrack = false;
-            if (m_playingTrackId >= 0 && m_currentNode != nullptr)
-            {
-                // Use the public API to check if this row matches the playing track
-                const auto trackResult = m_currentNode->getTrackInfosForOperation({static_cast<RowIndex_t>(rowNumber)});
-                if (!trackResult.trackInfos.empty())
-                {
-                    isPlayingTrack = (trackResult.trackInfos[0].trackId == m_playingTrackId);
-                }
-            }
+            const bool isPlayingTrack = m_currentNode != nullptr && isPlayingRow(*m_currentNode, static_cast<RowIndex_t>(rowNumber), m_playingTrackId);
 
             if (rowIsSelected)
             {

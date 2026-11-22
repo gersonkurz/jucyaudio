@@ -179,6 +179,11 @@ namespace jucyaudio
             void clearPlayingTrack();
             TrackId getPlayingTrackId() const { return m_playingTrackId; }
 
+            /// @brief Whether a row of a node shows the track that is playing. Called for every painted row.
+            ///
+            /// Asks the node for the row's track id only, never for its tracks: see the definition.
+            static bool isPlayingRow(const INavigationNode &node, RowIndex_t row, TrackId playingTrackId);
+
         private:
             // --- juce::Timer overrides ---
             void timerCallback() override;

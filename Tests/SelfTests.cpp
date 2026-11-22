@@ -33,6 +33,7 @@
 #include <Database/Includes/MixRecoveryEntry.h>
 #include <Database/Includes/TrackQueryArgs.h>
 #include <Database/Scanners/Id3TagScanner.h>
+#include <Database/Nodes/BaseNode.h>
 #include <Database/Sqlite/SqliteDatabase.h>
 #include <Database/Sqlite/SqliteFolderDatabase.h>
 #include <Database/Sqlite/SqliteStatement.h>
@@ -9597,6 +9598,65 @@ namespace jucyaudio
                 const auto afterShrink = loadColumns();
                 report.check(afterShrink == shorter,
                     std::format("#80: a shorter layout leaves no entries of the longer one behind ({})", describe(afterShrink)));
+            }
+
+            // --- 8b. Painting a row does not query the node for its tracks (#94) ---
+            //
+            // While a track played, DataViewComponent::paintRowBackground asked the node for each painted
+            // row's tracks through getTrackInfosForOperation, to see whether the row was the playing one.
+            // For a track row that copied a TrackInfo; for a folder row in a folder view it loaded every
+            // track under the folder from the database - per row, per repaint - and lit the folder up if
+            // its first track was the one playing. isPlayingRow asks for the row's track id instead
+            // (INavigationNode::getTrackIdForRow, the same lookup rendering the row's cells makes).
+            {
+                // A folder row first, holding the playing track, then two track rows.
+                struct FolderAndTracks final : BaseNode
+                {
+                    std::vector<TrackInfo> tracks;
+                    mutable int bulkLookups{0};
+
+                    FolderAndTracks()
+                        : BaseNode{nullptr, "isPlayingRow probe", "track", "tracks"}
+                    {
+                        TrackInfo playing{};
+                        playing.trackId = 501;
+                        TrackInfo other{};
+                        other.trackId = 502;
+                        tracks = {playing, other};
+                    }
+
+                    const TrackInfo *getTrackInfoForRow(RowIndex_t row) const override
+                    {
+                        return row >= 1 && row <= static_cast<RowIndex_t>(tracks.size()) ? &tracks[static_cast<size_t>(row - 1)] : nullptr;
+                    }
+
+                    // What VirtualFolderNode does for a folder row: every track under it.
+                    TrackInfosForOperationResult getTrackInfosForOperation(const std::vector<RowIndex_t> &rows) const override
+                    {
+                        ++bulkLookups;
+                        TrackInfosForOperationResult result;
+                        for (const auto row : rows)
+                        {
+                            if (row == 0)
+                            {
+                                result.trackInfos.insert(result.trackInfos.end(), tracks.begin(), tracks.end());
+                            }
+                            else if (const auto *track = getTrackInfoForRow(row))
+                            {
+                                result.trackInfos.push_back(*track);
+                            }
+                        }
+                        return result;
+                    }
+                };
+
+                auto *node = new FolderAndTracks{};
+                report.check(ui::DataViewComponent::isPlayingRow(*node, 1, 501), "the row of the playing track is the playing row");
+                report.check(!ui::DataViewComponent::isPlayingRow(*node, 2, 501), "another track's row is not");
+                report.check(!ui::DataViewComponent::isPlayingRow(*node, 0, 501), "nor is a folder row, even when the folder holds the playing track");
+                report.check(!ui::DataViewComponent::isPlayingRow(*node, 1, -1), "and with nothing playing no row is");
+                report.check(node->bulkLookups == 0, std::format("no row needed the node's bulk track lookup ({} lookups)", node->bulkLookups));
+                node->release(REFCOUNT_DEBUG_ARGS);
             }
 
             // --- 9. Each node opens where it was last left, and a new one at the top (#81) ---

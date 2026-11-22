@@ -54,6 +54,12 @@ namespace jucyaudio
             const DataActions &getRowActions(RowIndex_t rowIndex) const override;
             std::string getCellText(RowIndex_t rowIndex, ColumnIndex_t index) const override;
             const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
+
+        public:
+            /// Through getTrackInfoForRow, the lookup cell rendering already makes for the row.
+            TrackId getTrackIdForRow(RowIndex_t rowIndex) const override final;
+
+        protected:
             ObjectId getObjectIdForRow(RowIndex_t rowIndex) const override;
             bool getNumberOfRows(int64_t &outCount) const override;
             bool getTotalTrackCount(int64_t &outCount) const override;

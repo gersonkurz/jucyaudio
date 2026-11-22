@@ -281,7 +281,13 @@ namespace jucyaudio
              */
             virtual TrackInfosForOperationResult getAllTrackInfosForOperation() const = 0;
 
-
+            /**
+             * @brief The track a row shows, or -1 for a row that is not a track (a folder, an album).
+             * @note For per-row work such as painting. It costs what rendering a cell of the row already
+             *       costs - a paged node may load the page the row is on - and copies nothing, unlike
+             *       getTrackInfosForOperation, which copies TrackInfos and may load all of a folder's tracks.
+             */
+            virtual TrackId getTrackIdForRow(RowIndex_t rowIndex) const = 0;
 
         protected:
             // These methods are implementation details, not part of the public interface
