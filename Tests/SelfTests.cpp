@@ -3275,6 +3275,74 @@ namespace jucyaudio
                             std::format("#70: after a row is deleted through the node it reports the new count ({}, expected 3)", afterRemoval.totalTracks));
                         report.check(afterRemoval.totalDurationMs == expectedLength(3).count(),
                             std::format("#70: and the new length ({} ms, expected {} ms)", afterRemoval.totalDurationMs, expectedLength(3).count()));
+
+                        // (#103) Editing one occurrence of the repeated track changes that occurrence only.
+                        // updateMixTrack selected the row by track_id, so the second A's gain was written
+                        // over the first A as well. The mix is [A A C] now.
+                        auto rows = mixes.getMixTracks(repeatMix.mixId);
+                        if (rows.size() == 3 && rows[0].trackId == rows[1].trackId)
+                        {
+                            const auto firstGain = rows[0].gainAdjustment;
+                            auto secondA = rows[1];
+                            secondA.gainAdjustment = firstGain + 1.5f;
+                            report.check(mixes.updateMixTrack(repeatMix.mixId, secondA), "#103: the second occurrence of a repeated track could be edited");
+                            const auto afterEdit = mixes.getMixTracks(repeatMix.mixId);
+                            report.check(
+                                afterEdit.size() == 3 && afterEdit[1].gainAdjustment == secondA.gainAdjustment, "#103: the edited occurrence has the new gain");
+                            report.check(afterEdit.size() == 3 && afterEdit[0].gainAdjustment == firstGain,
+                                std::format("#103: and the other occurrence keeps its own ({}, was {})",
+                                    afterEdit.empty() ? -1.0f : afterEdit[0].gainAdjustment,
+                                    firstGain));
+
+                            // A position that no longer holds the track - the caller's view is stale - changes nothing.
+                            auto stale = rows[2];
+                            stale.trackId = rows[0].trackId;
+                            stale.gainAdjustment = 3.75f;
+                            report.check(!mixes.updateMixTrack(repeatMix.mixId, stale), "#103: an edit naming a position that holds another track is refused");
+                            const auto afterStale = mixes.getMixTracks(repeatMix.mixId);
+                            report.check(afterStale.size() == 3 && afterStale[0].gainAdjustment == firstGain && afterStale[2].gainAdjustment != 3.75f,
+                                "#103: and changes no row");
+
+                            // Two rows at one position. The index on (mix_id, order_in_mix) is not unique, so
+                            // a damaged mix can hold the same track twice at one position. The update matches
+                            // both and must be rolled back, not left writing one payload over two rows. The
+                            // second row is added over a connection of its own, with a gain of its own.
+                            SqliteDatabase side;
+                            const bool sideOpen = side.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                            const bool duplicated =
+                                sideOpen && side.execute(std::format("INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) "
+                                                                     "SELECT mix_id, track_id, order_in_mix, json_set(mix_data, '$.gainAdjustment', 2.0) "
+                                                                     "FROM MixTracks WHERE mix_id = {} AND order_in_mix = 0",
+                                                repeatMix.mixId));
+                            report.check(duplicated, "#103: a second row could be put at the first row's position");
+                            const auto gainsAtFirstPosition = [&side, &repeatMix]()
+                            {
+                                std::vector<double> gains;
+                                SqliteStatement read{side,
+                                    std::format("SELECT json_extract(mix_data, '$.gainAdjustment') FROM MixTracks "
+                                                "WHERE mix_id = {} AND order_in_mix = 0 ORDER BY rowid",
+                                        repeatMix.mixId)};
+                                while (read.isValid() && read.getNextResult())
+                                {
+                                    gains.push_back(read.getFloat(0));
+                                }
+                                return gains;
+                            };
+                            const auto gainsBefore = gainsAtFirstPosition();
+                            auto ambiguous = rows.front(); // rows holds three entries here; a re-read could be empty
+                            ambiguous.gainAdjustment = 3.25f;
+                            report.check(!mixes.updateMixTrack(repeatMix.mixId, ambiguous), "#103: an edit of a position two rows share is refused");
+                            const auto gainsAfter = gainsAtFirstPosition();
+                            report.check(gainsBefore.size() == 2 && gainsAfter == gainsBefore,
+                                std::format("#103: and both rows keep their own gain ({} rows, {} and {})",
+                                    gainsAfter.size(),
+                                    gainsAfter.empty() ? -1.0 : gainsAfter.front(),
+                                    gainsAfter.size() < 2 ? -1.0 : gainsAfter.back()));
+                        }
+                        else
+                        {
+                            report.check(false, std::format("#103: the mix is [A A C] after the removal ({} rows)", rows.size()));
+                        }
                         mixes.removeMix(repeatMix.mixId);
                     }
 

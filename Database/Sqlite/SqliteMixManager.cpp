@@ -1896,16 +1896,30 @@ WHERE m.export_folder IS NULL
                 // Serialize the entire MixTrack data to JSON
                 json mixDataJson = updatedTrack; // This uses the to_json serializer from MixInfo.h
 
-                SqliteStatement stmt{m_db,
-                    "UPDATE MixTracks SET mix_data = ? WHERE mix_id = ? AND track_id = ?;"};
-                
+                // The row is the occurrence: its position, not its track. A mix may hold the same track
+                // more than once, and selecting by track_id wrote this occurrence's gain, cue points,
+                // attach point and envelope over every other occurrence of that track (#103). The
+                // track_id stays in the condition as a check that the position still holds this track;
+                // a position that has moved since the caller read it updates nothing and fails.
+                SqliteStatement stmt{m_db, "UPDATE MixTracks SET mix_data = ? WHERE mix_id = ? AND order_in_mix = ? AND track_id = ?;"};
+
                 stmt.addParam(mixDataJson.dump());
                 stmt.addParam(mixId);
+                stmt.addParam(updatedTrack.orderInMix);
                 stmt.addParam(updatedTrack.trackId);
 
                 if (!stmt.execute())
                 {
                     spdlog::error("Failed to update MixTrack for mix {} track {}", mixId, updatedTrack.trackId);
+                    return transaction.rollback();
+                }
+                if (const auto changed = m_db.getChangesCount(); changed != 1)
+                {
+                    spdlog::error("Not updating mix {}: {} rows hold track {} at position {}, not exactly one",
+                        mixId,
+                        changed,
+                        updatedTrack.trackId,
+                        updatedTrack.orderInMix);
                     return transaction.rollback();
                 }
                 spdlog::info("Successfully updated MixTrack for mix {} track {}", mixId, updatedTrack.trackId);
