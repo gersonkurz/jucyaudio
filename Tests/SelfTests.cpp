@@ -3431,6 +3431,46 @@ namespace jucyaudio
                 }
             }
 
+            // --- 8b. A BPM result keeps the energy analysis a track already has (#93). ---
+            //
+            // updateTrackBpm set intro_end and outro_start to NULL on every track it wrote, to clear
+            // values the BPM analyzer stored before energy analysis existed. But energy analysis stores
+            // those two columns with its JSON, and EnergyAnalyzer::hasValidCachedData needs all three,
+            // so analysing BPM after energy threw the energy result away and the next smart automix
+            // decoded the whole file again. Legacy values never came with energy JSON, so they are
+            // still cleared; values that did are kept.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                report.check(ids.size() >= 2, std::format("two tracks to stage analysis on ({} available)", ids.size()));
+                if (ids.size() >= 2)
+                {
+                    const auto analysedId = ids.begin()->second;
+                    const auto legacyId = std::next(ids.begin())->second;
+                    const std::string energyJson{R"({"probe":"energy analysis result"})"};
+
+                    report.check(db.updateTrackEnergyData(analysedId, Duration_t{12000}, Duration_t{180000}, energyJson).isOk(),
+                        "energy analysis could be staged onto one track");
+                    report.check(db.updateTrackEnergyData(legacyId, Duration_t{3000}, Duration_t{4000}, std::string{}).isOk(),
+                        "and legacy intro/outro values, without energy JSON, onto another");
+
+                    report.check(db.updateTrackBpm(std::vector<std::pair<TrackId, AudioMetadata>>{{analysedId, AudioMetadata{124.0f}}, {legacyId, AudioMetadata{98.0f}}})
+                                     .isOk(),
+                        "a BPM result could be written for both");
+
+                    const auto analysed = db.getTrackById(analysedId);
+                    report.check(analysed.has_value() && analysed->bpm.has_value() && analysed->bpm.value() > 0, "the analysed track has its BPM");
+                    report.check(analysed.has_value() && analysed->intro_end == Duration_t{12000} && analysed->outro_start == Duration_t{180000},
+                        std::format("and still has the intro and outro energy analysis found (intro {} ms)",
+                            analysed.has_value() && analysed->intro_end.has_value() ? analysed->intro_end->count() : -1));
+                    report.check(analysed.has_value() && analysed->beat_locations_json == energyJson, "and the energy JSON");
+
+                    const auto legacy = db.getTrackById(legacyId);
+                    report.check(legacy.has_value() && legacy->bpm.has_value() && legacy->bpm.value() > 0, "the legacy track has its BPM");
+                    report.check(legacy.has_value() && !legacy->intro_end.has_value() && !legacy->outro_start.has_value(),
+                        "and its legacy intro and outro are cleared, as before");
+                }
+            }
+
             // --- 9. A file that moved keeps its track id, and the mixes that use it. ---
             //
             // Moving a file used to be an insert and a flagging: a new row for the file in its new

@@ -4201,10 +4201,19 @@ CREATE TABLE MixUndoHistory (
 
             if (SqliteTransaction transaction{m_db})
             {
-                // Clear intro_end/outro_start: legacy data from broken analysis should not persist.
+                // intro_end/outro_start are cleared only on a row without energy JSON: those are values
+                // the BPM analyzer stored before energy analysis existed, and they should not persist.
+                // Energy analysis writes the two columns together with its JSON
+                // (updateTrackEnergyData), and EnergyAnalyzer::hasValidCachedData needs all three, so
+                // clearing them there threw away a valid analysis and forced a full decode at the next
+                // smart automix (#93).
                 // status 'ok': the file was just decoded, so a bad_format mark it carried is out of date
                 // - playback sets the same when a track plays.
-                SqliteStatement stmt{m_db, "UPDATE Tracks SET bpm=?, intro_end=NULL, outro_start=NULL, status='ok' WHERE track_id = ?;"};
+                SqliteStatement stmt{m_db,
+                    "UPDATE Tracks SET bpm=?,"
+                    " intro_end=CASE WHEN COALESCE(beat_locations_json, '') = '' THEN NULL ELSE intro_end END,"
+                    " outro_start=CASE WHEN COALESCE(beat_locations_json, '') = '' THEN NULL ELSE outro_start END,"
+                    " status='ok' WHERE track_id = ?;"};
                 if (!stmt.isValid())
                 {
                     m_lastErrorMessage = "Prepare failed for updateTrackBpm(): " + m_db.getLastError();

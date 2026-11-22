@@ -95,6 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A mix that lost a track because the track was deleted from the library can be reordered again (#82). Its positions keep a gap where the track was, and moving a track was refused because the positions ran past the number of tracks
 - Remove All Following Tracks in the mix editor can be undone with Ctrl+Z (#85). It always could be, but the timeline lost keyboard focus when it was rebuilt, so the key never reached the editor. It now refreshes the way the editor does, which also updates the ruler's length
 - Changing the VST3 plugin chain, starting the audio device, or exporting no longer prepares or releases a plugin while the audio thread is inside its processBlock, and a plugin taken out of the chain is no longer destroyed on the audio thread (#97). The chain stops running the plugins, waits for the audio callback to leave them, and only then reconfigures them; the audio passes through unprocessed for that moment
+- Running BPM analysis on a track no longer throws away its energy analysis (#93). Storing a BPM cleared the intro and outro that energy analysis had found, so the next smart automix decoded the whole file again. Only intro and outro values stored without energy data, left by the BPM analyzer of older versions, are still cleared
 - macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---
