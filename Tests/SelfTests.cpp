@@ -3415,6 +3415,18 @@ namespace jucyaudio
                                                                         return row.second == 2.0f;
                                                                     }),
                             std::format("#105: and removes exactly that row ({} rows left)", afterSingle.size()));
+
+                        // (#106) The removals by track id resolve an occurrence to its position and deleted every
+                        // row there. Both A rows are at position 0 now, and B alone at 1.
+                        const auto beforeById = positionsOf();
+                        report.check(
+                            !mixes.removeTrackFromMix(reorderMix.mixId, aba[0].trackId), "#106: removing one A by track id at a shared position is refused");
+                        report.check(!mixes.removeTracksFromMix(reorderMix.mixId, {aba[0].trackId}), "#106: so is removing it through the batch removal");
+                        const auto afterById = positionsOf();
+                        report.check(
+                            afterById == beforeById, std::format("#106: and neither removes anything ({} rows, was {})", afterById.size(), beforeById.size()));
+                        report.check(mixes.removeTracksFromMix(reorderMix.mixId, {aba[1].trackId}), "#106: removing B, alone at its position, succeeds");
+                        report.check(positionsOf().size() == 2, std::format("#106: and removes B only ({} rows left)", positionsOf().size()));
                         mixes.removeMix(reorderMix.mixId);
                     }
 

@@ -1336,8 +1336,11 @@ WHERE m.export_folder IS NULL
                 
                 // Sort the orders so we can calculate the shift correctly
                 std::sort(deletedOrders.begin(), deletedOrders.end());
-                
-                // Delete each concrete row by order_in_mix to avoid deleting all duplicates.
+
+                // Delete each concrete row by order_in_mix to avoid deleting all duplicates - and exactly
+                // one row each time: a damaged mix can hold two rows at one position, and a single
+                // requested occurrence then took the other one with it (#106). Such a position is
+                // refused, as everywhere else that edits a mix by position.
                 SqliteStatement stmt{m_db, "DELETE FROM MixTracks WHERE mix_id = ? AND order_in_mix = ?"};
                 for (const auto deletedOrder : deletedOrders)
                 {
@@ -1345,6 +1348,11 @@ WHERE m.export_folder IS NULL
                     stmt.addParam(deletedOrder);
                     if (!stmt.execute())
                     {
+                        return transaction.rollback();
+                    }
+                    if (const auto removed = m_db.getChangesCount(); removed != 1)
+                    {
+                        spdlog::error("Not removing from mix {}: {} rows at position {}, not exactly one", mixId, removed, deletedOrder);
                         return transaction.rollback();
                     }
                     stmt.reset();
@@ -1495,7 +1503,7 @@ WHERE m.export_folder IS NULL
                     return transaction.rollback();
                 }
 
-                // Delete exactly one row instance.
+                // Delete exactly one row instance, or nothing: a position two rows share is refused (#106).
                 SqliteStatement stmt{m_db, "DELETE FROM MixTracks WHERE mix_id = ? AND order_in_mix = ?"};
                 stmt.addParam(mixId);
                 stmt.addParam(deletedTrackOrder);
@@ -1503,7 +1511,12 @@ WHERE m.export_folder IS NULL
                 {
                     return transaction.rollback();
                 }
-                
+                if (const auto removed = m_db.getChangesCount(); removed != 1)
+                {
+                    spdlog::error("Not removing from mix {}: {} rows at position {}, not exactly one", mixId, removed, deletedTrackOrder);
+                    return transaction.rollback();
+                }
+
                 // Re-enumerate orderInMix for all tracks after the deleted one
                 if (deletedTrackOrder >= 0)
                 {
