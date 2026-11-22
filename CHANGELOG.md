@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dragging one occurrence of a repeated track to a new place in the mix editor moves that occurrence only (#104). Every occurrence of the track used to be given the new position, leaving the mix with two rows at one position. A mix already left that way is protected: editing, moving or removing a position that two rows share is refused instead of changing both, and one removal - from the mix editor, or of a track by its id - no longer deletes both (#105, #106)
 - Removing several tracks from a mix at once removes all of them or none: asking for an occurrence the mix no longer holds used to remove the rest and report success (#108)
 - Opening, sorting or searching the Albums view no longer runs a database query per album and two per track (#86). Track counts and lengths of the albums shown come from grouped queries - one pass over the tracks for the whole view, indexed lookups for the albums a search leaves; on a library of 137k albums and 1.5M tracks the view issued millions of queries on the user interface thread
+- Reordering several tracks of a mix at once no longer writes a table of the whole mix into the log in every build (#97)
 - macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---

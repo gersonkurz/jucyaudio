@@ -379,7 +379,12 @@ namespace jucyaudio
                     return false;
                 }
             }
+
+            // Debug builds that ask for it only, as in loadMix: this formats a table of the whole mix and
+            // logs it at info level, and ran in every build after every multi-track reorder (#97).
+#ifdef DEBUG_MIX_LOADING
             dumpContext(__FILE__, __LINE__);
+#endif
 
             spdlog::info("Successfully moved {} tracks", trackMoves.size());
             return true;

@@ -7453,6 +7453,42 @@ namespace jucyaudio
             report.check(afterRemoval != afterReorder,
                 std::format("an in-place removal changes the generation ({} -> {})", afterReorder, afterRemoval));
 
+            // #97: a multi-track reorder no longer dumps the whole mix as a table into the log. It did so in every
+            // build, at info level, after every such reorder. After the generation checks, which it would
+            // otherwise disturb by bumping the generation itself.
+            {
+                const auto &rows = loader.getMixTracks();
+                if (rows.size() >= 2)
+                {
+                    const auto previousLogger = spdlog::default_logger();
+                    auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                    auto captureSinks = previousLogger->sinks();
+                    captureSinks.push_back(ring);
+                    auto capture = std::make_shared<spdlog::logger>("selftest-capture", captureSinks.begin(), captureSinks.end());
+                    // At least info, so the dump - logged at info - would be caught whatever the configured level.
+                    capture->set_level(std::min(previousLogger->level(), spdlog::level::info));
+                    spdlog::set_default_logger(capture);
+
+                    const bool moved = loader.reorderTracks({{rows[0].trackId, 1}, {rows[1].trackId, 0}});
+
+                    spdlog::set_default_logger(previousLogger);
+                    spdlog::drop("selftest-capture");
+
+                    const auto lines = ring->last_formatted();
+                    const auto dumped = std::ranges::any_of(lines,
+                        [](const std::string &line)
+                        {
+                            return line.find("Context dump") != std::string::npos;
+                        });
+                    report.check(moved, "#97: a two-track reorder succeeds");
+#ifdef DEBUG_MIX_LOADING
+                    report.check(dumped, "#97: and, with DEBUG_MIX_LOADING defined, dumps the mix as asked");
+#else
+                    report.check(!dumped, "#97: and does not dump the mix into the log");
+#endif
+                }
+            }
+
             // Back to what the database holds, so the checks below start from a loader that agrees
             // with it - the removal above was in memory only, and the reorder was never saved.
             if (!loader.reloadFromDatabase())
