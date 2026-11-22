@@ -5,6 +5,7 @@
 #include <Database/Includes/TrackInfo.h>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace jucyaudio
@@ -93,6 +94,18 @@ namespace jucyaudio
             /// @param albumId The album to query
             /// @return Vector of track IDs
             virtual std::vector<TrackId> getAlbumTracks(AlbumId albumId) const = 0;
+
+            /// @brief How many tracks each album has and how long they last together.
+            struct AlbumTrackTotals
+            {
+                int trackCount{0};
+                Duration_t totalDuration{0};
+            };
+
+            /// @brief The totals of the given albums; an album with no tracks is absent from the result.
+            /// @details One grouped query over all tracks when asked for many albums, indexed lookups in
+            ///          batches when asked for a few, nothing when asked for none.
+            virtual std::unordered_map<AlbumId, AlbumTrackTotals> getAlbumTrackTotals(const std::vector<AlbumId> &albumIds) const = 0;
 
             /// @brief Delete an album from the database
             /// @param albumId The album to delete

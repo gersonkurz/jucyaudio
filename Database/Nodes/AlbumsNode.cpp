@@ -147,22 +147,22 @@ namespace jucyaudio
                     m_albums = std::move(filteredAlbums);
                 }
 
-                // Calculate track counts and durations for each album
+                // Track counts and durations of the albums shown, from grouped queries (see
+                // getAlbumTrackTotals). This used to ask for each album's track ids and then load each track
+                // by id to add up its duration: one query per album and two per track, on the message
+                // thread, every time the view was opened, sorted or searched (#86).
+                std::vector<AlbumId> shownAlbumIds;
+                shownAlbumIds.reserve(m_albums.size());
+                for (const auto &album : m_albums)
+                {
+                    shownAlbumIds.push_back(album.albumId);
+                }
+                const auto totals = albumManager.getAlbumTrackTotals(shownAlbumIds);
                 for (auto &album : m_albums)
                 {
-                    const auto trackIds = albumManager.getAlbumTracks(album.albumId);
-                    album.trackCount = static_cast<int>(trackIds.size());
-
-                    // Calculate total duration
-                    Duration_t totalDuration{0};
-                    for (const auto trackId : trackIds)
-                    {
-                        if (const auto trackInfo = trackLibrary.getTrackDatabase().getTrackById(trackId))
-                        {
-                            totalDuration += trackInfo->duration;
-                        }
-                    }
-                    album.totalDuration = totalDuration;
+                    const auto it = totals.find(album.albumId);
+                    album.trackCount = it != totals.end() ? it->second.trackCount : 0;
+                    album.totalDuration = it != totals.end() ? it->second.totalDuration : Duration_t{0};
                 }
 
                 // Apply sorting if specified

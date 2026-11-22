@@ -241,6 +241,61 @@ namespace jucyaudio
             return trackIds;
         }
 
+        std::unordered_map<AlbumId, IAlbumManager::AlbumTrackTotals> SqliteAlbumManager::getAlbumTrackTotals(const std::vector<AlbumId> &albumIds) const
+        {
+            std::unordered_map<AlbumId, AlbumTrackTotals> totals;
+            if (albumIds.empty())
+            {
+                return totals;
+            }
+
+            const auto collect = [&totals](SqliteStatement &stmt)
+            {
+                while (stmt.getNextResult())
+                {
+                    totals[stmt.getInt64(0)] = AlbumTrackTotals{stmt.getInt32(1), durationFromInt64(stmt.getInt64(2))};
+                }
+            };
+
+            // A few albums - a search - are looked up through the album_id index, in batches below SQLite's
+            // parameter limit. Many - the whole view - are cheaper as one pass over Tracks than as that many
+            // index lookups. ponytail: the crossover is a guess; measure on the large library if it matters.
+            constexpr size_t kBatch = 500;
+            constexpr size_t kIndexedUpTo = 5000;
+            if (albumIds.size() > kIndexedUpTo)
+            {
+                // The pass covers every album; only the ones asked for are kept, so the answer does not
+                // depend on which side of the crossover the request fell.
+                const std::unordered_set<AlbumId> wanted{albumIds.begin(), albumIds.end()};
+                SqliteStatement stmt{m_db, "SELECT album_id, COUNT(*), COALESCE(SUM(duration), 0) FROM Tracks WHERE album_id IS NOT NULL GROUP BY album_id;"};
+                while (stmt.getNextResult())
+                {
+                    if (const AlbumId id = stmt.getInt64(0); wanted.contains(id))
+                    {
+                        totals[id] = AlbumTrackTotals{stmt.getInt32(1), durationFromInt64(stmt.getInt64(2))};
+                    }
+                }
+                return totals;
+            }
+            for (size_t start = 0; start < albumIds.size(); start += kBatch)
+            {
+                const auto count = std::min(kBatch, albumIds.size() - start);
+                std::string placeholders;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    placeholders += i == 0 ? "?" : ",?";
+                }
+                SqliteStatement stmt{m_db,
+                    std::format("SELECT album_id, COUNT(*), COALESCE(SUM(duration), 0) FROM Tracks WHERE album_id IN ({}) GROUP BY album_id;", placeholders)};
+                for (size_t i = 0; i < count; ++i)
+                {
+                    stmt.addParam(albumIds[start + i]);
+                }
+                collect(stmt);
+            }
+            return totals;
+        }
+
         bool SqliteAlbumManager::deleteAlbum(AlbumId albumId)
         {
             SqliteTransaction transaction{m_db};

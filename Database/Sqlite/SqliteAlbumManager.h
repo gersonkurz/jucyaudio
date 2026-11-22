@@ -43,6 +43,7 @@ namespace jucyaudio
             bool updateAlbumBitrate(AlbumId albumId, std::optional<int> bitrate) override;
             bool setTrackAlbum(TrackId trackId, AlbumId albumId) override;
             std::vector<TrackId> getAlbumTracks(AlbumId albumId) const override;
+            std::unordered_map<AlbumId, AlbumTrackTotals> getAlbumTrackTotals(const std::vector<AlbumId> &albumIds) const override;
             bool deleteAlbum(AlbumId albumId) override;
             std::vector<GenreUsage> getGenresWithUsage() const override;
             bool addGenre(const std::string& name) override;

@@ -20,35 +20,36 @@
 #include <Tests/SelfTests.h>
 
 #include <Audio/ExportMixToMp3.h>
-#include <Config/toml_backend.h>
 #include <Audio/ExportMixToWav.h>
 #include <Audio/Includes/ActiveExportSettings.h>
 #include <Audio/MixExporter.h>
 #include <Audio/MixPlaybackEngine.h>
 #include <Audio/MixRecoveryM3U.h>
+#include <Config/toml_backend.h>
+#include <Database/BackgroundTasks/BpmAnalysis.h>
+#include <Database/BackgroundTasks/BpmAnalysisTask.h>
+#include <Database/BackgroundTasks/Mp3QuickCheck.h>
 #include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/AlbumInfo.h>
 #include <Database/Includes/IAlbumManager.h>
 #include <Database/Includes/MixInfo.h>
 #include <Database/Includes/MixRecoveryEntry.h>
 #include <Database/Includes/TrackQueryArgs.h>
-#include <Database/Scanners/Id3TagScanner.h>
+#include <Database/Nodes/AlbumsNode.h>
 #include <Database/Nodes/BaseNode.h>
+#include <Database/Nodes/LibraryNode.h>
+#include <Database/Nodes/MixNode.h>
+#include <Database/Nodes/WorkingSetNode.h>
+#include <Database/Scanners/Id3TagScanner.h>
 #include <Database/Sqlite/SqliteDatabase.h>
 #include <Database/Sqlite/SqliteFolderDatabase.h>
 #include <Database/Sqlite/SqliteStatement.h>
-#include <Database/BackgroundTasks/BpmAnalysis.h>
-#include <Database/BackgroundTasks/BpmAnalysisTask.h>
-#include <Database/BackgroundTasks/Mp3QuickCheck.h>
 #include <Database/Sqlite/SqliteTrackDatabase.h>
 #include <Database/Sqlite/SqliteTransaction.h>
 #include <Database/Sqlite/SqliteWorkingSetManager.h>
-#include <Database/Nodes/LibraryNode.h>
-#include <Database/UndoManager.h>
-#include <Database/Nodes/MixNode.h>
-#include <Database/Nodes/WorkingSetNode.h>
 #include <Database/TrackLibrary.h>
 #include <Database/TrackScanner.h>
+#include <Database/UndoManager.h>
 #include <UI/CreateMixDialogComponent.h>
 
 #include <Audio/Plugins/MasterPluginChainPersistence.h>
@@ -132,6 +133,44 @@ namespace jucyaudio
         /// connection open for good. Counting them is the only way to see the leak from outside.
         struct SqliteDatabaseTestAccess
         {
+            /// @brief The library's own connection, for counting what a node runs on it.
+            static SqliteDatabase &connectionOf(SqliteTrackDatabase &tracks)
+            {
+                return tracks.m_db;
+            }
+
+            /// @brief Counts the statements run on a connection while `work` runs; -1 if counting could not start.
+            ///
+            /// The trace callback points at a local, so it is removed on every way out of here, an exception
+            /// included - a later statement on this shared connection would otherwise write through it.
+            template <typename Work> static int statementsRunBy(SqliteDatabase &db, Work &&work)
+            {
+                int count = 0;
+                const auto traced = sqlite3_trace_v2(
+                    db.m_db,
+                    SQLITE_TRACE_STMT,
+                    [](unsigned, void *context, void *, void *) -> int
+                    {
+                        ++*static_cast<int *>(context);
+                        return 0;
+                    },
+                    &count);
+                if (traced != SQLITE_OK)
+                {
+                    return -1;
+                }
+                struct Untrace
+                {
+                    sqlite3 *connection;
+                    ~Untrace()
+                    {
+                        sqlite3_trace_v2(connection, 0, nullptr, nullptr);
+                    }
+                } untrace{db.m_db};
+                work();
+                return count;
+            }
+
             static int openStatements(SqliteDatabase &db)
             {
                 int count = 0;
@@ -4860,6 +4899,146 @@ namespace jucyaudio
                             }
                         }
                     }
+                }
+            }
+
+            // --- The Albums view adds up its albums with one query, not one per album and two per track (#86) ---
+            //
+            // AlbumsNode::prepareToShowData asked for each album's track ids and then loaded every track by id
+            // to sum its duration - on the message thread, whenever Albums was opened, sorted or searched. With
+            // 137k albums and 1.5M tracks that is millions of queries. Three albums are staged over the scanned
+            // tracks here; the view must report what SQL says and run a fixed number of statements.
+            {
+                SqliteDatabase side;
+                const auto libraryPath = pathToString(theTrackLibrary.getDatabaseFilePath());
+                const bool sideOpen = side.open(libraryPath);
+                const auto rootId = std::to_string(rootFolderId);
+                const bool staged = sideOpen && side.execute("DELETE FROM Albums WHERE album_artist = 'SelfTest';") &&
+                                    side.execute(std::format("INSERT INTO Albums (album_artist, title, folder_id) VALUES "
+                                                             "('SelfTest', 'SelfTest Album 1', {0}), ('SelfTest', 'SelfTest Album 2', {0}), "
+                                                             "('SelfTest', 'SelfTest Album 3', {0}), ('SelfTest', 'SelfTest Unrelated', {0});",
+                                        rootId)) &&
+                                    side.execute(std::format("UPDATE Tracks SET album_id = (SELECT album_id FROM Albums WHERE album_artist = 'SelfTest' "
+                                                             "AND folder_id = {} AND title = 'SelfTest Album ' || (1 + track_id % 3)) "
+                                                             "WHERE track_id IN (SELECT track_id FROM Tracks ORDER BY track_id LIMIT 9);",
+                                        rootId)) &&
+                                    side.execute(std::format("UPDATE Tracks SET album_id = (SELECT album_id FROM Albums WHERE album_artist = 'SelfTest' "
+                                                             "AND folder_id = {} AND title = 'SelfTest Unrelated') "
+                                                             "WHERE track_id IN (SELECT track_id FROM Tracks ORDER BY track_id LIMIT 2 OFFSET 9);",
+                                        rootId));
+                report.check(staged, "#86: three albums could be staged over the scanned tracks");
+
+                const auto expectedFor = [&side](const std::string &title)
+                {
+                    SqliteStatement totals{side,
+                        std::format("SELECT COUNT(t.track_id), COALESCE(SUM(t.duration), 0) FROM Albums a LEFT JOIN Tracks t ON t.album_id = a.album_id "
+                                    "WHERE a.album_artist = 'SelfTest' AND a.title = '{}';",
+                            title)};
+                    return (totals.isValid() && totals.getNextResult()) ? std::pair{totals.getInt64(0), totals.getInt64(1)}
+                                                                        : std::pair<int64_t, int64_t>{-1, -1};
+                };
+
+                auto *albums = new AlbumsNode{nullptr, "Albums", "album", "albums"};
+                EnsureNodeIsReleased releaseAlbums{albums};
+                INavigationNode &albumsView = *albums;
+                auto &sqliteTracks = dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase());
+                bool prepared = false;
+                const auto statements = SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(sqliteTracks),
+                    [&albumsView, &prepared]()
+                    {
+                        prepared = albumsView.prepareToShowData();
+                    });
+                report.check(prepared, "#86: the Albums view could be prepared");
+
+                int matched = 0;
+                int64_t stagedTracks = 0;
+                std::string firstMismatch;
+                for (const auto &title : {std::string{"SelfTest Album 1"}, std::string{"SelfTest Album 2"}, std::string{"SelfTest Album 3"}})
+                {
+                    const auto [count, duration] = expectedFor(title);
+                    stagedTracks += count;
+                    int64_t rows = 0;
+                    albumsView.getNumberOfRows(rows);
+                    for (RowIndex_t row = 0; row < rows; ++row)
+                    {
+                        const auto *album = albums->getAlbumInfoForRow(row);
+                        if (album != nullptr && album->albumArtist == "SelfTest" && album->title == title)
+                        {
+                            if (album->trackCount == count && album->totalDuration.count() == duration)
+                            {
+                                ++matched;
+                            }
+                            else if (firstMismatch.empty())
+                            {
+                                firstMismatch =
+                                    std::format("{}: {} tracks/{} ms, SQL {}/{}", title, album->trackCount, album->totalDuration.count(), count, duration);
+                            }
+                        }
+                    }
+                }
+                report.check(matched == 3,
+                    std::format("#86: each staged album shows its track count and length ({} of 3 match{}{})",
+                        matched,
+                        firstMismatch.empty() ? "" : "; ",
+                        firstMismatch));
+                report.check(stagedTracks >= 6 && statements >= 1 && statements <= 4,
+                    std::format("#86: preparing the view ran {} statements for albums holding {} tracks - a fixed few, not one per album and per track",
+                        statements,
+                        stagedTracks));
+                // The same totals through both of getAlbumTrackTotals' ways: indexed lookups for a few albums,
+                // one pass over Tracks for many - padded here past the crossover with ids no album has. And
+                // asking for no albums, as a search that matches nothing does, runs no query at all.
+                {
+                    auto &albumManager = theTrackLibrary.getAlbumManager();
+                    std::vector<AlbumId> stagedIds;
+                    SqliteStatement ids{
+                        side, "SELECT album_id FROM Albums WHERE album_artist = 'SelfTest' AND title LIKE 'SelfTest Album %' ORDER BY album_id;"};
+                    while (ids.isValid() && ids.getNextResult())
+                    {
+                        stagedIds.push_back(ids.getInt64(0));
+                    }
+                    auto manyIds = stagedIds;
+                    for (AlbumId missing = -1; manyIds.size() <= 6000; --missing)
+                    {
+                        manyIds.push_back(missing);
+                    }
+                    const auto few = albumManager.getAlbumTrackTotals(stagedIds);
+                    const auto many = albumManager.getAlbumTrackTotals(manyIds);
+                    bool same = stagedIds.size() == 3;
+                    std::string detail;
+                    for (const auto id : stagedIds)
+                    {
+                        const auto f = few.find(id);
+                        const auto m = many.find(id);
+                        const bool equal = f != few.end() && m != many.end() && f->second.trackCount == m->second.trackCount &&
+                                           f->second.totalDuration == m->second.totalDuration;
+                        same = same && equal;
+                        detail += std::format(" {}:{}/{}", id, f != few.end() ? f->second.trackCount : -1, m != many.end() ? m->second.trackCount : -1);
+                    }
+                    report.check(same,
+                        std::format("#86: a few albums and many give the same totals ({} staged ids, track counts few/many:{})", stagedIds.size(), detail));
+                    // Only what was asked for, on both sides of the crossover: the unrelated album has tracks too.
+                    const std::unordered_set<AlbumId> asked{manyIds.begin(), manyIds.end()};
+                    report.check(few.size() == 3 && many.size() == 3 &&
+                                     std::ranges::all_of(many,
+                                         [&asked](const auto &entry)
+                                         {
+                                             return asked.contains(entry.first);
+                                         }),
+                        std::format("#86: and neither answers for an album it was not asked about ({} and {} entries)", few.size(), many.size()));
+                    const auto none = SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(sqliteTracks),
+                        [&albumManager]()
+                        {
+                            std::ignore = albumManager.getAlbumTrackTotals({});
+                        });
+                    report.check(none == 0, std::format("#86: and asking for no albums runs no query ({} statements)", none));
+                }
+
+                if (sideOpen)
+                {
+                    std::ignore =
+                        side.execute("UPDATE Tracks SET album_id = NULL WHERE album_id IN (SELECT album_id FROM Albums WHERE album_artist = 'SelfTest');");
+                    std::ignore = side.execute("DELETE FROM Albums WHERE album_artist = 'SelfTest';");
                 }
             }
 

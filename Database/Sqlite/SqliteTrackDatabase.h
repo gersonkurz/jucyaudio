@@ -25,8 +25,13 @@ namespace jucyaudio
     namespace database
     {
 
+        struct SqliteDatabaseTestAccess;
+
         class SqliteTrackDatabase : public ITrackDatabase
         {
+            // The self test counts the statements run on this connection.
+            friend struct SqliteDatabaseTestAccess;
+
         public:
             SqliteTrackDatabase();
             ~SqliteTrackDatabase() override; // Important to override virtual destructor
