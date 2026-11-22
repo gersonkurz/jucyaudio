@@ -1333,7 +1333,18 @@ WHERE m.export_folder IS NULL
                         --it->second;
                     }
                 }
-                
+
+                // All of it or nothing, as the interface promises. A request for an occurrence the mix does
+                // not hold - [A, A] when one A is left - used to remove what it could and report success (#108).
+                for (const auto &[trackId, missing] : requestedCounts)
+                {
+                    if (missing > 0)
+                    {
+                        spdlog::error("Not removing from mix {}: {} requested occurrence(s) of track {} are not in it", mixId, missing, trackId);
+                        return transaction.rollback();
+                    }
+                }
+
                 // Sort the orders so we can calculate the shift correctly
                 std::sort(deletedOrders.begin(), deletedOrders.end());
 

@@ -3430,6 +3430,23 @@ namespace jucyaudio
                         mixes.removeMix(reorderMix.mixId);
                     }
 
+                    // (#108) A batch removal asking for more occurrences than the mix holds removes nothing and
+                    // says so. It removed what it could and reported success.
+                    {
+                        MixInfo partialMix{};
+                        partialMix.name = "SelfTest Partial Removal Mix";
+                        auto ab = buildTracks(2);
+                        report.check(mixes.createOrUpdateMix(partialMix, ab) && partialMix.mixId > 0, "#108: a mix [A B] could be created");
+                        report.check(!mixes.removeTracksFromMix(partialMix.mixId, {ab[0].trackId, ab[0].trackId}),
+                            "#108: removing A twice from a mix holding it once is refused");
+                        report.check(mixes.getMixTracks(partialMix.mixId).size() == 2,
+                            std::format("#108: and removes nothing ({} rows)", mixes.getMixTracks(partialMix.mixId).size()));
+                        report.check(mixes.removeTracksFromMix(partialMix.mixId, {ab[0].trackId}), "#108: removing A once succeeds");
+                        report.check(mixes.getMixTracks(partialMix.mixId).size() == 1,
+                            std::format("#108: and removes it ({} rows)", mixes.getMixTracks(partialMix.mixId).size()));
+                        mixes.removeMix(partialMix.mixId);
+                    }
+
                     // (f) A track deleted from the middle of the mix.
                     //
                     // Not a mix row whose track cannot be resolved: MixTracks.track_id is a foreign key
