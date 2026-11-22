@@ -89,13 +89,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
-#include <fstream>
-#include <iterator>
 #include <format>
+#include <fstream>
 #include <future>
+#include <iomanip>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <optional>
@@ -11311,6 +11312,108 @@ namespace jucyaudio
                     report.check(vacuumLine == lines.end(),
                         std::format("and logs nothing about VACUUM (logged: {})", vacuumLine == lines.end() ? std::string{"nothing"} : *vacuumLine));
                 }
+            }
+
+            // --- normalizeForCache answers plain ASCII without the OS, and timestamps format without a stream (#89) ---
+            //
+            // normalizeForCache ran every input through the platform's Unicode normalization and case
+            // folding - eight Win32 calls and four allocations on Windows - for every folder and file a scan
+            // walks. ASCII is already NFC, and both platforms fold exactly A-Z in that range, so it now
+            // returns noCaseKey's answer for ASCII. Non-ASCII still goes to the OS, and must still be both
+            // composed and folded.
+            {
+                report.check(normalizeForCache("C:\\Music\\ABC Def - 01.MP3") == "c:\\music\\abc def - 01.mp3",
+                    std::format("#89: an ASCII path is lowercased ('{}')", normalizeForCache("C:\\Music\\ABC Def - 01.MP3")));
+                report.check(normalizeForCache("\xC3\x84"
+                                               "BC") == "\xC3\xA4"
+                                                        "bc",
+                    "#89: a precomposed capital umlaut is still folded");
+                report.check(normalizeForCache("A\xCC\x88"
+                                               "BC") == "\xC3\xA4"
+                                                        "bc",
+                    "#89: and a decomposed one is still composed and folded");
+
+                // The shortcut and the OS give the same key for every ASCII character, alone and in names. This is
+                // what holds a scanned file to the row it already has: the scanner matches on these keys.
+                int asciiMismatches = 0;
+                std::string firstMismatch;
+                for (int c = 1; c < 0x80; ++c)
+                {
+                    const std::string one(1, static_cast<char>(c));
+                    const std::string inName = "Ab" + one + "Cd";
+                    for (const auto &probe : {one, inName})
+                    {
+                        if (normalizeForCache(probe) != normalizeForCacheViaOs(probe))
+                        {
+                            ++asciiMismatches;
+                            if (firstMismatch.empty())
+                            {
+                                firstMismatch = std::format("0x{:02x}", c);
+                            }
+                        }
+                    }
+                }
+                for (const std::string name : {"C:\\Music\\The Artist - Song (Live) [2024].FLAC", "/Volumes/MUSIC/ABBA/Waterloo.mp3", "K", "k", "ZZ Top"})
+                {
+                    if (normalizeForCache(name) != normalizeForCacheViaOs(name))
+                    {
+                        ++asciiMismatches;
+                        firstMismatch = firstMismatch.empty() ? name : firstMismatch;
+                    }
+                }
+                report.check(asciiMismatches == 0,
+                    std::format("#89: the ASCII shortcut and the OS agree on all of ASCII ({} mismatches, first {})", asciiMismatches, firstMismatch));
+
+                // An ASCII name still matches its Unicode equivalent, which takes the OS path: the Kelvin sign
+                // composes to K under NFC and folds to k.
+                report.check(normalizeForCache("K") == normalizeForCache("\xE2\x84\xAA"),
+                    std::format("#89: ASCII 'K' and the Kelvin sign give one key ('{}' and '{}')", normalizeForCache("K"), normalizeForCache("\xE2\x84\xAA")));
+
+#if defined(_WIN32)
+                // Windows only: macOS keeps the OS path for now (see normalizeForCache).
+                // Same length, one byte apart: the ASCII one must not pay for the OS round trip. Best of five
+                // runs each, so a scheduler pause in one run cannot decide it.
+                const std::string ascii(48, 'A');
+                std::string accented(46, 'A');
+                accented += "\xC3\x89";
+                const auto fastestOfFive = [](const std::string &input)
+                {
+                    double best = std::numeric_limits<double>::max();
+                    for (int run = 0; run < 5; ++run)
+                    {
+                        const auto started = std::chrono::steady_clock::now();
+                        std::size_t total = 0;
+                        for (int i = 0; i < 4000; ++i)
+                        {
+                            total += normalizeForCache(input).size();
+                        }
+                        const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
+                        best = total > 0 ? std::min(best, elapsed) : best;
+                    }
+                    return best;
+                };
+                const auto asciiMicros = fastestOfFive(ascii);
+                const auto accentedMicros = fastestOfFive(accented);
+                report.check(asciiMicros < accentedMicros * 0.5,
+                    std::format("#89: ASCII input skips the OS (best of five: {:.0f} us for 4000 ASCII names, {:.0f} us with one accent)",
+                        asciiMicros,
+                        accentedMicros));
+#endif
+
+                // timestampToString formats with strftime now; the text must be what std::put_time gave.
+                const auto stamp = std::chrono::system_clock::from_time_t(1700000000) + std::chrono::milliseconds{123};
+                const std::time_t asTime = std::chrono::system_clock::to_time_t(stamp);
+                std::tm local{};
+#if defined(_WIN32)
+                localtime_s(&local, &asTime);
+#else
+                localtime_r(&asTime, &local);
+#endif
+                std::ostringstream expected;
+                expected << std::put_time(&local, "%Y-%m-%d %H:%M");
+                report.check(timestampToString(stamp) == expected.str(),
+                    std::format("#89: a timestamp reads as before ('{}', expected '{}')", timestampToString(stamp), expected.str()));
+                report.check(timestampToString(Timestamp_t{}) == "Never", "#89: and an unset one still reads 'Never'");
             }
 
             writeResultsFile(resultsPath, "jucyaudio folder cache self test", report);

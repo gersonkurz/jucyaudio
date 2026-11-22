@@ -42,7 +42,8 @@ namespace jucyaudio
      * @param format The format string (default: "%Y-%m-%d %H:%M")
      * @return Formatted string representation of the timestamp, or "Never" if timestamp is default-initialized
      */
-    std::string timestampToString(const Timestamp_t &tp, const std::string &format = "%Y-%m-%d %H:%M");
+    inline constexpr std::string_view kDefaultTimestampFormat{"%Y-%m-%d %H:%M"};
+    std::string timestampToString(const Timestamp_t &tp, const std::string &format = std::string{kDefaultTimestampFormat});
 
     /**#include <sstream> // For std::ostringstream
 
@@ -230,6 +231,14 @@ namespace jucyaudio
      * @return A UTF-8 encoded, normalized, case-folded string.
      */
     std::string normalizeForCache(std::string_view input);
+
+    /**
+     * @brief normalizeForCache without its ASCII shortcut: always the platform's own normalization and
+     *        folding.
+     *
+     * For checks that the shortcut gives the same answer. Everything else calls normalizeForCache.
+     */
+    std::string normalizeForCacheViaOs(std::string_view input);
 
     /**
      * @brief Case-folds a name the way SQLite's built-in NOCASE collation does, and no further.

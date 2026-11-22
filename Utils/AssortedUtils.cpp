@@ -51,6 +51,18 @@ namespace jucyaudio
         localtime_r(&t, &tm_struct);
 #endif
 
+        // The default format, which every caller uses, is all digits and separators, so strftime gives
+        // the same text as std::put_time whatever the locale - without building a stream for every
+        // timestamp cell painted in the track list (#89). Any other format keeps the stream and its
+        // locale.
+        if (format == kDefaultTimestampFormat)
+        {
+            char buffer[32];
+            if (const auto written = std::strftime(buffer, sizeof(buffer), format.c_str(), &tm_struct); written > 0)
+            {
+                return std::string{buffer, written};
+            }
+        }
         std::ostringstream oss;
         oss << std::put_time(&tm_struct, format.c_str());
         return oss.str();
@@ -114,6 +126,25 @@ namespace jucyaudio
         return result;
     }
 
+#if defined(_WIN32) || defined(_WIN64)
+    namespace
+    {
+        // Pure ASCII is already in NFC, and the platform's case folding maps exactly A-Z to a-z in that
+        // range, so normalizeForCache can answer it without the OS. See normalizeForCache.
+        bool isAscii(std::string_view input) noexcept
+        {
+            for (const auto c : input)
+            {
+                if (static_cast<unsigned char>(c) >= 0x80)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    } // namespace
+#endif
+
     // Platform independent, unlike normalizeForCache below: SQLite folds A-Z and nothing else, on
     // every platform, so mirroring it needs no OS help.
     std::string noCaseKey(std::string_view input)
@@ -132,7 +163,7 @@ namespace jucyaudio
 
 #if defined(_WIN32) || defined(_WIN64)
     // Windows implementation using NormalizeString and LCMapStringEx
-    std::string normalizeForCache(std::string_view input)
+    std::string normalizeForCacheViaOs(std::string_view input)
     {
         if (input.empty())
         {
@@ -201,7 +232,7 @@ namespace jucyaudio
 
 #elif defined(__APPLE__)
     // macOS implementation using CoreFoundation
-    std::string normalizeForCache(std::string_view input)
+    std::string normalizeForCacheViaOs(std::string_view input)
     {
         if (input.empty())
         {
@@ -259,6 +290,25 @@ namespace jucyaudio
 #else
     #error "Unsupported platform - normalizeForCache requires Windows or macOS"
 #endif
+
+    std::string normalizeForCache(std::string_view input)
+    {
+        // Most paths and names are plain ASCII, and for those the answer is noCaseKey's: ASCII is
+        // already NFC, and LCMapStringEx folds exactly A-Z to a-z in that range. No OS calls, one
+        // allocation (#89) - this runs for every folder and file a scan walks, and twice per comparison
+        // when child folders are sorted. The self test compares the two paths over all of ASCII.
+        //
+        // Windows only for now. CoreFoundation should agree for the same reasons, and the same self-test
+        // check would show it, but that check has not run on macOS yet; these keys decide whether a
+        // scanned file is the track the library already has, so macOS keeps the OS path until it has.
+#if defined(_WIN32) || defined(_WIN64)
+        if (isAscii(input))
+        {
+            return noCaseKey(input);
+        }
+#endif
+        return normalizeForCacheViaOs(input);
+    }
 
     std::string getLowercaseExtension(const std::filesystem::path &path)
     {
