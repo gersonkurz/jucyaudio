@@ -30,8 +30,13 @@ namespace jucyaudio
          *
          * Inherits from ChangeListener to receive waveform thumbnail updates.
          */
-        class MixTrackComponent : public juce::Component, public juce::ChangeListener, public juce::Slider::Listener
-        {            
+        struct MixTrackComponentTestAccess;
+
+        class MixTrackComponent : public juce::Component, public juce::ChangeListener
+        {
+            // The self test drives the gain slider with mouse events.
+            friend struct MixTrackComponentTestAccess;
+
             /** @brief Thickness of the path between envelope points */
             static constexpr double ENVELOPE_PATH_LINE_THICKESS = 2.0f;
 
@@ -414,8 +419,8 @@ namespace jucyaudio
              */
             bool keyPressed(const juce::KeyPress &key) override;
 
-            /** @brief JUCE Slider::Listener callback */
-            void sliderValueChanged(juce::Slider* slider) override;
+            /** @brief Stores the gain slider's value through onGainAdjustmentChanged. See GainSlider. */
+            void commitGain();
 
             /**
              * @brief Converts a horizontal pixel coordinate into a logical time value.
@@ -457,7 +462,30 @@ namespace jucyaudio
             double m_pixelsPerSecond = 50.0;
             
             /** @brief Slider for per-track gain adjustment */
-            juce::Slider m_gainSlider;
+            /// @brief The gain slider, reporting each change synchronously, at the moment it is made.
+            ///
+            /// juce::Slider tells its listeners about a change asynchronously, and the message does not
+            /// carry the value: a listener reads the slider when the message arrives. With the change
+            /// reported only on mouse release (see the constructor), a second gesture begun before that
+            /// message is delivered would have its value saved by the first gesture's message, and two
+            /// releases could be merged into one save and one undo step. valueChanged() is the virtual
+            /// juce::Slider calls synchronously, just before it posts that message.
+            class GainSlider final : public juce::Slider
+            {
+            public:
+                std::function<void()> onCommit;
+
+            private:
+                void valueChanged() override
+                {
+                    if (onCommit)
+                    {
+                        onCommit();
+                    }
+                }
+            };
+
+            GainSlider m_gainSlider;
             
             /** @brief Index of the currently selected envelope point, if any */
             std::optional<size_t> m_selectedEnvelopePointIndex;

@@ -191,6 +191,22 @@ namespace jucyaudio
         /// What reportPendingFaults puts in the log, before it puts it there. Reading it is the only
         /// way to check *which* plugin a fault is attributed to, which is the half of the recording
         /// that a count cannot see.
+    } // namespace audio
+
+    namespace ui
+    {
+        /// @brief A track's gain slider, so a check can drive it the way a mouse drag does.
+        struct MixTrackComponentTestAccess
+        {
+            static juce::Slider &gainSlider(MixTrackComponent &component)
+            {
+                return component.m_gainSlider;
+            }
+        };
+    } // namespace ui
+
+    namespace audio
+    {
         /// @brief Where each Equalizer band keeps its coefficients, and which bands process() runs.
         struct EqualizerTestAccess
         {
@@ -9963,6 +9979,151 @@ namespace jucyaudio
                             }
                         }
                         report.check(first != nullptr, "#85: the timeline shows the mix's first track");
+
+                        // #96: a mouse gesture on a track's gain slider commits once, on release. The handler
+                        // writes the row, records an undo step and reloads the mix into the audio engine, and
+                        // it used to run for every value a drag passed through. Real mouse events, through
+                        // juce::Slider's own handlers, and the real handler for the first gesture.
+                        if (first != nullptr)
+                        {
+                            const auto mouse = juce::Desktop::getInstance().getMainMouseSource();
+                            const auto mouseEvent = [&mouse](juce::Slider &slider, float x, float downX, bool dragged)
+                            {
+                                const auto now = juce::Time::getCurrentTime();
+                                const auto y = static_cast<float>(slider.getHeight()) / 2.0f;
+                                return juce::MouseEvent{mouse,
+                                    {x, y},
+                                    juce::ModifierKeys{juce::ModifierKeys::leftButtonModifier},
+                                    juce::MouseInputSource::defaultPressure,
+                                    juce::MouseInputSource::defaultOrientation,
+                                    juce::MouseInputSource::defaultRotation,
+                                    juce::MouseInputSource::defaultTiltX,
+                                    juce::MouseInputSource::defaultTiltY,
+                                    &slider,
+                                    &slider,
+                                    now,
+                                    {downX, y},
+                                    now,
+                                    1,
+                                    dragged};
+                            };
+                            // Press at one value, drag through the others, and optionally release at the last.
+                            const auto gesture = [&mouseEvent](juce::Slider &slider, std::initializer_list<double> values, bool release)
+                            {
+                                const auto downX = static_cast<float>(slider.getPositionOfValue(*values.begin()));
+                                slider.mouseDown(mouseEvent(slider, downX, downX, false));
+                                float x = downX;
+                                for (auto it = std::next(values.begin()); it != values.end(); ++it)
+                                {
+                                    x = static_cast<float>(slider.getPositionOfValue(*it));
+                                    slider.mouseDrag(mouseEvent(slider, x, downX, true));
+                                }
+                                if (release)
+                                {
+                                    slider.mouseUp(mouseEvent(slider, x, downX, true));
+                                }
+                            };
+                            const auto storedGain = [undoMixId]()
+                            {
+                                const auto rows = theTrackLibrary.getMixManager().getMixTracks(undoMixId);
+                                return rows.empty() ? -1.0f : rows.front().gainAdjustment;
+                            };
+
+                            // Widened for the gesture: a track view is as wide as the track is long at the
+                            // timeline's zoom, which can leave the slider a few pixels across.
+                            const auto boundsBefore = first->getBounds();
+                            first->setSize(1000, first->getHeight());
+                            auto &slider = ui::MixTrackComponentTestAccess::gainSlider(*first);
+                            report.check(slider.getWidth() > 50, std::format("#96: the first track's gain slider is laid out ({} px)", slider.getWidth()));
+
+                            // The real handler: a drag from 2.0 through 2.5 to 3.0.
+                            const auto gainBefore = storedGain();
+                            gesture(slider, {2.0, 2.5, 3.0}, false);
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                            const auto gainWhileHeld = storedGain();
+                            report.check(gainWhileHeld == gainBefore,
+                                std::format("#96: a gain drag writes nothing while the button is held (stored {}, was {})", gainWhileHeld, gainBefore));
+                            // Released, and the message queue deliberately not run: what is stored is decided
+                            // at release, not when juce::Slider's asynchronous listener message arrives.
+                            slider.mouseUp(mouseEvent(slider, static_cast<float>(slider.getPositionOfValue(3.0)), 0.0f, true));
+                            const auto gainAfterRelease = storedGain();
+                            report.check(std::abs(gainAfterRelease - 3.0f) < 0.001f,
+                                std::format("#96: and stores the value it ends on, at release ({}, slider {})", gainAfterRelease, slider.getValue()));
+
+                            // A second gesture begun before the first one's message is delivered.
+                            gesture(slider, {3.0, 3.5}, false);
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                            const auto gainDuringSecond = storedGain();
+                            report.check(std::abs(gainDuringSecond - 3.0f) < 0.001f,
+                                std::format("#96: a second gesture held after the first was released leaves the first's value stored ({})", gainDuringSecond));
+                            slider.mouseUp(mouseEvent(slider, static_cast<float>(slider.getPositionOfValue(3.5)), 0.0f, true));
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                            const auto gainAfterSecond = storedGain();
+                            report.check(
+                                std::abs(gainAfterSecond - 3.5f) < 0.001f, std::format("#96: and its own release stores its value ({})", gainAfterSecond));
+
+                            // One undo step per gesture.
+                            const bool firstUndo = theUndoManager.canUndo(undoMixId) && theUndoManager.undo(undoMixId);
+                            const auto gainAfterFirstUndo = storedGain();
+                            const bool secondUndo = theUndoManager.canUndo(undoMixId) && theUndoManager.undo(undoMixId);
+                            const auto gainAfterSecondUndo = storedGain();
+                            report.check(firstUndo && std::abs(gainAfterFirstUndo - 3.0f) < 0.001f && secondUndo && gainAfterSecondUndo == gainBefore,
+                                std::format(
+                                    "#96: as one undo step each - undo gives {} then {} (was {})", gainAfterFirstUndo, gainAfterSecondUndo, gainBefore));
+
+                            first->setBounds(boundsBefore);
+
+                            // From here on a counter, so nothing else is written.
+                            const auto *trackInfo = loader.getTrackInfoForRow(0);
+                            report.check(trackInfo != nullptr, "#96: the first track's details are at hand for standalone track views");
+                            if (trackInfo != nullptr)
+                            {
+                                juce::AudioFormatManager formats;
+                                formats.registerBasicFormats();
+                                juce::AudioThumbnailCache thumbnails{4};
+                                int commits = 0;
+                                const auto makeTrackView = [&](float gain)
+                                {
+                                    auto mixTrack = loader.getMixTracks().front();
+                                    mixTrack.gainAdjustment = gain;
+                                    auto view = std::make_unique<ui::MixTrackComponent>(mixTrack, *trackInfo, formats, thumbnails);
+                                    view->setSize(1000, ui::MixTrackComponent::TOTAL_COMPONENT_HEIGHT);
+                                    view->onGainAdjustmentChanged = [&commits](int, float)
+                                    {
+                                        ++commits;
+                                    };
+                                    return view;
+                                };
+
+                                // A gesture the view is destroyed in the middle of - the mix being unloaded
+                                // under a held mouse button - commits nothing.
+                                {
+                                    auto view = makeTrackView(1.0f);
+                                    gesture(ui::MixTrackComponentTestAccess::gainSlider(*view), {1.0, 2.0, 3.0}, false);
+                                    view.reset();
+                                    juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                                    report.check(
+                                        commits == 0, std::format("#96: a gesture cut short by the view going away commits nothing ({} commits)", commits));
+                                }
+
+                                // A stored gain finer than the slider's steps survives a drag that returns to
+                                // where it started.
+                                {
+                                    auto view = makeTrackView(1.234f);
+                                    auto &fine = ui::MixTrackComponentTestAccess::gainSlider(*view);
+                                    gesture(fine, {1.23, 2.0, 1.23}, true);
+                                    juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                                    report.check(commits == 0, std::format("#96: a drag back to where it started commits nothing ({} commits)", commits));
+                                }
+
+                                // A change that is not a mouse gesture - the text box, the keyboard - is one change.
+                                {
+                                    auto view = makeTrackView(1.0f);
+                                    ui::MixTrackComponentTestAccess::gainSlider(*view).setValue(1.5, juce::sendNotificationSync);
+                                    report.check(commits == 1, std::format("#96: a change that is not a gesture is committed at once ({} commits)", commits));
+                                }
+                            }
+                        }
                         const auto rowsBefore = loader.getMixTracks().size();
                         // A value nothing would compute: the rows here all start at zero, so the mix is as long with
                         // one track as with three, and only a refresh can put the computed length back.

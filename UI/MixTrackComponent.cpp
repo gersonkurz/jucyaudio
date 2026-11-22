@@ -63,11 +63,20 @@ namespace jucyaudio
             m_gainSlider.setDoubleClickReturnValue(true, 1.0);
             m_gainSlider.setPopupDisplayEnabled(true, true, this);
             m_gainSlider.setTextValueSuffix("x volume");
+
+            // A mouse gesture reports one change, on release, and only if the value it ends on differs
+            // from the one it started on (compared in the slider's own steps). commitGain's handler
+            // writes the row to the database, records an undo step and reloads the whole mix into the
+            // audio engine; without this a drag ran all of that for every pixel the mouse moved (#96). A
+            // gesture the slider is destroyed in the middle of reports nothing. Changes that are not
+            // mouse gestures - the text box, the keyboard, the wheel - are reported as they happen.
+            m_gainSlider.setChangeNotificationOnlyOnRelease(true);
             
-            // Temporarily remove listener to prevent callback during initialization
-            m_gainSlider.removeListener(this); 
-            m_gainSlider.setValue(m_mixTrack.gainAdjustment, juce::dontSendNotification); // Set initial value without sending notification
-            m_gainSlider.addListener(this); // Re-add listener
+            m_gainSlider.setValue(m_mixTrack.gainAdjustment, juce::dontSendNotification); // no commit for the initial value
+            m_gainSlider.onCommit = [this]()
+            {
+                commitGain();
+            };
 
             addAndMakeVisible(m_gainSlider);
         }
@@ -1140,15 +1149,14 @@ namespace jucyaudio
             }
         }
 
-        void MixTrackComponent::sliderValueChanged(juce::Slider* slider)
+        void MixTrackComponent::commitGain()
         {
-            if (slider == &m_gainSlider)
+            // Once per gesture, not per pixel, and with the value of the gesture that made it: see
+            // setChangeNotificationOnlyOnRelease in the constructor, and GainSlider.
+            m_mixTrack.gainAdjustment = (float)m_gainSlider.getValue();
+            if (onGainAdjustmentChanged)
             {
-                m_mixTrack.gainAdjustment = (float)m_gainSlider.getValue();
-                if (onGainAdjustmentChanged)
-                {
-                    onGainAdjustmentChanged(m_mixTrack.orderInMix, m_mixTrack.gainAdjustment);
-                }
+                onGainAdjustmentChanged(m_mixTrack.orderInMix, m_mixTrack.gainAdjustment);
             }
         }
 
