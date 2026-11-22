@@ -62,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The filter box in the toolbar takes the width the buttons leave, at least 200 px, instead of a fixed 200 px, and has a button that clears it and shows everything again (#71)
 - The export dialog can rename the mix, so renaming and exporting no longer need two dialogs. The track title, track number and output filename follow the new name unless you have edited them yourself
 - Updated JUCE from 9.0.0 to 9.0.2
+- Windows release builds link with `/OPT:REF /OPT:ICF`, which `/DEBUG` had switched off; the x64 executable shrinks from 27.9 MB to 14.2 MB. SQLite is compiled with `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_USE_ALLOCA`, so its allocations no longer take a global mutex for statistics nothing reads (#99)
 
 ### Fixed
 - Fix shuffle and repeat mode persistence by saving to TOML backend

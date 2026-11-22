@@ -26,7 +26,9 @@ list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 if(MSVC)
     # Visual Studio: Add debug info to Release builds
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Zi")
-    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG")
+    # /DEBUG turns off the linker's /OPT:REF and /OPT:ICF unless they are asked for explicitly, which
+    # left unreferenced functions and duplicate COMDATs in the release binary (#99).
+    set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Zi /DNDEBUG")
     set(CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO "/DEBUG")
 else()
@@ -955,6 +957,11 @@ endif()
 # Special handling for sqlite3.c to avoid warnings
 set_source_files_properties(Database/Sqlite/sqlite3.c PROPERTIES
     COMPILE_FLAGS "$<IF:$<PLATFORM_ID:Windows>,-w,-w>"
+    # Two of SQLite's recommended compile-time options (sqlite.org/compile.html#recommended_compile_time_options),
+    # neither of which changes what a query returns (#99). MEMSTATUS=0 stops every sqlite3_malloc and
+    # sqlite3_free taking a global mutex to keep allocation statistics nothing here reads; USE_ALLOCA
+    # takes some short-lived buffers from the stack instead of the heap.
+    COMPILE_DEFINITIONS "SQLITE_DEFAULT_MEMSTATUS=0;SQLITE_USE_ALLOCA"
 )
 
 # --- Post-Build Step: Copy Resources (Modern Approach) ---
