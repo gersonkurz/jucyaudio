@@ -11,8 +11,13 @@ namespace jucyaudio
 {
     namespace database
     {
+        struct SqliteDatabaseTestAccess;
+
         class SqliteStatement final
         {
+            // The self test reads back the SQL a statement was prepared with.
+            friend struct SqliteDatabaseTestAccess;
+
         public:
             SqliteStatement(SqliteDatabase &db, std::string_view statement);
             SqliteStatement(SqliteDatabase &db);

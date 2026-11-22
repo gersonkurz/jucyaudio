@@ -153,12 +153,46 @@ namespace jucyaudio
             }
             if (args.sortBy.empty())
                 return;
+
+            // NOCASE only where it can matter. On an INTEGER column it changes no order - the values compare
+            // as numbers whatever the collation - but it does stop SQLite from walking that column's index,
+            // which is BINARY, so sorting the library by BPM built a temporary B-tree of the whole result
+            // instead (#87). The same holds for any integer column that has, or is given, an index; columns
+            // without one are sorted the same way either way. Text columns, and anything not known to be an
+            // integer column of Tracks (an expression, say), keep NOCASE as before.
+            static const std::unordered_set<std::string_view> integerColumns{"track_id",
+                "folder_id",
+                "last_modified_fs",
+                "filesize_bytes",
+                "date_added",
+                "last_scanned",
+                "track_number",
+                "disc_number",
+                "year",
+                "duration",
+                "samplerate",
+                "channels",
+                "bitrate",
+                "bpm",
+                "intro_end",
+                "outro_start",
+                "rating",
+                "liked_status",
+                "play_count",
+                "last_played",
+                "is_missing",
+                "album_id"};
             writer.append(" ORDER BY ");
             for (size_t i = 0; i < args.sortBy.size(); ++i)
             {
+                const auto &column = args.sortBy[i].columnName;
                 writer.append(i == 0 ? "" : ", ");
-                writer.append(args.sortBy[i].columnName);
-                writer.append(args.sortBy[i].descending ? " COLLATE NOCASE DESC" : " COLLATE NOCASE ASC");
+                writer.append(column);
+                if (!integerColumns.contains(column))
+                {
+                    writer.append(" COLLATE NOCASE");
+                }
+                writer.append(args.sortBy[i].descending ? " DESC" : " ASC");
             }
         }
 

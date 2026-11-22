@@ -44,6 +44,7 @@
 #include <Database/Sqlite/SqliteDatabase.h>
 #include <Database/Sqlite/SqliteFolderDatabase.h>
 #include <Database/Sqlite/SqliteStatement.h>
+#include <Database/Sqlite/SqliteStatementConstruction.h>
 #include <Database/Sqlite/SqliteTrackDatabase.h>
 #include <Database/Sqlite/SqliteTransaction.h>
 #include <Database/Sqlite/SqliteWorkingSetManager.h>
@@ -133,6 +134,13 @@ namespace jucyaudio
         /// connection open for good. Counting them is the only way to see the leak from outside.
         struct SqliteDatabaseTestAccess
         {
+            /// @brief The SQL a statement was prepared with.
+            static std::string sqlOf(const SqliteStatement &stmt)
+            {
+                const char *text = stmt.m_statement != nullptr ? sqlite3_sql(stmt.m_statement) : nullptr;
+                return text != nullptr ? std::string{text} : std::string{};
+            }
+
             /// @brief The library's own connection, for counting what a node runs on it.
             static SqliteDatabase &connectionOf(SqliteTrackDatabase &tracks)
             {
@@ -5040,6 +5048,46 @@ namespace jucyaudio
                         side.execute("UPDATE Tracks SET album_id = NULL WHERE album_id IN (SELECT album_id FROM Albums WHERE album_artist = 'SelfTest');");
                     std::ignore = side.execute("DELETE FROM Albums WHERE album_artist = 'SelfTest';");
                 }
+            }
+
+            // --- Sorting by a number walks that column's index instead of sorting the whole result (#87) ---
+            //
+            // addOrderByClause put COLLATE NOCASE on every sort column. On an INTEGER column that changes no
+            // order, but the column's index is BINARY, so SQLite could not use it and built a temporary B-tree
+            // of the whole library to sort by BPM. The query plan says which it does.
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
+                const auto planFor = [&connection](const std::string &column)
+                {
+                    TrackQueryArgs args{};
+                    args.sortBy = {SortOrderInfo{column, false}};
+                    args.usePaging = true;
+                    std::string sql;
+                    {
+                        SqliteStatement select{connection};
+                        SqliteStatementConstruction build{select};
+                        if (build.createSelectStatement(args))
+                        {
+                            sql = SqliteDatabaseTestAccess::sqlOf(select);
+                        }
+                    }
+                    std::string plan;
+                    if (!sql.empty())
+                    {
+                        SqliteStatement explain{connection, "EXPLAIN QUERY PLAN " + sql};
+                        while (explain.isValid() && explain.getNextResult())
+                        {
+                            plan += explain.getText(3) + "; ";
+                        }
+                    }
+                    return plan;
+                };
+                const auto bpmPlan = planFor("bpm");
+                report.check(bpmPlan.find("idx_tracks_bpm") != std::string::npos && bpmPlan.find("TEMP B-TREE FOR ORDER BY") == std::string::npos,
+                    std::format("#87: sorting by BPM walks its index, no temporary sort ('{}')", bpmPlan));
+                const auto titlePlan = planFor("title");
+                report.check(titlePlan.find("idx_tracks_title") != std::string::npos && titlePlan.find("TEMP B-TREE FOR ORDER BY") == std::string::npos,
+                    std::format("#87: sorting by title still walks its NOCASE index ('{}')", titlePlan));
             }
 
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
