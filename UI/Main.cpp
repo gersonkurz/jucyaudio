@@ -339,6 +339,10 @@ namespace jucyaudio
 
                 splashScreen = nullptr;
                 spdlog::info("Initialization complete");
+                if (const auto sinceStart = millisecondsSinceProcessStart())
+                {
+                    spdlog::info("[Startup] The main window is up {} ms after the process started.", *sinceStart);
+                }
             }
         private:
             std::filesystem::path m_configRoot;  // Cached config root path
@@ -673,6 +677,12 @@ namespace jucyaudio
                     // 5. Test log message
                     spdlog::info("---------------------------------------------------------");
                     spdlog::info("jucyaudio Application Started. Logging initialised.");
+                    // Everything before this line - loading the executable and its DLLs, static initialisation - has
+                    // no timestamps of its own (#73).
+                    if (const auto sinceStart = millisecondsSinceProcessStart())
+                    {
+                        spdlog::info("[Startup] Logging began {} ms after the process started.", *sinceStart);
+                    }
 
                     try
                     {

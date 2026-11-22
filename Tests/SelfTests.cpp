@@ -9425,6 +9425,21 @@ namespace jucyaudio
                 }
             }
 
+            // --- 15. The process start is measurable, for the startup log lines (#73) ---
+            {
+                const auto first = millisecondsSinceProcessStart();
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                const auto second = millisecondsSinceProcessStart();
+#if JUCE_WINDOWS
+                report.check(first.has_value() && second.has_value() && *first > 0 && *second >= *first + 15 && *second < 24LL * 3600 * 1000,
+                    std::format("#73: the time since the process started is known and moves with the clock ({} ms, then {} ms)",
+                        first.value_or(-1),
+                        second.value_or(-1)));
+#else
+                report.check(!first.has_value(), "#73: where it is not implemented, the time since the process started is reported as unknown");
+#endif
+            }
+
             writeResultsFile(resultsPath, "jucyaudio timeline self test", report);
             spdlog::info("[SelfTest] Timeline test finished with {} failure(s). Results: {}", report.failures(), pathToString(resultsPath));
             return report.failures() == 0 ? 0 : 1;
