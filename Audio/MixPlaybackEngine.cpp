@@ -552,7 +552,11 @@ namespace jucyaudio
 
         void MixPlaybackEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo &bufferToFill)
         {
-            if (!m_mixLoader || !m_isPrepared || m_isPaused)
+            // No m_mixLoader check here: it is a plain pointer the message thread writes, and reading it
+            // on this thread was a data race (#102). The published state answers the same question - it
+            // is null exactly when no mix is loaded (unloadMixInternal swaps it out before clearing the
+            // loader, loadMix sets the loader before publishing it) - and is checked below.
+            if (!m_isPrepared || m_isPaused)
             {
                 bufferToFill.clearActiveBufferRegion();
                 return;
