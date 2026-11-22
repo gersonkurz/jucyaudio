@@ -52,6 +52,7 @@
 
 #include <Audio/Plugins/MasterPluginChainPersistence.h>
 #include <Audio/Plugins/PluginChain.h>
+#include <Audio/Reverb.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
 #include <UI/DynamicColumnManager.h>
@@ -103,6 +104,23 @@
 
 namespace jucyaudio
 {
+    namespace util
+    {
+        /// @brief Takes and gives back a SettingsHandoff's guard, as the message thread does mid-write.
+        struct SettingsHandoffTestAccess
+        {
+            template <typename T> static bool hold(SettingsHandoff<T> &handoff)
+            {
+                return !handoff.m_guard.test_and_set(std::memory_order_acquire);
+            }
+
+            template <typename T> static void release(SettingsHandoff<T> &handoff)
+            {
+                handoff.m_guard.clear(std::memory_order_release);
+            }
+        };
+    } // namespace util
+
     namespace database
     {
         /// @brief How many prepared statements are still open on a connection.
@@ -171,6 +189,20 @@ namespace jucyaudio
         /// What reportPendingFaults puts in the log, before it puts it there. Reading it is the only
         /// way to check *which* plugin a fault is attributed to, which is the half of the recording
         /// that a count cannot see.
+        /// @brief Reverb's settings handoff, so a check can hold it, and the settings it runs with.
+        struct ReverbTestAccess
+        {
+            static util::SettingsHandoff<model::ReverbSettings> &pending(Reverb &reverb)
+            {
+                return reverb.pendingSettings;
+            }
+
+            static model::ReverbSettings current(const Reverb &reverb)
+            {
+                return reverb.currentSettings;
+            }
+        };
+
         struct PluginChainTestAccess
         {
             static std::vector<std::string> pendingFaultNames(const PluginChain &chain)
@@ -8634,6 +8666,53 @@ namespace jucyaudio
                     chain.reportPendingFaults();
                     report.check(chain.pendingFaultCount() == 0, "and the next report drains it");
                     report.check(jucyaudio::audio::PluginChainTestAccess::droppedFaults(chain) == 0, "along with what was dropped while they collided");
+                }
+
+                // --- the reverb does not wait on the audio thread for new settings (#97) ---
+                //
+                // Reverb::process, called from the audio callback, took a mutex to read new settings,
+                // the same lock the message thread holds while it writes them - so moving a reverb
+                // slider could make the audio callback wait on the message thread. It also read the
+                // change flag, applied, and only then cleared it, so a change that arrived in between
+                // was lost. process now tries the settings handoff once, and a change that finds it
+                // busy stays pending for the next block.
+                {
+                    audio::Reverb reverb;
+                    reverb.prepare(juce::dsp::ProcessSpec{44100.0, 64, 2});
+                    juce::AudioBuffer<float> buffer{2, 64};
+                    buffer.clear();
+                    juce::dsp::AudioBlock<float> block{buffer};
+
+                    audio::model::ReverbSettings changed{};
+                    changed.roomSize = 0.9f;
+                    reverb.updateParameters(changed);
+
+                    // The message thread, mid-write, as far as the audio thread can tell.
+                    std::atomic<bool> held{false};
+                    std::thread holder{[&reverb, &held]
+                        {
+                            auto &handoff = audio::ReverbTestAccess::pending(reverb);
+                            held.store(util::SettingsHandoffTestAccess::hold(handoff));
+                            std::this_thread::sleep_for(std::chrono::milliseconds{300});
+                            util::SettingsHandoffTestAccess::release(handoff);
+                        }};
+                    while (!held.load())
+                    {
+                        std::this_thread::yield();
+                    }
+
+                    const auto started = std::chrono::steady_clock::now();
+                    reverb.process(block);
+                    const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                    holder.join();
+
+                    report.check(waited < 100, std::format("a block processed while the settings are being written does not wait for them ({} ms)", waited));
+                    const auto whileHeld = audio::ReverbTestAccess::current(reverb).roomSize;
+                    report.check(whileHeld != changed.roomSize, std::format("so the new settings are not applied in that block (room size {:.2f})", whileHeld));
+
+                    reverb.process(block);
+                    const auto afterwards = audio::ReverbTestAccess::current(reverb).roomSize;
+                    report.check(afterwards == changed.roomSize, std::format("and the next block applies them - the change stayed pending (room size {:.2f})", afterwards));
                 }
 
                 // --- the chain is not reconfigured while the audio thread is running it (#97) ---

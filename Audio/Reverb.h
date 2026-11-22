@@ -3,18 +3,23 @@
 #include <Audio/Model/ReverbSettings.h>
 #include <atomic>
 #include <juce_dsp/juce_dsp.h>
-#include <mutex>
+#include <Utils/SettingsHandoff.h>
 
 namespace jucyaudio
 {
     namespace audio
     {
+        struct ReverbTestAccess;
+
         /**
          * Master reverb processor for the application.
          * Thread-safe for use in real-time audio context.
          */
         class Reverb
         {
+            // The self test holds the settings handoff to show that process() does not wait for it.
+            friend struct ReverbTestAccess;
+
         public:
             Reverb();
             ~Reverb();
@@ -42,11 +47,6 @@ namespace jucyaudio
              */
             void updateParameters(const model::ReverbSettings &settings);
 
-            /**
-             * Get the current reverb settings
-             */
-            model::ReverbSettings getCurrentSettings() const;
-
         private:
             // The JUCE reverb processor
             juce::dsp::Reverb reverb;
@@ -54,17 +54,20 @@ namespace jucyaudio
             // Current sample rate (needed for parameter updates)
             double sampleRate{44100.0};
 
-            // Thread-safe parameter management
             std::atomic<bool> bypassFlag{false};
-            std::atomic<bool> parametersChanged{false};
 
-            // Pending settings to be applied on audio thread
-            mutable std::mutex settingsMutex;
-            model::ReverbSettings pendingSettings;
+            // Settings on their way from updateParameters to the audio thread. See SettingsHandoff:
+            // process() takes them only if the message thread is not writing, and never waits. It used
+            // to take a mutex the message thread holds while writing, so the audio callback could wait
+            // on it (#97).
+            util::SettingsHandoff<model::ReverbSettings> pendingSettings;
+
+            // The settings the reverb runs with. Written by prepare() and by process() on the audio
+            // thread; nothing else reads them.
             model::ReverbSettings currentSettings;
 
-            // Apply pending parameter changes (called on audio thread)
-            void applyPendingParameters();
+            /// @brief Hands settings to the JUCE reverb. Touches no lock and does not log.
+            void applySettings(const model::ReverbSettings &settings);
         };
     } // namespace audio
 } // namespace jucyaudio

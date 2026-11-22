@@ -5,12 +5,7 @@ namespace jucyaudio
 {
     namespace audio
     {
-        Reverb::Reverb()
-        {
-            // Initialize with default settings
-            currentSettings = model::ReverbSettings{};
-            pendingSettings = currentSettings;
-        }
+        Reverb::Reverb() = default;
 
         Reverb::~Reverb() = default;
 
@@ -19,8 +14,13 @@ namespace jucyaudio
             sampleRate = spec.sampleRate;
             reverb.prepare(spec);
 
-            // Apply initial parameters
-            applyPendingParameters();
+            // Apply initial parameters: whatever was published before the device started, or what
+            // this reverb already ran with.
+            if (const auto settings = pendingSettings.takeWaiting())
+            {
+                currentSettings = *settings;
+            }
+            applySettings(currentSettings);
 
             spdlog::debug("Reverb prepared: sample rate = {}, block size = {}, channels = {}", spec.sampleRate, spec.maximumBlockSize, spec.numChannels);
         }
@@ -31,11 +31,14 @@ namespace jucyaudio
             if (bypassFlag.load(std::memory_order_acquire))
                 return;
 
-            // Apply any pending parameter changes
-            if (parametersChanged.load(std::memory_order_acquire))
+            // Apply new settings if there are any and the message thread is not writing them; if it
+            // is, they stay pending for the next block. The pending flag lives inside the handoff, so a
+            // change that arrives while one is being applied is not lost, as it was when a separate
+            // flag was cleared after applying.
+            if (const auto settings = pendingSettings.tryTake())
             {
-                applyPendingParameters();
-                parametersChanged.store(false, std::memory_order_release);
+                currentSettings = *settings;
+                applySettings(currentSettings);
             }
 
             // Process the audio through the reverb
@@ -51,29 +54,21 @@ namespace jucyaudio
 
         void Reverb::updateParameters(const model::ReverbSettings &settings)
         {
-            {
-                std::lock_guard<std::mutex> lock(settingsMutex);
-                pendingSettings = settings;
-                bypassFlag.store(!settings.isActive, std::memory_order_release);
-                parametersChanged.store(true, std::memory_order_release);
-            }
+            pendingSettings.publish(settings);
+            bypassFlag.store(!settings.isActive, std::memory_order_release);
+
+            // Logged here, on the caller's thread, rather than where the audio thread applies them.
+            spdlog::trace("Reverb parameters updated: room={:.2f}, damp={:.2f}, wet={:.2f}, dry={:.2f}, width={:.2f}, freeze={}",
+                settings.roomSize,
+                settings.damping,
+                settings.wetLevel,
+                settings.dryLevel,
+                settings.width,
+                settings.freezeMode > 0.5f ? "on" : "off");
         }
 
-        model::ReverbSettings Reverb::getCurrentSettings() const
+        void Reverb::applySettings(const model::ReverbSettings &settings)
         {
-            std::lock_guard<std::mutex> lock(settingsMutex);
-            return currentSettings;
-        }
-
-        void Reverb::applyPendingParameters()
-        {
-            model::ReverbSettings settings;
-            {
-                std::lock_guard<std::mutex> lock(settingsMutex);
-                settings = pendingSettings;
-                currentSettings = settings;
-            }
-
             // Create JUCE reverb parameters structure
             juce::dsp::Reverb::Parameters params;
 
@@ -87,14 +82,6 @@ namespace jucyaudio
 
             // Apply to the reverb processor
             reverb.setParameters(params);
-
-            spdlog::trace("Reverb parameters updated: room={:.2f}, damp={:.2f}, wet={:.2f}, dry={:.2f}, width={:.2f}, freeze={}",
-                params.roomSize,
-                params.damping,
-                params.wetLevel,
-                params.dryLevel,
-                params.width,
-                params.freezeMode > 0.5f ? "on" : "off");
         }
     } // namespace audio
 } // namespace jucyaudio
