@@ -205,8 +205,11 @@ namespace jucyaudio
             {
                 playbackPosition = playbackController->getCurrentPositionSeconds();
                 spdlog::debug("TimelineComponent: Was playing at position {}. Stopping playback.", playbackPosition);
+                // No sleep after this: it used to wait 50 ms on the message thread "for the audio
+                // thread to stop", which it does not need to. The engine plays from its own published
+                // state, which the edits below do not touch, and the controller's state is atomic
+                // (#96, #101).
                 playbackController->stop();
-                juce::Thread::sleep(50); // Give audio thread a moment to stop
             }
 
             // 4. Remove exactly the selected row from the mix
@@ -608,8 +611,11 @@ namespace jucyaudio
             {
                 playbackPosition = playbackController->getCurrentPositionSeconds();
                 spdlog::debug("TimelineComponent: Was playing at position {}. Stopping playback.", playbackPosition);
+                // No sleep after this: it used to wait 50 ms on the message thread "for the audio
+                // thread to stop", which it does not need to. The engine plays from its own published
+                // state, which the edits below do not touch, and the controller's state is atomic
+                // (#96, #101).
                 playbackController->stop();
-                juce::Thread::sleep(50); // Give audio thread a moment to stop
             }
 
             auto mixInfo = m_mixLoader->getMixInfo();

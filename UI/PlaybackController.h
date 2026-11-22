@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <juce_graphics/juce_graphics.h>
 #include <juce_audio_basics/juce_audio_basics.h>
@@ -116,7 +118,7 @@ namespace jucyaudio
             void playMixFrom(double absoluteTimelineSeconds);
             
             // State query
-            PlayerState getState() const { return m_currentState; }
+            PlayerState getState() const { return m_currentState.load(); }
 
             // Main control methods - behavior depends on current state
             void play();    // Resume from pause or start from beginning
@@ -222,7 +224,8 @@ namespace jucyaudio
             bool m_isDevicePrepared{false};
             
             // Current state
-            PlayerState m_currentState{PlayerState::Silence};
+            // Atomic: written on the message thread, read by getNextAudioBlock on the audio thread (#101).
+            std::atomic<PlayerState> m_currentState{PlayerState::Silence};
             juce::File m_currentFile;
             
             // Position tracking (absolute timeline position in seconds)

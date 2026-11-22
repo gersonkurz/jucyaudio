@@ -52,7 +52,7 @@ namespace jucyaudio
                 return;
             }
 
-            const auto oldState = m_currentState;
+            const auto oldState = m_currentState.load();
             m_currentState = newState;
             
             spdlog::info("[PlaybackController] State transition: {} -> {}", 
@@ -96,11 +96,14 @@ namespace jucyaudio
 
         void PlaybackController::getNextAudioBlock(const juce::AudioSourceChannelInfo &bufferToFill)
         {
-            if (m_currentState == PlayerState::TrackPlaying)
+            // Read once: the message thread changes it, and both decisions below must see the same
+            // state (#101).
+            const auto state = m_currentState.load(std::memory_order_acquire);
+            if (state == PlayerState::TrackPlaying)
             {
                 m_audioTransportSource.getNextAudioBlock(bufferToFill);
             }
-            else if (m_currentState == PlayerState::MixPlaying)
+            else if (state == PlayerState::MixPlaying)
             {
                 if (m_mixPlaybackEngine)
                 {
@@ -117,7 +120,7 @@ namespace jucyaudio
             }
             
             // Apply master EQ, reverb, and VST chain to the audio (after getting the source audio)
-            if (m_currentState == PlayerState::TrackPlaying || m_currentState == PlayerState::MixPlaying)
+            if (state == PlayerState::TrackPlaying || state == PlayerState::MixPlaying)
             {
                 juce::dsp::AudioBlock<float> block(*bufferToFill.buffer);
                 auto subBlock = block.getSubBlock(static_cast<size_t>(bufferToFill.startSample),
@@ -249,7 +252,7 @@ namespace jucyaudio
             const bool wasInMixMode = (m_currentState == PlayerState::SilenceMixLoaded ||
                                        m_currentState == PlayerState::MixPlaying ||
                                        m_currentState == PlayerState::MixPaused);
-            const auto previousState = m_currentState;
+            const auto previousState = m_currentState.load();
 
             spdlog::debug("[PlaybackController] loadMix -> currentState={}, wasInMixMode={}",
                         static_cast<int>(previousState), wasInMixMode);
@@ -298,7 +301,7 @@ namespace jucyaudio
                 m_currentState != PlayerState::MixPaused &&
                 m_currentState != PlayerState::MixPlaying)
             {
-                spdlog::warn("[PlaybackController] Cannot play mix from state {}", static_cast<int>(m_currentState));
+                spdlog::warn("[PlaybackController] Cannot play mix from state {}", static_cast<int>(m_currentState.load()));
                 spdlog::debug("JUCYAUDIO: PlaybackController::playMixFrom -> Exit (wrong state)");
                 return;
             }
@@ -321,7 +324,7 @@ namespace jucyaudio
 
         void PlaybackController::play()
         {
-            spdlog::debug("JUCYAUDIO: PlaybackController::play -> Entry, state: {}", static_cast<int>(m_currentState));
+            spdlog::debug("JUCYAUDIO: PlaybackController::play -> Entry, state: {}", static_cast<int>(m_currentState.load()));
             switch (m_currentState)
             {
                 case PlayerState::SilenceTrackLoaded:
@@ -353,7 +356,7 @@ namespace jucyaudio
                     break;
                     
                 default:
-                    spdlog::info("[PlaybackController] Play ignored in state {}", static_cast<int>(m_currentState));
+                    spdlog::info("[PlaybackController] Play ignored in state {}", static_cast<int>(m_currentState.load()));
                     break;
             }
             spdlog::debug("JUCYAUDIO: PlaybackController::play -> Exit");
@@ -361,7 +364,7 @@ namespace jucyaudio
 
         void PlaybackController::pause()
         {
-            spdlog::debug("JUCYAUDIO: PlaybackController::pause -> Entry, state: {}", static_cast<int>(m_currentState));
+            spdlog::debug("JUCYAUDIO: PlaybackController::pause -> Entry, state: {}", static_cast<int>(m_currentState.load()));
             switch (m_currentState)
             {
                 case PlayerState::TrackPlaying:
@@ -385,7 +388,7 @@ namespace jucyaudio
                     break;
                     
                 default:
-                    spdlog::info("[PlaybackController] Pause ignored in state {}", static_cast<int>(m_currentState));
+                    spdlog::info("[PlaybackController] Pause ignored in state {}", static_cast<int>(m_currentState.load()));
                     break;
             }
             spdlog::debug("JUCYAUDIO: PlaybackController::pause -> Exit");
@@ -393,7 +396,7 @@ namespace jucyaudio
 
         void PlaybackController::stop()
         {
-            spdlog::debug("JUCYAUDIO: PlaybackController::stop -> Entry, state: {}", static_cast<int>(m_currentState));
+            spdlog::debug("JUCYAUDIO: PlaybackController::stop -> Entry, state: {}", static_cast<int>(m_currentState.load()));
             switch (m_currentState)
             {
                 case PlayerState::TrackPlaying:
@@ -419,7 +422,7 @@ namespace jucyaudio
                     break;
                     
                 default:
-                    spdlog::info("[PlaybackController] Stop ignored in state {}", static_cast<int>(m_currentState));
+                    spdlog::info("[PlaybackController] Stop ignored in state {}", static_cast<int>(m_currentState.load()));
                     break;
             }
             spdlog::debug("JUCYAUDIO: PlaybackController::stop -> Exit");
