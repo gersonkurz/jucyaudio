@@ -458,6 +458,138 @@ namespace jucyaudio
             int m_blocksProcessed{0};
         };
 
+        /// @brief What ConcurrencyProbePlugin saw, kept outside the plugins so it outlives them.
+        struct ConcurrencyProbeLog
+        {
+            std::atomic<std::thread::id> audioThread{};
+            std::atomic<int> overlaps{0};
+            std::atomic<int> destroyedOnAudioThread{0};
+            std::atomic<int> destroyed{0};
+        };
+
+        /// @brief A plugin that notices being prepared or released while it is inside processBlock.
+        ///
+        /// processBlock holds an "inside" flag for a while, so a host that reconfigures a plugin the
+        /// audio thread is still running is caught almost every time rather than by luck. The
+        /// destructor records which thread ran it.
+        class ConcurrencyProbePlugin final : public juce::AudioPluginInstance
+        {
+        public:
+            ConcurrencyProbePlugin(juce::String name, ConcurrencyProbeLog &log)
+                : m_name{std::move(name)},
+                  m_log{log}
+            {
+            }
+
+            ~ConcurrencyProbePlugin() override
+            {
+                m_log.destroyed.fetch_add(1);
+                if (std::this_thread::get_id() == m_log.audioThread.load())
+                {
+                    m_log.destroyedOnAudioThread.fetch_add(1);
+                }
+            }
+
+            int blocksProcessed() const noexcept
+            {
+                return m_blocksProcessed.load();
+            }
+
+            const juce::String getName() const override
+            {
+                return m_name;
+            }
+
+            void processBlock(juce::AudioBuffer<float> &, juce::MidiBuffer &) override
+            {
+                m_inside.store(true);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{200};
+                while (std::chrono::steady_clock::now() < until)
+                {
+                }
+                m_inside.store(false);
+                m_blocksProcessed.fetch_add(1);
+            }
+
+            void prepareToPlay(double, int) override
+            {
+                noteHostCall();
+            }
+            void releaseResources() override
+            {
+                noteHostCall();
+            }
+            double getTailLengthSeconds() const override
+            {
+                return 0.0;
+            }
+            bool acceptsMidi() const override
+            {
+                return false;
+            }
+            bool producesMidi() const override
+            {
+                return false;
+            }
+            juce::AudioProcessorEditor *createEditor() override
+            {
+                return nullptr;
+            }
+            bool hasEditor() const override
+            {
+                return false;
+            }
+            int getNumPrograms() override
+            {
+                return 1;
+            }
+            int getCurrentProgram() override
+            {
+                return 0;
+            }
+            void setCurrentProgram(int) override
+            {
+            }
+            const juce::String getProgramName(int) override
+            {
+                return {};
+            }
+            void changeProgramName(int, const juce::String &) override
+            {
+            }
+            void getStateInformation(juce::MemoryBlock &) override
+            {
+            }
+            void setStateInformation(const void *, int) override
+            {
+            }
+            void fillInPluginDescription(juce::PluginDescription &) const override
+            {
+            }
+
+        private:
+            /// Checked before and after a short wait, so a processBlock that starts while the host
+            /// is in here is caught too.
+            void noteHostCall()
+            {
+                auto overlapped = m_inside.load();
+                const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds{50};
+                while (std::chrono::steady_clock::now() < until)
+                {
+                }
+                overlapped = overlapped || m_inside.load();
+                if (overlapped)
+                {
+                    m_log.overlaps.fetch_add(1);
+                }
+            }
+
+            juce::String m_name;
+            ConcurrencyProbeLog &m_log;
+            std::atomic<bool> m_inside{false};
+            std::atomic<int> m_blocksProcessed{0};
+        };
+
         /// @brief The registry behind SingletonComponentDialog, read without validating it.
         ///
         /// getValidDialogWindow erases a dead entry as a side effect of being asked, so through it an
@@ -8400,6 +8532,80 @@ namespace jucyaudio
                     chain.reportPendingFaults();
                     report.check(chain.pendingFaultCount() == 0, "and the next report drains it");
                     report.check(jucyaudio::audio::PluginChainTestAccess::droppedFaults(chain) == 0, "along with what was dropped while they collided");
+                }
+
+                // --- the chain is not reconfigured while the audio thread is running it (#97) ---
+                //
+                // setChain released the old chain's plugins and prepared the new one's while the old
+                // chain was still published - and both usually hold the same instances, because the
+                // editor rebuilds the chain from the one it has. prepareToPlay and releaseResources
+                // worked on the published chain in place, and the export threads call both while the
+                // audio callback may be playing. So a plugin could be released or prepared while the
+                // audio thread was inside its processBlock. And setChain dropped its reference to the
+                // old chain while the audio thread could still hold one, so a plugin that was only in
+                // the old chain could be destroyed in the audio callback.
+                //
+                // A second thread stands in for the audio callback and calls processBlock without
+                // pause, the way the device does. The probe plugin spends 200 us in each block, so a
+                // reconfiguration that does not wait for the audio thread lands inside one nearly
+                // every time.
+                {
+                    jucyaudio::ui::ConcurrencyProbeLog log;
+                    audio::PluginChain chain;
+                    chain.prepareToPlay(44100.0, 64);
+
+                    std::atomic<bool> stopAudio{false};
+                    std::thread audioThread{[&chain, &stopAudio]
+                        {
+                            juce::AudioBuffer<float> block{2, 64};
+                            while (!stopAudio.load())
+                            {
+                                block.clear();
+                                chain.processBlock(block);
+                            }
+                        }};
+                    log.audioThread.store(audioThread.get_id());
+
+                    constexpr int rounds = 100;
+                    int roundsThatRan = 0;
+                    for (int round = 0; round < rounds; ++round)
+                    {
+                        // A new plugin each round, held only by the chain once this scope ends, so
+                        // the next setChain retires the last reference to the previous one.
+                        auto probe = std::make_shared<jucyaudio::ui::ConcurrencyProbePlugin>("Concurrency Probe", log);
+                        chain.setChain({probe});
+
+                        // Until the audio thread is actually running it, or the race is not there.
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{200};
+                        while (probe->blocksProcessed() < 2 && std::chrono::steady_clock::now() < deadline)
+                        {
+                            std::this_thread::yield();
+                        }
+                        if (probe->blocksProcessed() >= 2)
+                        {
+                            ++roundsThatRan;
+                        }
+
+                        // What the editor does: rebuild the chain from the instances it already has,
+                        // so the old and the new chain share this one.
+                        chain.setChain({probe});
+
+                        chain.prepareToPlay(48000.0, 128);
+                        chain.releaseResources();
+                        chain.prepareToPlay(44100.0, 64);
+                    }
+                    chain.clear();
+                    stopAudio.store(true);
+                    audioThread.join();
+
+                    report.check(roundsThatRan == rounds,
+                        std::format("the audio thread ran the plugin in every round ({} of {}), so the race was there to lose", roundsThatRan, rounds));
+                    const auto overlaps = log.overlaps.load();
+                    report.check(overlaps == 0, std::format("no plugin was prepared or released while inside processBlock ({} times it was)", overlaps));
+                    const auto destroyed = log.destroyed.load();
+                    report.check(destroyed == rounds, std::format("every probe was destroyed ({} of {})", destroyed, rounds));
+                    const auto onAudio = log.destroyedOnAudioThread.load();
+                    report.check(onAudio == 0, std::format("and none of them on the audio thread ({} were)", onAudio));
                 }
 
                 // --- a dismissed singleton dialog leaves the registry at dismissal ---

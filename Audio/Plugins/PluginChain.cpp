@@ -3,6 +3,7 @@
 #include <spdlog/spdlog.h>
 
 #include <chrono>
+#include <thread>
 
 namespace jucyaudio
 {
@@ -17,52 +18,63 @@ namespace jucyaudio
 
         void PluginChain::setChain(const std::vector<std::shared_ptr<juce::AudioPluginInstance>> &plugins)
         {
-            std::shared_ptr<ChainState> current;
-            bool wasPrepared = false;
-            double previousSampleRate = 0.0;
-            int previousBlockSize = 0;
-            {
-                std::lock_guard<std::mutex> lock{m_stateMutex};
-                current = m_state.load();
-                if (current && current->prepared)
-                {
-                    wasPrepared = true;
-                    previousSampleRate = current->sampleRate;
-                    previousBlockSize = current->blockSize;
-                    for (const auto &plugin : current->plugins)
-                    {
-                        if (plugin)
-                        {
-                            plugin->releaseResources();
-                        }
-                    }
-                    current->prepared = false;
-                }
-            }
+            std::lock_guard<std::mutex> lock{m_stateMutex};
+            auto current = m_state.load();
 
             auto newState = std::make_shared<ChainState>();
+            if (current)
             {
-                if (current)
-                {
-                    newState->prepared = wasPrepared;
-                    newState->sampleRate = wasPrepared ? previousSampleRate : current->sampleRate;
-                    newState->blockSize = wasPrepared ? previousBlockSize : current->blockSize;
-                }
+                newState->prepared = current->prepared;
+                newState->sampleRate = current->sampleRate;
+                newState->blockSize = current->blockSize;
             }
 
             newState->plugins.reserve(plugins.size());
             newState->pluginNames.reserve(plugins.size());
-
-            // Collected rather than applied in the loop, because hostDisabled cannot be sized until
-            // the loop has finished counting. See below.
-            std::vector<size_t> refusedLayouts;
             for (const auto &plugin : plugins)
             {
                 if (!plugin)
                 {
                     continue;
                 }
+                newState->plugins.emplace_back(plugin);
 
+                // The name, taken here rather than when a fault happens: this is the message
+                // thread, where getName() may allocate. See PluginName.
+                PluginName name{};
+                const auto text = plugin->getName().toStdString();
+                std::strncpy(name.data(), text.c_str(), name.size() - 1);
+                newState->pluginNames.emplace_back(name);
+            }
+
+            // Sized here rather than filled in the loop: std::atomic<bool> is not movable, so the
+            // vector cannot be emplaced into alongside the other two. Every flag starts false, which
+            // is what makes a new chain a clean slate for a plugin the host stopped in the old one.
+            newState->hostDisabled = std::vector<std::atomic<bool>>(newState->plugins.size());
+
+            // Published before its plugins are prepared, but not live, and the old chain is retired
+            // before anything touches its plugins. Both chains usually hold the same instances - the
+            // editor rebuilds the chain from the one it has - and releasing or preparing a plugin
+            // while the audio thread is inside its processBlock is a data race in the plugin (#97).
+            newState->live.store(false);
+            m_state.store(newState);
+            waitForProcessBlocksToFinish();
+
+            if (current && current->prepared)
+            {
+                for (const auto &plugin : current->plugins)
+                {
+                    if (plugin)
+                    {
+                        plugin->releaseResources();
+                    }
+                }
+                current->prepared = false;
+            }
+
+            for (size_t index = 0; index < newState->plugins.size(); ++index)
+            {
+                const auto &plugin = newState->plugins[index];
                 if (newState->prepared)
                 {
                     if (configurePlugin(*plugin, newState->sampleRate, newState->blockSize))
@@ -82,53 +94,55 @@ namespace jucyaudio
                         // it on the next reopen. Recorded the way prepareToPlay records it instead,
                         // so the two agree and the plugin is tried again at the next prepare.
                         spdlog::warn("PluginChain: Plugin '{}' does not support stereo layout", plugin->getName().toStdString());
-                        refusedLayouts.push_back(newState->plugins.size());
+                        newState->hostDisabled[index].store(true, std::memory_order_release);
                     }
                 }
-
-                newState->plugins.emplace_back(plugin);
-
-                // The name, taken here rather than when a fault happens: this is the message
-                // thread, where getName() may allocate. See PluginName.
-                PluginName name{};
-                const auto text = plugin->getName().toStdString();
-                std::strncpy(name.data(), text.c_str(), name.size() - 1);
-                newState->pluginNames.emplace_back(name);
             }
 
-            // Sized here rather than filled in the loop: std::atomic<bool> is not movable, so the
-            // vector cannot be emplaced into alongside the other two. Every flag starts false, which
-            // is what makes a new chain a clean slate for a plugin the host stopped in the old one.
-            newState->hostDisabled = std::vector<std::atomic<bool>>(newState->plugins.size());
-            for (const auto index : refusedLayouts)
-            {
-                newState->hostDisabled[index].store(true, std::memory_order_release);
-            }
+            newState->live.store(true);
 
-            m_state.store(std::move(newState));
+            // current goes out of scope here, on this thread. waitForProcessBlocksToFinish is what
+            // guarantees the audio thread no longer holds it, so a plugin that was only in the old
+            // chain is destroyed here and not in the audio callback.
         }
 
         void PluginChain::clear()
         {
-            std::shared_ptr<ChainState> current;
+            std::lock_guard<std::mutex> lock{m_stateMutex};
+            const auto current = m_state.exchange(std::make_shared<ChainState>());
+            waitForProcessBlocksToFinish();
+            if (current && current->prepared)
             {
-                std::lock_guard<std::mutex> lock{m_stateMutex};
-                current = m_state.load();
-                if (current && current->prepared)
+                for (const auto &plugin : current->plugins)
                 {
-                    for (const auto &plugin : current->plugins)
+                    if (plugin)
                     {
-                        if (plugin)
-                        {
-                            plugin->releaseResources();
-                        }
+                        plugin->releaseResources();
                     }
-                    current->prepared = false;
                 }
+                current->prepared = false;
             }
+        }
 
-            auto newState = std::make_shared<ChainState>();
-            m_state.store(std::move(newState));
+        void PluginChain::waitForProcessBlocksToFinish() const noexcept
+        {
+            // ponytail: a yield loop. It runs only when the chain changes or is prepared, never in
+            // steady playback; a condition variable would need the audio thread to notify it, which it
+            // must not do. With one processing thread it waits about one processBlock call; the
+            // counter also counts calls that start during the wait (they pass through dry), so with
+            // the audio callback and an export processing at once their overlap can stretch it.
+            while (m_processBlocksRunning.load() != 0)
+            {
+                std::this_thread::yield();
+            }
+        }
+
+        void PluginChain::quiesce(ChainState &state) const noexcept
+        {
+            // seq_cst on both sides: a processBlock that registered itself after the wait saw zero
+            // also sees live == false. See processBlock.
+            state.live.store(false);
+            waitForProcessBlocksToFinish();
         }
 
         void PluginChain::prepareToPlay(double sampleRate, int blockSize)
@@ -139,6 +153,7 @@ namespace jucyaudio
             {
                 return;
             }
+            quiesce(*state);
             state->sampleRate = sampleRate;
             state->blockSize = blockSize;
             state->prepared = true;
@@ -175,17 +190,19 @@ namespace jucyaudio
                 // the user had turned off.
                 plugin->prepareToPlay(sampleRate, blockSize);
             }
+            state->live.store(true);
         }
 
         void PluginChain::releaseResources()
         {
+            std::lock_guard<std::mutex> lock{m_stateMutex};
             auto state = m_state.load();
             if (!state)
             {
                 return;
             }
 
-            std::lock_guard<std::mutex> lock{m_stateMutex};
+            quiesce(*state);
             for (const auto &plugin : state->plugins)
             {
                 if (plugin)
@@ -194,6 +211,7 @@ namespace jucyaudio
                 }
             }
             state->prepared = false;
+            state->live.store(true);
         }
 
         void PluginChain::recordFault(const PluginName &name, const char *detail) noexcept
@@ -298,8 +316,21 @@ namespace jucyaudio
                 return;
             }
 
-            auto state = m_state.load();
-            if (!state || state->plugins.empty())
+            // Registered before the state is loaded, and unregistered after the local copy of it is
+            // gone: that is what lets waitForProcessBlocksToFinish promise that no call still uses an
+            // old state, and that this thread never drops the last reference to one.
+            m_processBlocksRunning.fetch_add(1);
+            struct Unregister
+            {
+                std::atomic<int> &running;
+                ~Unregister()
+                {
+                    running.fetch_sub(1);
+                }
+            } unregister{m_processBlocksRunning};
+
+            const auto state = m_state.load();
+            if (!state || state->plugins.empty() || !state->live.load())
             {
                 return;
             }
@@ -365,6 +396,9 @@ namespace jucyaudio
 
         PluginChain::PreparationState PluginChain::getPreparationState() const
         {
+            // Locked because prepareToPlay and releaseResources write these fields in place, and
+            // this is read from the export threads as well as the message thread.
+            std::lock_guard<std::mutex> lock{m_stateMutex};
             PreparationState result{};
             const auto state = m_state.load();
             if (state)

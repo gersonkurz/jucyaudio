@@ -100,12 +100,31 @@ namespace jucyaudio
                 /// alongside the other two.
                 std::vector<std::atomic<bool>> hostDisabled;
 
+                /// @brief Whether processBlock may run these plugins. See quiesce.
+                ///
+                /// False while setChain, prepareToPlay or releaseResources is preparing or releasing
+                /// the plugins, so the audio thread passes the buffer through unprocessed instead of
+                /// calling processBlock on a plugin that another thread is reconfiguring.
+                std::atomic<bool> live{true};
+
                 bool prepared{false};
                 double sampleRate{0.0};
                 int blockSize{0};
             };
 
             bool configurePlugin(juce::AudioPluginInstance &plugin, double sampleRate, int blockSize) const;
+
+            /// @brief Waits until no processBlock call is still running. Not for the audio thread.
+            ///
+            /// After a state has been replaced in m_state, or had its live flag cleared, this is what
+            /// makes it safe to release, prepare or destroy its plugins: every processBlock that could
+            /// still be using them has returned, and each later one sees the new state or the cleared
+            /// flag. It also means the last reference to a replaced state is dropped by the caller,
+            /// never by the audio thread, so plugins are not destroyed in the audio callback.
+            void waitForProcessBlocksToFinish() const noexcept;
+
+            /// @brief Stops the audio thread from using a state's plugins until the caller sets live again.
+            void quiesce(ChainState &state) const noexcept;
 
             /// @brief One plugin that threw out of processBlock, in a form the audio thread can write.
             ///
@@ -149,6 +168,12 @@ namespace jucyaudio
             util::AtomicSharedPtr<ChainState> m_state;
 
             mutable std::mutex m_stateMutex;
+
+            /// @brief How many processBlock calls are running. See waitForProcessBlocksToFinish.
+            ///
+            /// Counted rather than flagged because the export threads call processBlock as well as
+            /// the audio callback.
+            mutable std::atomic<int> m_processBlocksRunning{0};
             std::atomic<bool> m_globalBypassed{false};
             std::atomic<float> m_cpuLoad{0.0f};
 
