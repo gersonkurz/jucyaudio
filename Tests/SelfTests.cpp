@@ -52,6 +52,7 @@
 
 #include <Audio/Plugins/MasterPluginChainPersistence.h>
 #include <Audio/Plugins/PluginChain.h>
+#include <Audio/Equalizer.h>
 #include <Audio/Reverb.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
@@ -189,6 +190,30 @@ namespace jucyaudio
         /// What reportPendingFaults puts in the log, before it puts it there. Reading it is the only
         /// way to check *which* plugin a fault is attributed to, which is the half of the recording
         /// that a count cannot see.
+        /// @brief Where each Equalizer band keeps its coefficients, and which bands process() runs.
+        struct EqualizerTestAccess
+        {
+            static std::array<const float *, 10> coefficientStorage(Equalizer &eq)
+            {
+                auto &chain = eq.processorChain;
+                return {chain.get<Equalizer::Band0Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band1Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band2Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band3Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band4Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band5Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band6Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band7Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band8Index>().state->coefficients.begin(),
+                    chain.get<Equalizer::Band9Index>().state->coefficients.begin()};
+            }
+
+            static std::array<bool, 10> bandRuns(const Equalizer &eq)
+            {
+                return eq.m_bandRuns;
+            }
+        };
+
         /// @brief Reverb's settings handoff, so a check can hold it, and the settings it runs with.
         struct ReverbTestAccess
         {
@@ -8666,6 +8691,102 @@ namespace jucyaudio
                     chain.reportPendingFaults();
                     report.check(chain.pendingFaultCount() == 0, "and the next report drains it");
                     report.check(jucyaudio::audio::PluginChainTestAccess::droppedFaults(chain) == 0, "along with what was dropped while they collided");
+                }
+
+                // --- the equalizer allocates nothing on the audio thread, and a flat band does nothing (#97) ---
+                //
+                // Equalizer::process recomputes the filter coefficients when the settings change, on
+                // the audio thread. It did that with Coefficients::makePeakFilter and makeAllPass, each
+                // a heap-allocated object, copied into the band's state - and that copy swaps in a new
+                // coefficient array, so every band's storage was reallocated too. Now the coefficients
+                // are computed into a std::array and assigned into storage prepare() reserved, so the
+                // storage does not move. And a flat band ran as an all-pass filter, which leaves the
+                // level alone but shifts the phase, so a flat EQ changed the signal and cost as much as
+                // a shaped one. A flat band is not run at all now - not merely bypassed, since a
+                // bypassed JUCE IIR filter still computes every sample.
+                {
+                    audio::Equalizer eq;
+                    eq.prepare(juce::dsp::ProcessSpec{44100.0, 256, 2});
+
+                    // A flat EQ: every band active at 0 dB, no preamp gain.
+                    audio::model::EQSettings flat{};
+                    eq.updateParameters(flat);
+
+                    juce::AudioBuffer<float> buffer{2, 256};
+                    juce::Random random{1234};
+                    for (int channel = 0; channel < 2; ++channel)
+                    {
+                        for (int i = 0; i < 256; ++i)
+                        {
+                            buffer.setSample(channel, i, random.nextFloat() * 2.0f - 1.0f);
+                        }
+                    }
+                    juce::AudioBuffer<float> original{buffer};
+                    juce::dsp::AudioBlock<float> block{buffer};
+                    eq.process(block);
+
+                    float largestChange = 0.0f;
+                    for (int channel = 0; channel < 2; ++channel)
+                    {
+                        for (int i = 0; i < 256; ++i)
+                        {
+                            largestChange = std::max(largestChange, std::abs(buffer.getSample(channel, i) - original.getSample(channel, i)));
+                        }
+                    }
+                    report.check(largestChange == 0.0f, std::format("a flat EQ leaves the signal exactly as it was (largest change {:g})", largestChange));
+
+                    const auto flatRuns = audio::EqualizerTestAccess::bandRuns(eq);
+                    report.check(std::ranges::none_of(flatRuns, [](bool b) { return b; }), "no flat band is run, as an all-pass filter or otherwise");
+
+                    // Skipped, not computed and discarded: a flat EQ costs a fraction of a shaped one.
+                    // Timed against a second equalizer with every band shaped, over the same blocks.
+                    // Its own buffer, refilled every pass: a shaped EQ run over its own output 4000
+                    // times would amplify it without bound. The copy costs both the same.
+                    const auto timeBlocks = [&original](audio::Equalizer &which)
+                    {
+                        juce::AudioBuffer<float> scratch{2, 256};
+                        juce::dsp::AudioBlock<float> scratchBlock{scratch};
+                        const auto started = std::chrono::steady_clock::now();
+                        for (int i = 0; i < 4000; ++i)
+                        {
+                            scratch.makeCopyOf(original, true);
+                            which.process(scratchBlock);
+                        }
+                        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count();
+                    };
+                    audio::Equalizer shapedForTiming;
+                    shapedForTiming.prepare(juce::dsp::ProcessSpec{44100.0, 256, 2});
+                    audio::model::EQSettings allShaped{};
+                    for (auto &band : allShaped.bands)
+                    {
+                        band.gainInDecibels = 3.0f;
+                    }
+                    shapedForTiming.updateParameters(allShaped);
+                    const auto flatMicros = timeBlocks(eq);
+                    const auto shapedMicros = timeBlocks(shapedForTiming);
+                    report.check(flatMicros < shapedMicros * 0.5,
+                        std::format("so a flat EQ does a fraction of the work ({:.0f} us against {:.0f} us for ten shaped bands)", flatMicros, shapedMicros));
+
+                    // Now a setting for every band, applied by process() on what stands in for the audio thread.
+                    const auto storageBefore = audio::EqualizerTestAccess::coefficientStorage(eq);
+                    audio::model::EQSettings shaped{};
+                    for (auto &band : shaped.bands)
+                    {
+                        band.gainInDecibels = 6.0f;
+                    }
+                    eq.updateParameters(shaped);
+                    eq.process(block);
+                    const auto storageAfter = audio::EqualizerTestAccess::coefficientStorage(eq);
+
+                    int moved = 0;
+                    for (size_t i = 0; i < storageBefore.size(); ++i)
+                    {
+                        moved += storageBefore[i] != storageAfter[i] ? 1 : 0;
+                    }
+                    report.check(moved == 0, std::format("new coefficients go into the storage prepare() reserved ({} of 10 bands reallocated)", moved));
+
+                    const auto shapedRuns = audio::EqualizerTestAccess::bandRuns(eq);
+                    report.check(std::ranges::all_of(shapedRuns, [](bool b) { return b; }), "and every band with a gain runs");
                 }
 
                 // --- the reverb does not wait on the audio thread for new settings (#97) ---
