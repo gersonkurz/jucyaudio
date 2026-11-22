@@ -1576,6 +1576,14 @@ WHERE m.export_folder IS NULL
                 {
                     return transaction.rollback();
                 }
+                // One occurrence, not every row at the position. A damaged mix can hold two rows at one
+                // position, and this removed them all for one click (#105); it is refused instead, as
+                // updateMixTrack and reorderTrackInMix refuse such a position.
+                if (const auto removed = m_db.getChangesCount(); removed != 1)
+                {
+                    spdlog::error("Not removing from mix {}: {} rows at position {}, not exactly one", mixId, removed, orderInMix);
+                    return transaction.rollback();
+                }
 
                 SqliteStatement updateStmt{m_db, "UPDATE MixTracks SET order_in_mix = order_in_mix - 1 WHERE mix_id = ? AND order_in_mix > ?"};
                 updateStmt.addParam(mixId);

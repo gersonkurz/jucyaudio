@@ -3399,6 +3399,22 @@ namespace jucyaudio
                         report.check(!mixes.reorderTrackInMix(reorderMix.mixId, 1, 0), "#104: moving a position two rows share is refused");
                         const auto afterAmbiguous = positionsOf();
                         report.check(beforeAmbiguous.size() == 4 && afterAmbiguous == beforeAmbiguous, "#104: and moves nothing");
+
+                        // (#105) Removing "the" row at that position deleted every row there.
+                        report.check(!mixes.removeTrackFromMixAtOrder(reorderMix.mixId, 1), "#105: removing at a position two rows share is refused");
+                        const auto afterRemoval = positionsOf();
+                        report.check(afterRemoval == beforeAmbiguous,
+                            std::format("#105: and removes nothing ({} rows, was {})", afterRemoval.size(), beforeAmbiguous.size()));
+
+                        // And with one row at the position it removes that row, and only that one.
+                        report.check(mixes.removeTrackFromMixAtOrder(reorderMix.mixId, 0), "#105: removing at a position one row holds succeeds");
+                        const auto afterSingle = positionsOf();
+                        report.check(afterSingle.size() == 3 && std::ranges::none_of(afterSingle,
+                                                                    [](const auto &row)
+                                                                    {
+                                                                        return row.second == 2.0f;
+                                                                    }),
+                            std::format("#105: and removes exactly that row ({} rows left)", afterSingle.size()));
                         mixes.removeMix(reorderMix.mixId);
                     }
 
