@@ -3346,6 +3346,62 @@ namespace jucyaudio
                         mixes.removeMix(repeatMix.mixId);
                     }
 
+                    // (#104) Moving one occurrence of a repeated track moves that occurrence only.
+                    // reorderTrackInMix set the new position by track_id, so in [A B A] moving the second A to
+                    // the front gave both A rows position 0. Each occurrence has a gain of its own here, to
+                    // tell them apart.
+                    {
+                        MixInfo reorderMix{};
+                        reorderMix.name = "SelfTest Repeat Reorder Mix";
+                        auto aba = buildTracks(2);
+                        auto secondA = aba.front();
+                        secondA.orderInMix = 2;
+                        aba.push_back(secondA);
+                        aba[0].gainAdjustment = 1.0f;
+                        aba[1].gainAdjustment = 1.5f;
+                        aba[2].gainAdjustment = 2.0f;
+                        report.check(mixes.createOrUpdateMix(reorderMix, aba) && reorderMix.mixId > 0, "#104: a mix [A B A] could be created");
+
+                        report.check(mixes.reorderTrackInMix(reorderMix.mixId, 2, 0), "#104: the second A could be moved to the front");
+                        const auto moved = mixes.getMixTracks(reorderMix.mixId);
+                        std::vector<int> positions;
+                        std::vector<float> gains;
+                        std::string positionText;
+                        for (const auto &row : moved)
+                        {
+                            positions.push_back(row.orderInMix);
+                            gains.push_back(row.gainAdjustment);
+                            positionText += std::format("{}{}", positionText.empty() ? "" : " ", row.orderInMix);
+                        }
+                        report.check(positions == std::vector<int>{0, 1, 2}, std::format("#104: every row keeps a position of its own ({})", positionText));
+                        report.check(gains == std::vector<float>{2.0f, 1.0f, 1.5f}, "#104: and the order is [second A, first A, B]");
+
+                        // A damaged mix with two rows at one position: moving "the" row there is refused, and
+                        // nothing moves. The second row is added over a connection of its own.
+                        SqliteDatabase side;
+                        const bool duplicated = side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                                side.execute(std::format("INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) "
+                                                                         "SELECT mix_id, track_id, order_in_mix, mix_data FROM MixTracks "
+                                                                         "WHERE mix_id = {} AND order_in_mix = 1",
+                                                    reorderMix.mixId));
+                        report.check(duplicated, "#104: a second row could be put at position 1");
+                        // Position and gain per row, in stored order: the gains tell the occurrences apart.
+                        const auto positionsOf = [&mixes, &reorderMix]()
+                        {
+                            std::vector<std::pair<int, float>> result;
+                            for (const auto &row : mixes.getMixTracks(reorderMix.mixId))
+                            {
+                                result.emplace_back(row.orderInMix, row.gainAdjustment);
+                            }
+                            return result;
+                        };
+                        const auto beforeAmbiguous = positionsOf();
+                        report.check(!mixes.reorderTrackInMix(reorderMix.mixId, 1, 0), "#104: moving a position two rows share is refused");
+                        const auto afterAmbiguous = positionsOf();
+                        report.check(beforeAmbiguous.size() == 4 && afterAmbiguous == beforeAmbiguous, "#104: and moves nothing");
+                        mixes.removeMix(reorderMix.mixId);
+                    }
+
                     // (f) A track deleted from the middle of the mix.
                     //
                     // Not a mix row whose track cannot be resolved: MixTracks.track_id is a foreign key

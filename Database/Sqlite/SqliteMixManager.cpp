@@ -1645,21 +1645,26 @@ WHERE m.export_folder IS NULL
                     return false;
                 }
 
-                // Step 0: Identify the track being moved by its track_id (stable primary key)
-                // before shifting neighbors, since the shift will create an order_in_mix collision.
-                SqliteStatement selectStmt{m_db,
-                    "SELECT track_id FROM MixTracks WHERE mix_id = ? AND order_in_mix = ?"};
+                // Step 0: Identify the row being moved before shifting its neighbours, since the shift
+                // creates an order_in_mix collision. By rowid, not track_id: a mix may hold the same track
+                // more than once, and setting the new position by track_id gave every occurrence of the
+                // moved track that position (#104). Exactly one row must be there; a damaged mix with two
+                // rows at one position is refused rather than moving an arbitrary one. Two rows are enough to
+                // know that, so the read stops there.
+                SqliteStatement selectStmt{m_db, "SELECT rowid FROM MixTracks WHERE mix_id = ? AND order_in_mix = ? LIMIT 2"};
                 selectStmt.addParam(mixId);
                 selectStmt.addParam(currentOrderInMix);
-                int64_t movedTrackId = -1;
-                if (selectStmt.getNextResult())
+                int64_t movedRowId = -1;
+                int rowsAtPosition = 0;
+                while (selectStmt.getNextResult())
                 {
-                    movedTrackId = selectStmt.getInt64(0);
+                    movedRowId = selectStmt.getInt64(0);
+                    ++rowsAtPosition;
                 }
-                if (movedTrackId < 0)
+                if (selectStmt.hasError() || rowsAtPosition != 1)
                 {
-                    spdlog::error("Could not find track at order {} in mix {}", currentOrderInMix, mixId);
-                    return false;
+                    spdlog::error("Not reordering mix {}: {} rows at position {}, not exactly one", mixId, rowsAtPosition, currentOrderInMix);
+                    return transaction.rollback();
                 }
 
                 // Step 1: Shift neighbors to open a gap.
@@ -1698,16 +1703,14 @@ WHERE m.export_folder IS NULL
                     }
                 }
 
-                // Step 2: Set the moved track's new position using track_id (not order_in_mix,
-                // which is now ambiguous after the shift).
-                SqliteStatement setOrderStmt{m_db,
-                    "UPDATE MixTracks SET order_in_mix = ? WHERE mix_id = ? AND track_id = ?"};
+                // Step 2: Set the moved row's new position by its rowid (order_in_mix is ambiguous after
+                // the shift, and track_id is ambiguous in a mix that repeats a track).
+                SqliteStatement setOrderStmt{m_db, "UPDATE MixTracks SET order_in_mix = ? WHERE rowid = ?"};
                 setOrderStmt.addParam(newOrderInMix);
-                setOrderStmt.addParam(mixId);
-                setOrderStmt.addParam(movedTrackId);
+                setOrderStmt.addParam(movedRowId);
                 if (!setOrderStmt.execute())
                 {
-                    spdlog::error("Failed to set new order_in_mix for mix {} track {}", mixId, movedTrackId);
+                    spdlog::error("Failed to set new order_in_mix for mix {} row {}", mixId, movedRowId);
                     return transaction.rollback();
                 }
 
