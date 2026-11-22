@@ -34,6 +34,7 @@
 #include <Database/Includes/TrackQueryArgs.h>
 #include <Database/Scanners/Id3TagScanner.h>
 #include <Database/Sqlite/SqliteDatabase.h>
+#include <Database/Sqlite/SqliteFolderDatabase.h>
 #include <Database/Sqlite/SqliteStatement.h>
 #include <Database/BackgroundTasks/BpmAnalysis.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
@@ -102,6 +103,67 @@
 
 namespace jucyaudio
 {
+    namespace database
+    {
+        /// @brief How many prepared statements are still open on a connection.
+        ///
+        /// sqlite3_close refuses to close a connection while any are, so a leaked statement keeps the
+        /// connection open for good. Counting them is the only way to see the leak from outside.
+        struct SqliteDatabaseTestAccess
+        {
+            static int openStatements(SqliteDatabase &db)
+            {
+                int count = 0;
+                for (auto *stmt = sqlite3_next_stmt(db.m_db, nullptr); stmt != nullptr; stmt = sqlite3_next_stmt(db.m_db, stmt))
+                {
+                    ++count;
+                }
+                return count;
+            }
+        };
+
+        /// @brief A root manager that reports the roots it is given, for rebuildOfflineFoldersTable.
+        class FixedRootManager final : public ILibraryRootManager
+        {
+        public:
+            explicit FixedRootManager(std::vector<LibraryRootInfo> roots)
+                : m_roots{std::move(roots)}
+            {
+            }
+
+            std::vector<LibraryRootInfo> getAllRoots() const override
+            {
+                return m_roots;
+            }
+            std::optional<LibraryRootInfo> addRoot(std::string_view) override
+            {
+                return std::nullopt;
+            }
+            bool updateRootPath(LibraryRootId, std::string_view) override
+            {
+                return false;
+            }
+            bool removeRoot(LibraryRootId) override
+            {
+                return false;
+            }
+            bool updateScanStats(LibraryRootId, std::optional<std::chrono::system_clock::time_point>) override
+            {
+                return false;
+            }
+            void refreshRootStatuses() override
+            {
+            }
+            bool isRootOnline(LibraryRootId) const override
+            {
+                return false;
+            }
+
+        private:
+            std::vector<LibraryRootInfo> m_roots;
+        };
+    } // namespace database
+
     namespace audio
     {
         /// @brief The names on the faults PluginChain has recorded but not yet reported.
@@ -10589,6 +10651,75 @@ namespace jucyaudio
                     report.check(!scanSucceeded, "#43: the scan refuses");
                     report.check(logged("Scan refused: the folders under root", pathToString(rootB)),
                         "#43: and it is the per-root guard that refused, for the second root, not some other failure");
+                }
+            }
+
+            // --- Building the offline folder table leaks no statement, and removing folders logs no error (#90) ---
+            //
+            // rebuildOfflineFoldersTable bound its INSERT again inside the loop, once per offline
+            // folder. bindStatement asserts that nothing is bound yet, so a Debug build stopped at the
+            // second folder; a Release build prepared a new statement over the old one and leaked it.
+            // sqlite3_close refuses a connection with an unfinalized statement, so after that the
+            // database was never closed. And removeEmptyFolders ran VACUUM inside its transaction, which
+            // SQLite always refuses - it never vacuumed, and logged an error every time.
+            {
+                const auto offlineDbPath = selfTestRoot / "foldercache-offline" / "jucyaudio.db";
+                std::filesystem::remove_all(offlineDbPath.parent_path(), removalEc);
+                std::filesystem::create_directories(offlineDbPath.parent_path(), removalEc);
+                {
+                    SqliteTrackDatabase creator;
+                    report.check(creator.connect(offlineDbPath).isOk(), "a scratch database for the offline folders could be created");
+                }
+
+                SqliteDatabase connection;
+                report.check(connection.open(pathToString(offlineDbPath)), "and opened on a connection of its own");
+                {
+                    SqliteFolderDatabase folders{connection};
+                    const auto offlineRoot = offlineDbPath.parent_path() / "unplugged";
+                    for (const auto *child : {"a", "b", "c"})
+                    {
+                        std::ignore = folders.findOrCreateFolderByPath(offlineRoot / child);
+                    }
+                    const auto rootId = folders.findOrCreateFolderByPath(offlineRoot);
+                    report.check(rootId > 0, "an offline root with three folders under it was staged");
+
+                    LibraryRootInfo root{};
+                    root.id = 1;
+                    root.path = pathToString(offlineRoot);
+                    root.isOnline = false;
+                    FixedRootManager roots{{root}};
+
+                    const auto statementsBefore = SqliteDatabaseTestAccess::openStatements(connection);
+                    folders.rebuildOfflineFoldersTable(roots);
+                    const auto statementsAfter = SqliteDatabaseTestAccess::openStatements(connection);
+                    report.check(statementsAfter == statementsBefore,
+                        std::format("rebuilding the offline folder table leaves no statement open ({} before, {} after)", statementsBefore, statementsAfter));
+
+                    SqliteStatement countOffline{connection, "SELECT COUNT(*) FROM temp.OfflineFolders"};
+                    const auto offlineRows = (countOffline.isValid() && countOffline.getNextResult()) ? countOffline.getInt64(0) : -1;
+                    report.check(offlineRows == 4, std::format("and the table lists the root and the three folders under it ({} rows)", offlineRows));
+                }
+
+                {
+                    SqliteFolderDatabase folders{connection};
+                    const auto previousLogger = spdlog::default_logger();
+                    auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                    auto captureSinks = previousLogger->sinks();
+                    captureSinks.push_back(ring);
+                    auto capture = std::make_shared<spdlog::logger>("selftest-capture", captureSinks.begin(), captureSinks.end());
+                    capture->set_level(previousLogger->level());
+                    spdlog::set_default_logger(capture);
+
+                    const bool removed = folders.removeEmptyFolders();
+
+                    spdlog::set_default_logger(previousLogger);
+                    spdlog::drop("selftest-capture");
+
+                    const auto lines = ring->last_formatted();
+                    const auto vacuumLine = std::find_if(lines.begin(), lines.end(), [](const std::string &line) { return line.find("VACUUM") != std::string::npos; });
+                    report.check(removed, "removeEmptyFolders reports success on the scratch database");
+                    report.check(vacuumLine == lines.end(),
+                        std::format("and logs nothing about VACUUM (logged: {})", vacuumLine == lines.end() ? std::string{"nothing"} : *vacuumLine));
                 }
             }
 

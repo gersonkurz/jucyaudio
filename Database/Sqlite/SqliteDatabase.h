@@ -10,8 +10,13 @@ namespace jucyaudio
 {
     namespace database
     {
+        struct SqliteDatabaseTestAccess;
+
         class SqliteDatabase final
         {
+            // The self test counts the statements still open on a connection.
+            friend struct SqliteDatabaseTestAccess;
+
         public:
             SqliteDatabase()
                 : m_db{nullptr}

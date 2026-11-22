@@ -70,23 +70,21 @@ namespace jucyaudio
             m_childrenFromParents.clear();
             m_parentsFromChildren.clear();
 
-            auto reserveFromCount = [this](const char *sql, auto &container)
+            // One count for every map sized by the number of folders, including albumFolders and albumsByFolder below,
+            // which are keyed by folder id. It used to be read four times, and albumFolders was sized by
+            // the number of tracks.
+            size_t folderCount = 0;
             {
-                SqliteStatement countStmt{m_db, sql};
+                SqliteStatement countStmt{m_db, "SELECT COUNT(*) FROM Folders"};
                 if (countStmt.isValid() && countStmt.getNextResult())
                 {
-                    const auto count = static_cast<size_t>(countStmt.getInt64(0));
-                    if (count > 0)
-                    {
-                        container.reserve(count);
-                    }
+                    folderCount = static_cast<size_t>(std::max<int64_t>(countStmt.getInt64(0), 0));
                 }
-            };
-
-            reserveFromCount("SELECT COUNT(*) FROM Folders", m_folderInfoFromId);
-            reserveFromCount("SELECT COUNT(*) FROM Folders", m_idFromFolderPath);
-            reserveFromCount("SELECT COUNT(*) FROM Folders", m_childrenFromParents);
-            reserveFromCount("SELECT COUNT(*) FROM Folders", m_parentsFromChildren);
+            }
+            m_folderInfoFromId.reserve(folderCount);
+            m_idFromFolderPath.reserve(folderCount);
+            m_childrenFromParents.reserve(folderCount);
+            m_parentsFromChildren.reserve(folderCount);
 
             SqliteStatement stmt{m_db,
                                  "SELECT folder_id, COALESCE(parent_id, -1), name, "
@@ -255,7 +253,7 @@ namespace jucyaudio
             // layout the database is entitled to hold. Two ways to reach it: an album per disc in one
             // directory, and the v31 folder merge, which moves a loser folder's albums onto the keeper.
             std::unordered_map<FolderId, std::vector<ExistingAlbumInfo>> albumsByFolder;
-            reserveFromCount("SELECT COUNT(*) FROM Albums", albumsByFolder);
+            albumsByFolder.reserve(folderCount); // keyed by folder, so never more entries than folders
 
             SqliteStatement albumQuery{m_db, "SELECT album_id, album_artist, title, folder_id FROM Albums"};
             if (!albumQuery.isValid())
@@ -295,7 +293,7 @@ namespace jucyaudio
 
             std::vector<NewAlbumInfo> albums;
             std::unordered_set<FolderId> albumFolders;
-            reserveFromCount("SELECT COUNT(*) FROM Tracks", albumFolders);
+            albumFolders.reserve(folderCount);
 
             SqliteStatement countStmt{m_db, "SELECT folder_id, COALESCE(artist_name, ''), COALESCE(album_title, '') FROM Tracks ORDER BY folder_ID ASC"};
             if (!countStmt.isValid())
@@ -845,8 +843,9 @@ namespace jucyaudio
                     }
                 }
 
+                // No VACUUM here. SQLite refuses it inside a transaction, so it never ran and only
+                // logged an error on every scan that got this far (#90).
                 std::ignore = SqliteStatement{m_db, "PRAGMA optimize;"}.execute();
-                std::ignore = SqliteStatement{m_db, "VACUUM;"}.execute();
                 if (transaction.commit())
                 {
                     invalidateCache();
@@ -1021,12 +1020,13 @@ namespace jucyaudio
                     spdlog::error("rebuildOfflineFoldersTable: could not begin a transaction: {}", m_db.getLastError());
                     return;
                 }
-                SqliteStatement insertStmt{m_db};
-                
+                // Prepared once. It used to be bound again inside the loop, which leaked a prepared
+                // statement per folder after the first - and an unfinalized statement makes
+                // sqlite3_close refuse, so the connection was never closed (#90).
+                SqliteStatement insertStmt{m_db, "INSERT INTO temp.OfflineFolders (folder_id) VALUES (?);"};
                 for (const auto folderId : offlineFolderIds)
                 {
                     insertStmt.reset();
-                    insertStmt.bindStatement("INSERT INTO temp.OfflineFolders (folder_id) VALUES (?);");
                     insertStmt.addParam(folderId);
                     std::ignore = insertStmt.execute();
                 }
