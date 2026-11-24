@@ -10444,6 +10444,51 @@ namespace jucyaudio
                 }
             }
 
+            // --- 9a. The drag marker follows the pointer across the middle of a row (#121) ---
+            //
+            // The drop inserts above a row from its upper half and below it from its lower half. Crossing the middle
+            // of the same row changed the side the drop would use, but not the marker drawn for it.
+            {
+                struct Rows : juce::TableListBoxModel
+                {
+                    int getNumRows() override
+                    {
+                        return 5;
+                    }
+                    void paintRowBackground(juce::Graphics &, int, int, int, bool) override
+                    {
+                    }
+                    void paintCell(juce::Graphics &, int, int, int, int, bool) override
+                    {
+                    }
+                };
+
+                Rows rows;
+                ui::ScalableTableListBox list{{}, &rows};
+                list.getHeader().addColumn("Title", 1, 200);
+                list.setRowHeight(20);
+                list.setSize(400, 300);
+                list.updateContent();
+                const auto row = list.getRowPosition(2, true);
+                const auto dragTo = [&list](int y)
+                {
+                    list.itemDragMove(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, y}});
+                    return list.getDropOverlay().getDropPosition();
+                };
+                list.itemDragEnter(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, row.getY() + 3}});
+                const auto upper = dragTo(row.getY() + 3);
+                const auto lower = dragTo(row.getBottom() - 3);
+                const auto upperAgain = dragTo(row.getY() + 3);
+                report.check(upper == row.getY() && lower == row.getBottom() && upperAgain == row.getY(),
+                    std::format("#121: the marker moves to the edge the drop will use as the pointer crosses the middle of a row "
+                                "({}, {}, {}; row edges {} and {})",
+                        upper,
+                        lower,
+                        upperAgain,
+                        row.getY(),
+                        row.getBottom()));
+            }
+
             // --- 10. A timeline rebuilds itself when its mix's rows change under it (#37) ---
             //
             // Before, it found out only when an edit was refused as stale, so until then it showed rows the

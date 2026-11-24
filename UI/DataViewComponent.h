@@ -62,6 +62,12 @@ namespace jucyaudio
                 repaint();
             }
 
+            /// @brief Where the marker is drawn, or -1 when there is none.
+            int getDropPosition() const
+            {
+                return m_dropY;
+            }
+
             void paint(juce::Graphics &g) override
             {
                 if (m_dropY >= 0)

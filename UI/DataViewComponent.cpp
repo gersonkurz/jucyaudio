@@ -79,25 +79,16 @@ namespace jucyaudio
                 auto rowPos = getRowPosition(row, true);
                 auto rowHeight = getRowHeight();
                 auto relativeY = pos.y - rowPos.getY();
-                m_insertAbove = relativeY < rowHeight / 2;
+                const bool insertAbove = relativeY < rowHeight / 2;
 
-                // Check if the position changed
-                bool positionChanged = (row != m_dropTargetRow);
-                bool sideChanged = false;
-
-                if (row == m_dropTargetRow)
-                {
-                    // Same row, check if we switched from above to below or vice versa
-                    bool newInsertAbove = relativeY < rowHeight / 2;
-                    sideChanged = (newInsertAbove != m_insertAbove);
-                    m_insertAbove = newInsertAbove;
-                }
-
-                if (positionChanged || sideChanged)
+                // A new row, or the other half of the same one. Compared before m_insertAbove is updated: it was
+                // assigned first, so crossing the middle of a row never moved the marker while the drop used the
+                // new side (#121).
+                if (row != m_dropTargetRow || insertAbove != m_insertAbove)
                 {
                     m_dropTargetRow = row;
-                    auto y = m_insertAbove ? rowPos.getY() : rowPos.getBottom();
-                    m_dropOverlay.setDropPosition(y);
+                    m_insertAbove = insertAbove;
+                    m_dropOverlay.setDropPosition(insertAbove ? rowPos.getY() : rowPos.getBottom());
                 }
             }
         }
