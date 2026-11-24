@@ -52,14 +52,9 @@ namespace jucyaudio
             void lockPreset(bool locked);
             bool isPresetLocked() const;
 
-            // Get current preset name
-            juce::String getCurrentPresetName() const;
-
             // Get default presets directory (platform-specific)
             static juce::File getDefaultPresetsDirectory();
 
-            // Frame rate control (default 30 fps)
-            void setTargetFrameRate(int fps);
             int getTargetFrameRate() const { return m_targetFps; }
 
             // Track change notification (triggers preset switch if enabled)

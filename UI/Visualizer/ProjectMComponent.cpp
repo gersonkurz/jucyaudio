@@ -24,7 +24,7 @@ namespace jucyaudio
             setWantsKeyboardFocus(true);
 
             // Load auto-switch settings from config
-            // At most a day, so that fps * seconds fits an int at any frame rate setTargetFrameRate allows (120):
+            // At most a day, so that fps * seconds fits an int at any frame rate up to 120 (it is 30 and fixed):
             // the setting comes from a hand-editable file, and 100000000 overflowed the product (#164). 0 or less
             // still turns auto-switching off.
             m_autoSwitchIntervalSeconds = std::clamp(config::theSettings.audioSettings.visualizerPresetAutoSwitchSeconds.get(), 0, kMaxAutoSwitchSeconds);
@@ -105,26 +105,6 @@ namespace jucyaudio
         bool ProjectMComponent::isPresetLocked() const
         {
             return m_presetLocked;
-        }
-
-        juce::String ProjectMComponent::getCurrentPresetName() const
-        {
-            if (m_currentPresetIndex >= 0 && m_currentPresetIndex < m_presetFiles.size())
-            {
-                return juce::File(m_presetFiles[m_currentPresetIndex]).getFileNameWithoutExtension();
-            }
-            return "No preset";
-        }
-
-        void ProjectMComponent::setTargetFrameRate(int fps)
-        {
-            m_targetFps = juce::jlimit(1, 120, fps);
-            m_framesPerAutoSwitch = m_targetFps * m_autoSwitchIntervalSeconds;
-            if (m_isRunning)
-            {
-                stopTimer();
-                startTimer(1000 / m_targetFps);
-            }
         }
 
         void ProjectMComponent::onTrackChanged()
