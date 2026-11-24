@@ -210,7 +210,7 @@ namespace jucyaudio
 
                 // --- Configuration ---
                 const unsigned int numCores = std::thread::hardware_concurrency();
-                const unsigned int numWorkerThreads = std::min(8u, std::max(4u, numCores));
+                const unsigned int numWorkerThreads = m_workerCount > 0 ? m_workerCount : std::min(8u, std::max(4u, numCores));
                 const size_t batchSize = 100;
 
                 spdlog::info("Starting BPM analysis for {} tracks using {} worker threads.",
@@ -329,7 +329,7 @@ namespace jucyaudio
                 std::vector<std::pair<TrackId, AudioMetadata>> resultsBatch;
                 resultsBatch.reserve(batchSize);
 
-                auto lastCommitTime = std::chrono::steady_clock::now();
+                BatchClock clock{m_now()};
 
                 while (!shouldCancel) // -V1044 this loop can be exited via external break signal
                 {
@@ -344,8 +344,7 @@ namespace jucyaudio
                     }
 
                     // Determine if we should commit
-                    auto now = std::chrono::steady_clock::now();
-                    auto timeSinceLastCommit = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastCommitTime);
+                    const auto now = m_now();
 
                     bool shouldCommit = false;
                     bool allDone = (tracksProcessed >= nrTracksToProcess);
@@ -364,7 +363,7 @@ namespace jucyaudio
                             shouldCommit = true;
                             spdlog::debug("Committing final batch of {} tracks", resultsBatch.size());
                         }
-                        else if (timeSinceLastCommit.count() > 5000)
+                        else if (clock.commitDue(now))
                         {
                             // It's been 5 seconds, commit what we have for progress
                             shouldCommit = true;
@@ -377,12 +376,11 @@ namespace jucyaudio
                         theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch);
                         tracksWritten += resultsBatch.size();
                         resultsBatch.clear();
-                        lastCommitTime = now;
+                        clock.committed(now);
                     }
 
                     // Update progress periodically
-                    auto timeSinceLastProgress = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastCommitTime);
-                    if (timeSinceLastProgress.count() > 500)
+                    if (clock.reportDue(now))
                     { // Every 500ms
                         size_t processed = tracksProcessed.load();
                         int progressPercent = static_cast<int>((static_cast<float>(processed) / nrTracksToProcess) * 100.0f);
@@ -392,7 +390,7 @@ namespace jucyaudio
                             ui::formatStandardStringNumber(tracksWritten),
                             ui::formatStandardStringNumber(tracksSkipped.load()));
                         progressCb(progressPercent, status);
-                        lastCommitTime = now;
+                        clock.reported(now);
                     }
 
                     // Check if we're done

@@ -101,6 +101,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -239,6 +240,23 @@ namespace jucyaudio
         /// way to check *which* plugin a fault is attributed to, which is the half of the recording
         /// that a count cannot see.
     } // namespace audio
+
+    namespace database::background_tasks
+    {
+        /// @brief Runs a BpmAnalysisTask on a clock and with a worker count the check chooses.
+        struct BpmAnalysisTaskTestAccess
+        {
+            static void setClock(BpmAnalysisTask &task, std::function<BatchClock::Clock::time_point()> now)
+            {
+                task.m_now = std::move(now);
+            }
+
+            static void setWorkerCount(BpmAnalysisTask &task, unsigned int workers)
+            {
+                task.m_workerCount = workers;
+            }
+        };
+    } // namespace database::background_tasks
 
     namespace ui
     {
@@ -12914,6 +12932,130 @@ namespace jucyaudio
                 report.check(writeBytes(truncatedPath, fullHeader.substr(0, 7)), "#79: a truncated ID3 file could be written");
                 const auto info = background_tasks::Mp3QuickCheck::checkMp3File(truncatedPath);
                 report.check(info.has_value() && !info->isValid, "#79: checkMp3File leaves a file with a truncated ID3 header to the decoder");
+            }
+
+            // --- #93: progress reports do not hold back the partial commit ---
+            //
+            // The coordinator kept one timestamp for both its 5 s partial commit and its 500 ms progress
+            // report, and each report reset it, so the commit never came due. Driven here the way the loop
+            // drives it: a step every 50 ms of simulated time, reporting whenever a report is due.
+            {
+                const auto start = std::chrono::steady_clock::now();
+                background_tasks::BatchClock clock{start};
+                std::optional<std::chrono::milliseconds> firstCommitDue;
+                int reports = 0;
+                for (int step = 1; step <= 120 && !firstCommitDue; ++step)
+                {
+                    const auto now = start + std::chrono::milliseconds{50 * step};
+                    if (clock.commitDue(now))
+                    {
+                        firstCommitDue = std::chrono::duration_cast<std::chrono::milliseconds>(now - start);
+                    }
+                    if (clock.reportDue(now))
+                    {
+                        clock.reported(now);
+                        ++reports;
+                    }
+                }
+                report.check(reports >= 9, std::format("#93: progress was reported along the way ({} reports)", reports));
+                report.check(firstCommitDue.has_value() && firstCommitDue->count() > 5000 && firstCommitDue->count() <= 5100,
+                    std::format(
+                        "#93: and the partial commit came due just after 5 s regardless ({} ms)", firstCommitDue.has_value() ? firstCommitDue->count() : -1));
+            }
+
+            // --- #93: a real analysis run writes a partial batch on time, and a cancel keeps it ---
+            //
+            // The same timing through BpmAnalysisTask itself: one worker, so most of the work is still queued,
+            // and a clock that moves 2.6 s per pass of the coordinator - past the 500 ms progress interval on
+            // every pass, so with the old shared timestamp the 5 s commit never came due. The progress callback
+            // cancels as soon as it reports a track written. What must hold: the run ends cancelled, and the
+            // tracks it reported written are in the database.
+            {
+                const auto slowRoot = workRoot / "slow";
+                std::filesystem::create_directories(slowRoot, ec);
+                const bool written = writeSilentWav(slowRoot / "source.wav", 44100 * 10);
+                bool linked = written;
+                for (int i = 0; linked && i < 40; ++i)
+                {
+                    // A hard link where the volume allows one (one file's worth of disk for forty), a copy where
+                    // it does not.
+                    const auto target = slowRoot / std::format("slow-{:02}.wav", i);
+                    std::error_code linkError;
+                    std::filesystem::create_hard_link(slowRoot / "source.wav", target, linkError);
+                    if (linkError)
+                    {
+                        linkError.clear();
+                        std::filesystem::copy_file(slowRoot / "source.wav", target, std::filesystem::copy_options::overwrite_existing, linkError);
+                    }
+                    linked = !linkError;
+                }
+                const auto slowFolder = linked ? trackDb.getFolderDatabase().findOrCreateFolderByPath(slowRoot) : FolderId{-1};
+                bool inserted = slowFolder > 0;
+                if (inserted)
+                {
+                    SqliteDatabase direct;
+                    std::string values;
+                    for (int i = 0; i < 40; ++i)
+                    {
+                        values += std::format("{}({}, 'slow-{:02}.wav')", i == 0 ? "" : ", ", slowFolder, i);
+                    }
+                    inserted = direct.open(pathToString(databasePath)) && direct.execute("INSERT INTO Tracks (folder_id, filename) VALUES " + values + ";");
+                }
+                report.check(inserted, "#93: forty ten-second tracks were staged for a slow run");
+                if (inserted)
+                {
+                    TrackQueryArgs slowArgs{};
+                    slowArgs.folderIds = {slowFolder};
+                    slowArgs.usePaging = false;
+                    const auto slowTracks = trackDb.getTracks(slowArgs);
+
+                    auto *task = new background_tasks::BpmAnalysisTask{slowTracks};
+                    background_tasks::BpmAnalysisTaskTestAccess::setWorkerCount(*task, 1);
+                    const auto start = std::chrono::steady_clock::now();
+                    auto passes = std::make_shared<int>(0);
+                    background_tasks::BpmAnalysisTaskTestAccess::setClock(*task,
+                        [start, passes]()
+                        {
+                            return start + std::chrono::milliseconds{2600} * (*passes)++;
+                        });
+
+                    std::atomic<bool> cancel{false};
+                    size_t reportedWritten = 0;
+                    std::string finalMessage;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run(
+                        [&cancel, &reportedWritten](int, const std::string &status)
+                        {
+                            static const std::regex analyzed{R"(\((\d+) analyzed)"};
+                            std::smatch match;
+                            if (std::regex_search(status, match, analyzed))
+                            {
+                                reportedWritten = std::stoul(match[1].str());
+                                if (reportedWritten > 0)
+                                {
+                                    cancel = true;
+                                }
+                            }
+                        },
+                        [&finalMessage](bool, const std::string &message)
+                        {
+                            finalMessage = message;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+
+                    SqliteDatabase check;
+                    int64_t stored = -1;
+                    if (check.open(pathToString(databasePath)))
+                    {
+                        SqliteStatement count{check, std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND bpm IS NOT NULL;", slowFolder)};
+                        stored = (count.isValid() && count.getNextResult()) ? count.getInt64(0) : -1;
+                    }
+                    report.check(finalMessage.starts_with("Cancelled"),
+                        std::format("#93: the run was cancelled after a timed write, before finishing ('{}')", finalMessage));
+                    report.check(reportedWritten > 0 && stored >= static_cast<int64_t>(reportedWritten) && stored < 40,
+                        std::format("#93: and the {} tracks it reported written are in the database ({} with a BPM, of 40)", reportedWritten, stored));
+                }
             }
 
             // --- The v34 rung puts every bad_format mark back to unknown, and nothing else ---

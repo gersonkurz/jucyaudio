@@ -5,6 +5,7 @@
 #include <Database/Includes/IWorkingSetManager.h>
 #include <Database/Includes/TrackInfo.h>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -75,8 +76,58 @@ namespace jucyaudio
                 const std::vector<SkippedTrack> &skipped,
                 bool confirmed);
 
+            /// @brief When the analysis coordinator writes a partial batch, and when it reports progress.
+            ///
+            /// Two clocks, kept apart. The coordinator used one timestamp for both, and the progress report
+            /// every 500 ms reset it, so the 5 s partial commit never came due: results waited for a full
+            /// batch of 100 or the end of the run, and a cancel threw away everything since the last full
+            /// batch (#93).
+            class BatchClock final
+            {
+            public:
+                using Clock = std::chrono::steady_clock;
+
+                explicit BatchClock(Clock::time_point start,
+                    std::chrono::milliseconds commitEvery = std::chrono::seconds{5},
+                    std::chrono::milliseconds reportEvery = std::chrono::milliseconds{500})
+                    : m_lastCommit{start},
+                      m_lastReport{start},
+                      m_commitEvery{commitEvery},
+                      m_reportEvery{reportEvery}
+                {
+                }
+
+                bool commitDue(Clock::time_point now) const
+                {
+                    return now - m_lastCommit > m_commitEvery;
+                }
+                void committed(Clock::time_point now)
+                {
+                    m_lastCommit = now;
+                }
+                bool reportDue(Clock::time_point now) const
+                {
+                    return now - m_lastReport > m_reportEvery;
+                }
+                void reported(Clock::time_point now)
+                {
+                    m_lastReport = now;
+                }
+
+            private:
+                Clock::time_point m_lastCommit;
+                Clock::time_point m_lastReport;
+                std::chrono::milliseconds m_commitEvery;
+                std::chrono::milliseconds m_reportEvery;
+            };
+
+            struct BpmAnalysisTaskTestAccess;
+
             class BpmAnalysisTask final : public ILongRunningTask
             {
+                // The self test runs the task on a clock it controls, with one worker.
+                friend struct BpmAnalysisTaskTestAccess;
+
             public:
                 explicit BpmAnalysisTask(std::vector<TrackInfo> trackInfos);
                 ~BpmAnalysisTask() override = default;
@@ -93,6 +144,14 @@ namespace jucyaudio
 
                 std::vector<TrackInfo> m_trackInfos;
                 std::vector<SkippedTrack> m_skippedTracks;
+
+                // The clock the coordinator reads, and a worker count that overrides the core-count rule when
+                // non-zero. Only the self test changes either.
+                std::function<BatchClock::Clock::time_point()> m_now{[]()
+                    {
+                        return BatchClock::Clock::now();
+                    }};
+                unsigned int m_workerCount{0};
             };
         } // namespace background_tasks
     } // namespace database
