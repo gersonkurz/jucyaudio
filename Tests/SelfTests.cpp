@@ -260,6 +260,11 @@ namespace jucyaudio
             {
                 task.m_workerCount = workers;
             }
+
+            static void setBeforeWorkerStart(BpmAnalysisTask &task, std::function<void(size_t)> hook)
+            {
+                task.m_beforeWorkerStart = std::move(hook);
+            }
         };
     } // namespace database::background_tasks
 
@@ -13939,6 +13944,109 @@ namespace jucyaudio
                     report.check(!succeeded && finalMessage.starts_with("Analyzed 0 / 3 tracks.") &&
                                      finalMessage.find("3 analysed tracks could not be saved") != std::string::npos,
                         std::format("#114: and the run reports failure, naming the 3 tracks it could not save ('{}')", finalMessage));
+                }
+            }
+
+            // --- #160: a worker thread that cannot be started does not take the application down ---
+            //
+            // std::thread's constructor can throw. The exception used to unwind past the workers already running, and a
+            // joinable std::thread's destructor calls std::terminate. A hook makes a chosen start throw the way the
+            // constructor would. Each scenario has tracks of its own: tracks with a BPM are not analysed again.
+            {
+                const auto stageTracks = [&](const std::string &name, int count) -> FolderId
+                {
+                    const auto root = workRoot / name;
+                    std::filesystem::create_directories(root, ec);
+                    std::string values;
+                    for (int i = 0; i < count; ++i)
+                    {
+                        if (!writeSilentWav(root / std::format("{}-{}.wav", name, i), 44100 * 3))
+                        {
+                            return FolderId{-1};
+                        }
+                    }
+                    const auto folder = trackDb.getFolderDatabase().findOrCreateFolderByPath(root);
+                    for (int i = 0; folder > 0 && i < count; ++i)
+                    {
+                        values += std::format("{}({}, '{}-{}.wav')", i == 0 ? "" : ", ", folder, name, i);
+                    }
+                    SqliteDatabase direct;
+                    return folder > 0 && direct.open(pathToString(databasePath)) &&
+                                   direct.execute("INSERT INTO Tracks (folder_id, filename) VALUES " + values + ";")
+                               ? folder
+                               : FolderId{-1};
+                };
+                const auto storedBpms = [&](FolderId folder)
+                {
+                    SqliteDatabase check;
+                    if (!check.open(pathToString(databasePath)))
+                    {
+                        return int64_t{-1};
+                    }
+                    SqliteStatement count{check, std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND bpm IS NOT NULL;", folder)};
+                    return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                };
+                const auto runWithFailingStart = [&](FolderId folder, size_t failingWorker, std::string &message, bool outOfMemory = false)
+                {
+                    TrackQueryArgs args{};
+                    args.folderIds = {folder};
+                    args.usePaging = false;
+                    auto *task = new background_tasks::BpmAnalysisTask{trackDb.getTracks(args)};
+                    background_tasks::BpmAnalysisTaskTestAccess::setWorkerCount(*task, 2);
+                    background_tasks::BpmAnalysisTaskTestAccess::setBeforeWorkerStart(*task,
+                        [failingWorker, outOfMemory](size_t worker)
+                        {
+                            if (worker == failingWorker)
+                            {
+                                if (outOfMemory)
+                                {
+                                    throw std::bad_alloc{};
+                                }
+                                throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again), "selftest refuses this thread"};
+                            }
+                        });
+                    std::atomic<bool> cancel{false};
+                    bool succeeded = false;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run([](int, const std::string &) {},
+                        [&succeeded, &message](bool success, const std::string &text)
+                        {
+                            succeeded = success;
+                            message = text;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                    return succeeded;
+                };
+
+                const auto partial = stageTracks("one-worker", 3);
+                const auto none = stageTracks("no-worker", 2);
+                const auto unallocated = stageTracks("bad-alloc-worker", 2);
+                report.check(partial > 0 && none > 0 && unallocated > 0, "#160: tracks were staged for all three runs");
+                if (partial > 0 && none > 0 && unallocated > 0)
+                {
+                    std::string message;
+                    const bool partialSucceeded = runWithFailingStart(partial, 1, message);
+                    const auto partialStored = storedBpms(partial);
+                    report.check(partialSucceeded && partialStored == 3,
+                        std::format("#160: when the second of two workers cannot start, the first analyses every track ({} of 3 stored, '{}')",
+                            partialStored,
+                            message));
+
+                    message.clear();
+                    const bool noneSucceeded = runWithFailingStart(none, 0, message);
+                    const auto noneStored = storedBpms(none);
+                    report.check(!noneSucceeded && noneStored == 0 && message.find("could not start") != std::string::npos,
+                        std::format("#160: when no worker can start, the run fails and says so ({} stored, '{}')", noneStored, message));
+
+                    // std::thread's constructor allocates before it creates the thread, so it can also throw
+                    // std::bad_alloc - not a start that failed, but an exception the run does not handle. The worker
+                    // already running is stopped and joined on the way out, and run() reports the failure; the
+                    // process survives, which is what this check reaching its report shows.
+                    message.clear();
+                    const bool unallocatedSucceeded = runWithFailingStart(unallocated, 1, message, true);
+                    report.check(!unallocatedSucceeded && message.find("Task failed") != std::string::npos,
+                        std::format("#160: when a worker start throws std::bad_alloc, the run reports the failure instead of terminating ('{}')", message));
                 }
             }
 
