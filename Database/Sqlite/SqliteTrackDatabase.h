@@ -132,7 +132,6 @@ namespace jucyaudio
             database::SqliteMasterPluginChainManager& getMasterPluginChainManager() { return m_masterPluginChainManager; }
             const database::SqliteMasterPluginChainManager& getMasterPluginChainManager() const { return m_masterPluginChainManager; }
 
-            DbResult updateTrackTags(TrackId trackId, const std::vector<TagId>& tagIds) override;
             std::vector<TagId> getTrackTags(TrackId trackId) const override;
             std::vector<TagId> getAllTags() const override;
 

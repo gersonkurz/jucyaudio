@@ -203,12 +203,6 @@ namespace jucyaudio
             virtual IAlbumManager &getAlbumManager() = 0;
             virtual const IAlbumManager &getAlbumManager() const = 0;
 
-            /// @brief Update the tags for a track.
-            /// @param trackId track ID
-            /// @param tagIds updated list of tag IDs to associate with the track.
-            /// @return result of operation, indicating success or failure.
-            virtual DbResult updateTrackTags(TrackId trackId, const std::vector<TagId> &tagIds) = 0;
-
             /// @brief Get all tags associated with a track.
             /// @param trackId track ID to get tags for.
             /// @return set of tag IDs associated with the track.

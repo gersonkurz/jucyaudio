@@ -4836,35 +4836,6 @@ CREATE TABLE MixUndoHistory (
             return true;
         }
 
-        DbResult SqliteTrackDatabase::updateTrackTags(TrackId trackId, const std::vector<TagId> &tagIds)
-        {
-            if (!isOpen())
-            {
-                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open");
-            }
-            setLastError({});
-
-            // Transaction for atomicity - and through SqliteTransaction, so it owns the connection.
-            SqliteTransaction transaction{m_db};
-            if (!transaction)
-            {
-                setLastError(m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, "Unable to begin transaction: " + transaction.beginError());
-            }
-
-            if (!updateTrackTagsFromInsideTransaction(trackId, tagIds))
-            {
-                transaction.rollback();
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to update track tags: " + m_db.getLastError());
-            }
-            if (!transaction.commit())
-            {
-                setLastError(m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit transaction: " + m_db.getLastError());
-            }
-            return DbResult::success();
-        }
-
         std::vector<TagId> SqliteTrackDatabase::getTrackTags(TrackId trackId) const
         {
             if (!isOpen())
