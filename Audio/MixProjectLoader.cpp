@@ -261,48 +261,62 @@ namespace jucyaudio
             return duration;
         }
 
-        bool MixProjectLoader::reorderSingleTrack(TrackId trackId, int newPosition)
+        bool MixProjectLoader::moveRows(const std::vector<int> &rows, int target)
         {
-            // Find the track
-            auto it = std::find_if(m_mixTracks.begin(),
-                m_mixTracks.end(),
-                [trackId](const MixTrack &mt)
+            const auto count = static_cast<int>(m_mixTracks.size());
+            std::vector<bool> moving(m_mixTracks.size(), false);
+            for (const auto row : rows)
+            {
+                if (row < 0 || row >= count || moving[static_cast<size_t>(row)])
                 {
-                    return mt.trackId == trackId;
-                });
-            if (it == m_mixTracks.end())
+                    spdlog::error("MixProjectLoader::moveRows: row {} is out of range or given twice", row);
+                    return false;
+                }
+                moving[static_cast<size_t>(row)] = true;
+            }
+            const auto staying = count - static_cast<int>(rows.size());
+            if (target < 0 || target > staying)
             {
-                spdlog::error("Track {} not found in mix", trackId);
+                spdlog::error("MixProjectLoader::moveRows: cannot move {} row(s) to position {} of {}", rows.size(), target, staying);
                 return false;
             }
-
-            // Check for valid position
-            if (newPosition < 0 || newPosition >= static_cast<int>(m_mixTracks.size()))
+            if (rows.empty())
             {
-                spdlog::error("Invalid position {} for track {}", newPosition, trackId);
-                return false;
+                return true;
             }
 
-            int currentPosition = std::distance(m_mixTracks.begin(), it);
-            if (currentPosition == newPosition)
+            // The indices of the rows that stay, in order, with the moving block - in its own order - inserted
+            // at target. By original index, not by orderInMix: a damaged mix can hold two rows at one stored
+            // position, and comparing those would call a real move a no-op.
+            std::vector<size_t> block;
+            std::vector<size_t> order;
+            for (size_t i = 0; i < m_mixTracks.size(); ++i)
             {
-                return true; // No change needed
+                (moving[i] ? block : order).push_back(i);
+            }
+            order.insert(order.begin() + target, block.begin(), block.end());
+
+            bool changed = false;
+            for (size_t i = 0; i < order.size(); ++i)
+            {
+                changed = changed || order[i] != i;
+            }
+            if (!changed)
+            {
+                return true;
             }
 
-            spdlog::info("Moving track {} from position {} to {}", trackId, currentPosition, newPosition);
-
-            // In the ATTACH model, we only need to reorder the tracks and update orderInMix
-            // The timeline positions are calculated dynamically based on attach points
-            MixTrack movingTrack = *it;
-            
-            // Remove and reinsert the track at its new position
-            m_mixTracks.erase(it);
-            m_mixTracks.insert(m_mixTracks.begin() + newPosition, movingTrack);
-
-            // Update orderInMix values
-            for (int i = 0; i < static_cast<int>(m_mixTracks.size()); ++i)
+            // In the ATTACH model only the order changes; timeline positions follow from the attach points.
+            std::vector<MixTrack> reordered;
+            reordered.reserve(order.size());
+            for (const auto index : order)
             {
-                m_mixTracks[i].orderInMix = i;
+                reordered.push_back(m_mixTracks[index]);
+            }
+            m_mixTracks = std::move(reordered);
+            for (int i = 0; i < count; ++i)
+            {
+                m_mixTracks[static_cast<size_t>(i)].orderInMix = i;
             }
 
             // The rows have moved, so anything holding a copy of the old order is naming positions that
@@ -311,82 +325,12 @@ namespace jucyaudio
             ++m_contentsGeneration;
             sendChangeMessage();
 
-            spdlog::info("Successfully moved track {} from position {} to {}", 
-                trackId, currentPosition, newPosition);
-            return true;
-        }
-
-        bool MixProjectLoader::reorderTracks(const std::vector<std::pair<TrackId, int>> &trackMoves)
-        {
-            
-            if (trackMoves.empty())
-                return true;
-
-            // For single track, use the optimized single-track function
-            if (trackMoves.size() == 1)
-            {
-                const auto &[trackId, newPosition] = trackMoves[0];
-                return reorderSingleTrack(trackId, newPosition);
-            }
-
-            // For multiple tracks, apply moves one by one
-            // Sort moves by their target position to avoid conflicts
-            auto sortedMoves = trackMoves;
-            std::sort(sortedMoves.begin(), sortedMoves.end(), 
-                [](const auto& a, const auto& b) { return a.second < b.second; });
-
-            // Apply each move
-            for (const auto& [trackId, targetPosition] : sortedMoves)
-            {
-                // Find current position of this track (it may have shifted due to previous moves)
-                auto it = std::find_if(m_mixTracks.begin(), m_mixTracks.end(),
-                    [trackId](const MixTrack& mt) { return mt.trackId == trackId; });
-                
-                if (it == m_mixTracks.end())
-                {
-                    spdlog::error("Track {} not found during multi-track reorder", trackId);
-                    return false;
-                }
-                
-                //int currentPos = std::distance(m_mixTracks.begin(), it);
-                
-                // Adjust target position based on how many tracks we've already moved
-                int adjustedTarget = targetPosition;
-                
-                // Count how many tracks with lower target positions have already been processed
-                // and are currently before this target position
-                for (const auto& [prevTrackId, prevTarget] : sortedMoves)
-                {
-                    if (prevTrackId == trackId) break; // Don't count ourselves
-                    
-                    auto prevIt = std::find_if(m_mixTracks.begin(), m_mixTracks.end(),
-                        [prevTrackId](const MixTrack& mt) { return mt.trackId == prevTrackId; });
-                    
-                    if (prevIt != m_mixTracks.end())
-                    {
-                        int prevCurrentPos = std::distance(m_mixTracks.begin(), prevIt);
-                        if (prevTarget < targetPosition && prevCurrentPos < adjustedTarget)
-                        {
-                            // This track is already in place and affects our target
-                            adjustedTarget = std::max(adjustedTarget - 1, 0);
-                        }
-                    }
-                }
-                
-                if (!reorderSingleTrack(trackId, adjustedTarget))
-                {
-                    spdlog::error("Failed to move track {} to position {}", trackId, adjustedTarget);
-                    return false;
-                }
-            }
-
-            // Debug builds that ask for it only, as in loadMix: this formats a table of the whole mix and
-            // logs it at info level, and ran in every build after every multi-track reorder (#97).
+            // Debug builds that ask for it only, as in loadMix: this formats a table of the whole mix and logs
+            // it at info level (#97).
 #ifdef DEBUG_MIX_LOADING
             dumpContext(__FILE__, __LINE__);
 #endif
-
-            spdlog::info("Successfully moved {} tracks", trackMoves.size());
+            spdlog::info("Moved {} row(s) of mix {} to position {}", block.size(), m_mixId, target);
             return true;
         }
 

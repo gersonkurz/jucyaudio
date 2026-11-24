@@ -110,11 +110,15 @@ namespace jucyaudio
             // Remove a concrete row from the in-memory mix state without reloading the full mix.
             bool removeTrackAtOrder(int orderInMix);
 
-            // Reorder tracks in the mix
-            // @param trackMoves Vector of pairs where first is the track ID and second is the new position
-            // @return true if reordering was successful
-            bool reorderTracks(const std::vector<std::pair<TrackId, int>>& trackMoves);
-            
+            // Move rows of the mix as one block, keeping their relative order.
+            // @param rows The rows to move, by index into getMixTracks(); each once.
+            // @param target Where the block goes, as an index into the list with those rows taken out
+            //        (what a drop between two rows computes).
+            // @return false, changing nothing, for a row out of range or given twice, or a target past the end.
+            // By row, not by track id: a mix may hold a track more than once, and moving by track id moved
+            // its first occurrence whichever one was dragged (#111).
+            bool moveRows(const std::vector<int> &rows, int target);
+
             // Save the current mix state back to the database
             // @param mixManager The mix manager to use for saving
             // @return true if save was successful
@@ -123,8 +127,6 @@ namespace jucyaudio
         private:
             void dumpContext(const char *file, int line) const;
             void rebuildTrackInfoMap();
-            // Helper to move a single track to a new position
-            bool reorderSingleTrack(TrackId trackId, int newPosition);
 
             // Helper to construct the query args needed to fetch all tracks for this mix.
             TrackQueryArgs getMixTrackQueryArgs(MixId mixId) const

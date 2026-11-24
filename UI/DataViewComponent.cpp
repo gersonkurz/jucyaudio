@@ -803,32 +803,9 @@ namespace jucyaudio
                 // Get the MixProjectLoader
                 auto &mixProjectLoader = const_cast<audio::MixProjectLoader &>(mixNode->getMixProjectLoader());
 
-                // Convert sourceRows to RowIndex_t vector for the Node-Centric method
-                std::vector<RowIndex_t> rowIndices;
-                rowIndices.reserve(sourceRows.size());
-                for (int row : sourceRows)
-                {
-                    rowIndices.push_back(static_cast<RowIndex_t>(row));
-                }
-                
-                // Use Node-Centric method to get track information
-                const auto trackResult = mixNode->getTrackInfosForOperation(rowIndices);
-                
-                if (trackResult.trackInfos.size() != sourceRows.size())
-                {
-                    spdlog::error("Failed to get track info for all rows");
-                    return;
-                }
-
-                // Create track move pairs for all selected tracks
-                std::vector<std::pair<TrackId, int>> trackMoves;
-                for (const auto& trackInfo : trackResult.trackInfos)
-                {
-                    // All tracks go to the same target position
-                    trackMoves.emplace_back(trackInfo.trackId, targetRow);
-                }
-
-                if (mixProjectLoader.reorderTracks(trackMoves))
+                // The dragged rows themselves, by row index. Passing their track ids moved the first
+                // occurrence of each, whichever one was dragged, in a mix that holds a track twice (#111).
+                if (mixProjectLoader.moveRows(sourceRows, targetRow))
                 {
                     spdlog::info("Tracks reorder successful, saving to database");
 
@@ -857,9 +834,8 @@ namespace jucyaudio
                 {
                     spdlog::error("Failed to reorder tracks");
 
-                    // A multi-track reorder applies its moves one at a time, so a failure can
-                    // leave some of them in the loader's rows and nothing in the database.
-                    // Same remedy as the failed save above: the database says what the order is.
+                    // moveRows refuses before it changes anything, so the loader still holds the stored
+                    // order. Re-read anyway, as after a failed save: the database says what the order is.
                     m_currentNode->refreshCache(true);
                     refreshView();
                 }

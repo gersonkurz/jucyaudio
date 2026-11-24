@@ -7559,13 +7559,11 @@ namespace jucyaudio
             report.check(afterReload != afterFirstLoad,
                 std::format("a reload changes the contents generation ({} -> {})", afterFirstLoad, afterReload));
 
-            // Through reorderTracks, the public way in: a single move is handed straight to
-            // reorderSingleTrack, which is where the rows are moved and the generation is bumped.
-            const auto firstTrackId = loader.getMixTracks().front().trackId;
-            report.check(loader.reorderTracks({{firstTrackId, 0}}), "a reorder to the position a track already holds succeeds");
+            // Through moveRows, which is where the rows are moved and the generation is bumped.
+            report.check(loader.moveRows({0}, 0), "a reorder to the position a track already holds succeeds");
             report.check(loader.getContentsGeneration() == afterReload, "that no-op reorder leaves the generation alone");
 
-            report.check(loader.reorderTracks({{firstTrackId, 2}}), "a reorder that actually moves a track succeeds");
+            report.check(loader.moveRows({0}, 2), "a reorder that actually moves a track succeeds");
             const auto afterReorder = loader.getContentsGeneration();
             report.check(afterReorder != afterReload,
                 std::format("an in-place reorder changes the generation ({} -> {})", afterReload, afterReorder));
@@ -7596,7 +7594,7 @@ namespace jucyaudio
                     capture->set_level(std::min(previousLogger->level(), spdlog::level::info));
                     spdlog::set_default_logger(capture);
 
-                    const bool moved = loader.reorderTracks({{rows[0].trackId, 1}, {rows[1].trackId, 0}});
+                    const bool moved = loader.moveRows({0, 1}, rows.size() >= 3 ? 1 : 0);
 
                     spdlog::set_default_logger(previousLogger);
                     spdlog::drop("selftest-capture");
@@ -7613,6 +7611,114 @@ namespace jucyaudio
 #else
                     report.check(!dumped, "#97: and does not dump the mix into the log");
 #endif
+                }
+            }
+
+            // #111: dragging rows moves those rows. moveRows takes row indices; the drag used to pass track ids,
+            // and a mix holding a track twice moved its first occurrence whichever one was dragged. Checked on
+            // the loader's rows as they stand, tagged with distinct gains so the occurrences can be told apart.
+            {
+                auto &rows = loader.getMixTracks();
+                for (size_t i = 0; i < rows.size(); ++i)
+                {
+                    rows[i].gainAdjustment = 1.0f + static_cast<float>(i);
+                }
+                const auto gainsNow = [&loader]()
+                {
+                    std::vector<float> gains;
+                    for (const auto &row : loader.getMixTracks())
+                    {
+                        gains.push_back(row.gainAdjustment);
+                    }
+                    return gains;
+                };
+                if (rows.size() >= 3)
+                {
+                    // Rows 0 and 2 to position 1 of what stays: [r1 r0 r2] - the block keeps its order, row 1 is
+                    // not dragged and only moves aside.
+                    const bool movedBlock = loader.moveRows({2, 0}, 1);
+                    const auto gains = gainsNow();
+                    report.check(movedBlock && gains.size() >= 3 && gains[0] == 2.0f && gains[1] == 1.0f && gains[2] == 3.0f,
+                        std::format("#111: two dragged rows move as a block, in their order, and only they move ({}, {}, {})",
+                            gains.size() > 0 ? gains[0] : -1.0f,
+                            gains.size() > 1 ? gains[1] : -1.0f,
+                            gains.size() > 2 ? gains[2] : -1.0f));
+                    bool numbered = true;
+                    for (size_t i = 0; i < loader.getMixTracks().size(); ++i)
+                    {
+                        numbered = numbered && loader.getMixTracks()[i].orderInMix == static_cast<int>(i);
+                    }
+                    report.check(numbered, "#111: and the positions are renumbered");
+
+                    // One row to the front: [r2 r1 r0] from [r1 r0 r2].
+                    const bool movedOne = loader.moveRows({2}, 0);
+                    const auto afterOne = gainsNow();
+                    report.check(movedOne && afterOne.size() >= 3 && afterOne[0] == 3.0f && afterOne[1] == 2.0f && afterOne[2] == 1.0f,
+                        std::format("#111: a single row dragged to the front lands there ({}, {}, {})",
+                            afterOne.size() > 0 ? afterOne[0] : -1.0f,
+                            afterOne.size() > 1 ? afterOne[1] : -1.0f,
+                            afterOne.size() > 2 ? afterOne[2] : -1.0f));
+                    const auto before = gainsNow();
+                    report.check(!loader.moveRows({0, 0}, 1) && !loader.moveRows({0}, static_cast<int>(rows.size())) && gainsNow() == before,
+                        "#111: a row given twice or a target past the end is refused and changes nothing");
+                    report.check(!loader.moveRows({}, -1) && !loader.moveRows({}, static_cast<int>(rows.size()) + 1) && loader.moveRows({}, 0),
+                        "#111: an empty drag to a position outside the mix is refused, and one inside it is a no-op");
+
+                    // Two rows at one stored position - a damaged mix - still move: the change is judged by row,
+                    // not by the stored position.
+                    rows[0].orderInMix = 0;
+                    rows[1].orderInMix = 0;
+                    const auto beforeTie = gainsNow();
+                    const bool movedTie = loader.moveRows({1}, 0);
+                    const auto afterTie = gainsNow();
+                    report.check(movedTie && afterTie.size() >= 2 && afterTie[0] == beforeTie[1] && afterTie[1] == beforeTie[0],
+                        "#111: a row moved past one holding the same stored position really moves");
+                }
+                else
+                {
+                    report.check(false, std::format("#111: the fixture mix has at least three rows ({})", rows.size()));
+                }
+            }
+
+            // #111, through the save: a scratch [A1 B A2] mix with a gain per occurrence, A2 dragged to the front,
+            // saved the way the mix view saves it, and read back from the database.
+            {
+                auto &mixManager = theTrackLibrary.getMixManager();
+                const auto source = mixManager.getMixTracks(mixId);
+                std::vector<MixTrack> aba;
+                if (source.size() >= 2)
+                {
+                    aba = {source[0], source[1], source[0]};
+                    for (size_t i = 0; i < aba.size(); ++i)
+                    {
+                        aba[i].orderInMix = static_cast<int>(i);
+                    }
+                    aba[0].gainAdjustment = 1.0f;
+                    aba[1].gainAdjustment = 1.5f;
+                    aba[2].gainAdjustment = 2.0f;
+                }
+                MixInfo dragMix{};
+                dragMix.name = "SelfTest Drag Reorder Mix";
+                const bool created = aba.size() == 3 && mixManager.createOrUpdateMix(dragMix, aba) && dragMix.mixId > 0;
+                report.check(created, "#111: a mix [A1 B A2] could be created");
+                if (created)
+                {
+                    audio::MixProjectLoader dragLoader;
+                    const bool loaded = dragLoader.loadMix(dragMix.mixId);
+                    const bool moved = loaded && dragLoader.moveRows({2}, 0);
+                    const bool saved = moved && dragLoader.saveMix(mixManager);
+                    std::vector<TrackId> storedIds;
+                    std::vector<float> storedGains;
+                    for (const auto &row : mixManager.getMixTracks(dragMix.mixId))
+                    {
+                        storedIds.push_back(row.trackId);
+                        storedGains.push_back(row.gainAdjustment);
+                    }
+                    report.check(loaded && moved && saved, "#111: A2 could be dragged to the front and the mix saved");
+                    report.check(storedIds == std::vector<TrackId>{aba[0].trackId, aba[0].trackId, aba[1].trackId} &&
+                                     storedGains == std::vector<float>{2.0f, 1.0f, 1.5f},
+                        std::format("#111: and the stored mix is [A2 A1 B], each occurrence with its own gain ({} rows)", storedIds.size()));
+                    mixManager.removeMix(dragMix.mixId);
                 }
             }
 
