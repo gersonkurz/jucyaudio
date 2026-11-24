@@ -329,6 +329,26 @@ namespace jucyaudio
                 std::vector<std::pair<TrackId, AudioMetadata>> resultsBatch;
                 resultsBatch.reserve(batchSize);
 
+                // A batch is one transaction: counted as written only when it committed. A failed one is dropped
+                // - its tracks stay unanalysed and are picked up by the next run - and said so at the end, instead
+                // of being counted as saved (#114).
+                size_t tracksNotSaved = 0;
+                std::string saveError;
+                const auto commitBatch = [&]()
+                {
+                    if (const auto result = theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch); result.isOk())
+                    {
+                        tracksWritten += resultsBatch.size();
+                    }
+                    else
+                    {
+                        spdlog::error("BPM Analysis: could not save {} analysed tracks: {}", resultsBatch.size(), result.errorMessage);
+                        tracksNotSaved += resultsBatch.size();
+                        saveError = result.errorMessage;
+                    }
+                    resultsBatch.clear();
+                };
+
                 BatchClock clock{m_now()};
 
                 while (!shouldCancel) // -V1044 this loop can be exited via external break signal
@@ -373,9 +393,7 @@ namespace jucyaudio
 
                     if (shouldCommit && !resultsBatch.empty())
                     {
-                        theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch);
-                        tracksWritten += resultsBatch.size();
-                        resultsBatch.clear();
+                        commitBatch();
                         clock.committed(now);
                     }
 
@@ -394,7 +412,7 @@ namespace jucyaudio
                     }
 
                     // Check if we're done
-                    if (allDone && tracksWritten >= tracksAnalyzed)
+                    if (allDone && tracksWritten + tracksNotSaved >= tracksAnalyzed)
                     {
                         spdlog::info("All tracks processed. Processed: {}, Written: {}, Analyzed: {}, Skipped: {}",
                             tracksProcessed.load(),
@@ -428,14 +446,16 @@ namespace jucyaudio
                 if (!resultsBatch.empty() && !shouldCancel)
                 {
                     spdlog::debug("Committing final {} results", resultsBatch.size());
-                    theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch);
-                    tracksWritten += resultsBatch.size();
+                    commitBatch();
                 }
 
                 // The workers are joined, so this is the only thread left touching the list.
                 m_skippedTracks = std::move(skippedTracks);
 
                 // Final status
+                const auto notSavedNote =
+                    tracksNotSaved == 0 ? std::string{}
+                                        : std::format(" {} analysed tracks could not be saved: {}", ui::formatStandardStringNumber(tracksNotSaved), saveError);
                 if (shouldCancel)
                 {
                     std::string finalStatus = std::format("Cancelled. Analyzed {} / {} tracks.",
@@ -445,21 +465,24 @@ namespace jucyaudio
                     {
                         finalStatus += " " + summarizeSkippedTracks(m_skippedTracks);
                     }
+                    finalStatus += notSavedNote;
                     spdlog::info("BPM Analysis cancelled: {} analyzed, {} skipped", tracksWritten, m_skippedTracks.size());
                     completionCb(false, finalStatus);
                 }
                 else
                 {
-                    std::string finalStatus = std::format("Successfully analyzed {} / {} tracks.",
+                    std::string finalStatus = std::format("{} {} / {} tracks.",
+                        tracksNotSaved == 0 ? "Successfully analyzed" : "Analyzed",
                         ui::formatStandardStringNumber(tracksWritten),
                         ui::formatStandardStringNumber(nrTracksToProcess));
                     if (!m_skippedTracks.empty())
                     {
                         finalStatus += " " + summarizeSkippedTracks(m_skippedTracks);
                     }
-                    spdlog::info("BPM Analysis complete: {} analyzed, {} skipped", tracksWritten, m_skippedTracks.size());
+                    finalStatus += notSavedNote;
+                    spdlog::info("BPM Analysis complete: {} analyzed, {} skipped, {} not saved", tracksWritten, m_skippedTracks.size(), tracksNotSaved);
                     progressCb(100, finalStatus);
-                    completionCb(true, finalStatus);
+                    completionCb(tracksNotSaved == 0, finalStatus);
                 }
             }
         } // namespace background_tasks

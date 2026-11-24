@@ -13343,6 +13343,57 @@ namespace jucyaudio
                 }
             }
 
+            // --- #114: analysed tracks whose save failed are not reported as saved ---
+            //
+            // Three short tracks, and a trigger that refuses any BPM written to them. The run analyses all three and
+            // cannot save them: it must end as a failure that says so, not "Successfully analyzed 3 / 3 tracks".
+            {
+                const auto refusedRoot = workRoot / "refused";
+                std::filesystem::create_directories(refusedRoot, ec);
+                bool staged = true;
+                for (int i = 0; staged && i < 3; ++i)
+                {
+                    staged = writeSilentWav(refusedRoot / std::format("refused-{}.wav", i), 44100 * 3);
+                }
+                const auto refusedFolder = staged ? trackDb.getFolderDatabase().findOrCreateFolderByPath(refusedRoot) : FolderId{-1};
+                SqliteDatabase direct;
+                const bool armed = refusedFolder > 0 && direct.open(pathToString(databasePath)) &&
+                                   direct.execute(std::format("INSERT INTO Tracks (folder_id, filename) VALUES ({0}, 'refused-0.wav'), ({0}, "
+                                                              "'refused-1.wav'), ({0}, 'refused-2.wav');",
+                                       refusedFolder)) &&
+                                   direct.execute(std::format("CREATE TRIGGER bpmskip_refuse_bpm BEFORE UPDATE OF bpm ON Tracks WHEN NEW.folder_id = {} "
+                                                              "BEGIN SELECT RAISE(ABORT, 'bpmskip self test'); END;",
+                                       refusedFolder));
+                report.check(armed, "#114: three tracks were staged whose BPM cannot be saved");
+                if (armed)
+                {
+                    TrackQueryArgs refusedArgs{};
+                    refusedArgs.folderIds = {refusedFolder};
+                    refusedArgs.usePaging = false;
+                    auto *task = new background_tasks::BpmAnalysisTask{trackDb.getTracks(refusedArgs)};
+                    std::atomic<bool> cancel{false};
+                    bool succeeded = true;
+                    std::string finalMessage;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run([](int, const std::string &) {},
+                        [&succeeded, &finalMessage](bool success, const std::string &message)
+                        {
+                            succeeded = success;
+                            finalMessage = message;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                    direct.execute("DROP TRIGGER IF EXISTS bpmskip_refuse_bpm;");
+
+                    SqliteStatement count{direct, std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND bpm IS NOT NULL;", refusedFolder)};
+                    const auto stored = (count.isValid() && count.getNextResult()) ? count.getInt64(0) : -1;
+                    report.check(stored == 0, std::format("#114: the refused BPMs are not in the database ({} stored)", stored));
+                    report.check(!succeeded && finalMessage.starts_with("Analyzed 0 / 3 tracks.") &&
+                                     finalMessage.find("3 analysed tracks could not be saved") != std::string::npos,
+                        std::format("#114: and the run reports failure, naming the 3 tracks it could not save ('{}')", finalMessage));
+                }
+            }
+
             // --- The v34 rung puts every bad_format mark back to unknown, and nothing else ---
             {
                 const auto dbPath = selfTestRoot / "bpmskip-v33" / "v33.db";
