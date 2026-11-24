@@ -41,6 +41,12 @@ namespace jucyaudio
 
             bool doesTableExist(std::string_view name);
 
+            /// @brief Whether the connection has a transaction open. SQLite ends one by itself on some errors.
+            bool isInTransaction() const
+            {
+                return m_db != nullptr && sqlite3_get_autocommit(m_db) == 0;
+            }
+
             auto getLastInsertRowId() const
             {
                 return sqlite3_last_insert_rowid(m_db);

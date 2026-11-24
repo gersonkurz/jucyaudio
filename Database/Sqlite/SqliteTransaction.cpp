@@ -42,7 +42,7 @@ namespace jucyaudio
             {
                 // Last chance: commit() or rollback() may have failed and deliberately left the
                 // transaction active for exactly this.
-                if (!m_db.execute("ROLLBACK;"))
+                if (m_db.isInTransaction() && !m_db.execute("ROLLBACK;"))
                 {
                     // Nothing further can be done from here - the object is going away and the mutex
                     // cannot be held forever. Worth shouting about: the connection may still carry an
@@ -87,7 +87,10 @@ namespace jucyaudio
         {
             if (m_active)
             {
-                if (m_db.execute("ROLLBACK;"))
+                // SQLite rolls a transaction back by itself on some errors - RAISE(ROLLBACK), and SQLITE_FULL, IOERR
+                // or NOMEM where it has to. A ROLLBACK then fails with "no transaction is active", and that error
+                // replaces the one the caller is about to report (#173). There is nothing left to undo.
+                if (!m_db.isInTransaction() || m_db.execute("ROLLBACK;"))
                 {
                     m_active = false;
                     releaseConnection();

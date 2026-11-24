@@ -12749,6 +12749,92 @@ namespace jucyaudio
                 report.check(countOf("orphan") == 0, "nothing reached the table through the refused transaction");
             }
 
+            // #173: a statement that makes SQLite roll the transaction back by itself, here RAISE(ROLLBACK) in a trigger.
+            // The rollback that follows must not issue a ROLLBACK of its own, whose "no transaction is active" would
+            // replace the statement's error, and must still hand the connection back.
+            {
+                const bool setUp = db.execute("CREATE TABLE RolledBackBySqlite (x INTEGER); "
+                                              "CREATE TRIGGER RolledBackBySqliteTrigger BEFORE INSERT ON RolledBackBySqlite "
+                                              "BEGIN SELECT RAISE(ROLLBACK, 'the original cause'); END;");
+                // Whether another thread can take the connection right now. The mutex is recursive, so this
+                // thread taking it would prove nothing.
+                const auto connectionIsFree = [&db]() -> bool
+                {
+                    bool taken = false;
+                    std::thread probe{[&]()
+                        {
+                            taken = db.getMutex().try_lock();
+                            if (taken)
+                            {
+                                db.getMutex().unlock();
+                            }
+                        }};
+                    probe.join();
+                    return taken;
+                };
+                const auto beginsAfterwards = [&db]() -> bool
+                {
+                    SqliteTransaction next{db};
+                    const bool began = static_cast<bool>(next);
+                    next.rollback();
+                    return began;
+                };
+
+                // An explicit rollback: the wrapper is finished and the connection handed back at once, not at scope exit.
+                {
+                    bool insertFailed = false;
+                    bool inactive = false;
+                    bool freed = false;
+                    std::string error;
+                    {
+                        SqliteTransaction transaction{db};
+                        insertFailed = transaction && !transaction.execute("INSERT INTO RolledBackBySqlite VALUES (1);");
+                        transaction.rollback();
+                        inactive = !transaction;
+                        freed = connectionIsFree();
+                        error = db.getLastError();
+                    }
+                    const bool nextBegan = beginsAfterwards();
+                    report.check(setUp && insertFailed && inactive && freed && error.find("the original cause") != std::string::npos && nextBegan,
+                        std::format("#173: after SQLite rolled back by itself, rollback() keeps the statement's error and ends the transaction "
+                                    "(set up={}, insert failed={}, inactive={}, connection free={}, next began={}, error '{}')",
+                            setUp,
+                            insertFailed,
+                            inactive,
+                            freed,
+                            nextBegan,
+                            error));
+                }
+
+                // No rollback() call: the destructor does the cleanup, and must not issue the failing ROLLBACK either.
+                {
+                    bool insertFailed = false;
+                    {
+                        SqliteTransaction transaction{db};
+                        insertFailed = transaction && !transaction.execute("INSERT INTO RolledBackBySqlite VALUES (1);");
+                    }
+                    const auto error = db.getLastError();
+                    const bool nextBegan = beginsAfterwards();
+                    report.check(insertFailed && error.find("the original cause") != std::string::npos && nextBegan,
+                        std::format("#173: so does the destructor (insert failed={}, next began={}, error '{}')", insertFailed, nextBegan, error));
+                }
+
+                // The destructor still rolls back a transaction that is open: its pending write is discarded.
+                {
+                    bool wrote = false;
+                    {
+                        SqliteTransaction transaction{db};
+                        wrote = transaction && transaction.execute("INSERT INTO Marks (name) VALUES ('abandoned');");
+                    }
+                    const bool nextBegan = beginsAfterwards();
+                    report.check(wrote && countOf("abandoned") == 0 && nextBegan,
+                        std::format("#173: the destructor still rolls back an open transaction (wrote={}, rows left={}, next began={})",
+                            wrote,
+                            countOf("abandoned"),
+                            nextBegan));
+                }
+            }
+
             // #172: maintenance skips the search index only where it does not exist. A rebuild that fails on an index
             // that does exist - here its content table has lost the column the index is built from - fails the
             // maintenance instead of being skipped and reported as success.
