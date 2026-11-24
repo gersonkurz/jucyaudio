@@ -4977,32 +4977,6 @@ CREATE TABLE MixUndoHistory (
             return result;
         }
 
-        std::vector<TagId> SqliteTrackDatabase::getAllTags() const
-        {
-            if (!isOpen())
-                return {};
-            setLastError({});
-            std::vector<TagId> tags;
-            SqliteStatement stmt{m_db, "SELECT T.tag_id FROM TrackTags;"};
-            if (!stmt.isValid())
-            {
-                setLastError(m_db.getLastError());
-                return {};
-            }
-            while (stmt.getNextResult())
-            {
-                if (!stmt.isNull(0))
-                {
-                    tags.emplace_back(stmt.getInt64(0));
-                }
-            }
-            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
-            {
-                setLastError(m_db.getLastError());
-            }
-            return tags;
-        }
-
         std::filesystem::path TrackInfo::reconstructFullPath(const ITrackDatabase &db) const
         {
             if (folderId == -1 || filename.empty())

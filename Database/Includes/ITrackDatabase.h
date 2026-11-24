@@ -207,10 +207,6 @@ namespace jucyaudio
             /// @param trackId track ID to get tags for.
             /// @return set of tag IDs associated with the track.
             virtual std::vector<TagId> getTrackTags(TrackId trackId) const = 0;
-
-            /// @brief  Get all tags in the database.
-            /// @return set of all tag IDs in the database.
-            virtual std::vector<TagId> getAllTags() const = 0; // For tag clouds/lists
         };
 
     } // namespace database

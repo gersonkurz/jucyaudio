@@ -133,7 +133,6 @@ namespace jucyaudio
             const database::SqliteMasterPluginChainManager& getMasterPluginChainManager() const { return m_masterPluginChainManager; }
 
             std::vector<TagId> getTrackTags(TrackId trackId) const override;
-            std::vector<TagId> getAllTags() const override;
 
 
             bool getTotalTrackCountForFolders(const std::unordered_set<FolderId> &folderIds, int64_t &outCount) const override;
