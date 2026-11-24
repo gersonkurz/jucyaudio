@@ -1135,19 +1135,20 @@ namespace jucyaudio
                 {
                     progressCb((currentStep * 100) / totalSteps, statusMessage);
                 }
-                
-                if (!m_db.execute(sql))
+
+                // The statement's own error: the connection's, read after execute returns, can be another thread's (#169).
+                if (std::string statementError; !m_db.execute(sql, statementError))
                 {
                     // FTS5 optimize might fail if the table doesn't exist yet (pre-migration databases)
                     if (std::string(sql).find("TracksSearchFTS") != std::string::npos)
                     {
-                        spdlog::warn("FTS5 maintenance skipped (table may not exist): {}", m_db.getLastError());
+                        spdlog::warn("FTS5 maintenance skipped (table may not exist): {}", statementError);
                         currentStep++;  // Still count this as a completed step
                         continue;  // Don't fail the whole maintenance for this
                     }
 
                     spdlog::error(
-                        "Maintenance task failed: {}", setLastError("Maintenance statement failed [" + std::string(sql) + "] Error: " + m_db.getLastError()));
+                        "Maintenance task failed: {}", setLastError("Maintenance statement failed [" + std::string(sql) + "] Error: " + statementError));
                     return false;
                 }
                 

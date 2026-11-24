@@ -12697,6 +12697,19 @@ namespace jucyaudio
                 SqliteTransaction refused{db};
                 report.check(!refused, "BEGIN IMMEDIATE was refused while another connection held the write lock");
 
+                // #169: execute can hand back its own error, taken before the connection is released. A later
+                // failure on the connection does not reach the copy.
+                {
+                    std::string firstError;
+                    const bool firstOk = db.execute("SELECT * FROM NoSuchTableForTheFirstStatement;", firstError);
+                    std::ignore = db.execute("SELECT * FROM NoSuchTableForTheSecondStatement;");
+                    std::string untouched{"unchanged"};
+                    const bool okStatement = db.execute("SELECT 1;", untouched);
+                    report.check(!firstOk && firstError.find("NoSuchTableForTheFirstStatement") != std::string::npos &&
+                                     firstError.find("Second") == std::string::npos && okStatement && untouched == "unchanged",
+                        std::format("#169: a failed statement's own error is handed back, and a successful one leaves it alone ('{}')", firstError));
+                }
+
                 // #159: why it was refused is kept from the moment it happened. Once the transaction let go of the
                 // connection, anything else can fail on it and replace the connection's error.
                 std::ignore = db.execute("SELECT * FROM NoSuchTableAfterTheRefusedBegin;");

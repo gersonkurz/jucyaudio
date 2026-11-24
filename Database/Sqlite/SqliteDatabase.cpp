@@ -67,6 +67,18 @@ namespace jucyaudio
             return true;
         }
 
+        bool SqliteDatabase::execute(std::string_view statement, std::string &errorOut)
+        {
+            // Recursive: execute(statement) takes it again. Held across both, so the error read is this statement's.
+            const std::lock_guard<std::recursive_mutex> lock{m_mutex};
+            if (execute(statement))
+            {
+                return true;
+            }
+            errorOut = getLastError();
+            return false;
+        }
+
         const char *SqliteDatabase::getVersion() const
         {
             return SQLITE_VERSION " [" SQLITE_SOURCE_ID "]";
