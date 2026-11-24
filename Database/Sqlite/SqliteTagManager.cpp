@@ -63,22 +63,28 @@ namespace jucyaudio
                 {
                     SqliteStatement stmt{m_db};
                     std::optional<TagId> result{std::nullopt};
+                    std::string storedName;
                     if (stmt.query(
-                            [this, &stmt, &result]() -> bool
+                            [&stmt, &result, &storedName]() -> bool
                             {
                                 // The name as stored, which is not tagName when the tag already existed under another
                                 // case: INSERT OR IGNORE kept the existing row.
-                                const auto updatedTagId = stmt.getInt64(0);
-                                const auto storedName = stmt.getText(1);
-                                m_tagNameToId[nocaseKey(storedName)] = updatedTagId;
-                                m_tagIdToName[updatedTagId] = storedName;
-                                result = updatedTagId;
+                                result = stmt.getInt64(0);
+                                storedName = stmt.getText(1);
                                 return true;
                             },
                             "SELECT tag_id, name FROM Tags WHERE name = ?1 COLLATE NOCASE;",
                             tagName))
                     {
-                        transaction.commit(); // Commit the transaction if successful
+                        // Cached and returned only once the row is committed. If the commit fails the transaction rolls
+                        // back, and an id cached before it would name a tag that does not exist (#179).
+                        if (!result || !transaction.commit())
+                        {
+                            spdlog::error("SqliteTagManager::getOrCreateTagId: could not create tag '{}'. DB error: {}", tagName, m_db.getLastError());
+                            return std::nullopt;
+                        }
+                        m_tagNameToId[nocaseKey(storedName)] = *result;
+                        m_tagIdToName[*result] = storedName;
                         return result;
                     }
                 }

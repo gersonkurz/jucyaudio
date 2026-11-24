@@ -4375,6 +4375,30 @@ namespace jucyaudio
                             longer.value_or(-1)));
                 }
 
+                // #179: a tag whose creation does not commit is neither returned nor cached. A trigger makes every new
+                // tag insert a row that breaks a deferred foreign key, so the INSERT succeeds and the COMMIT fails.
+                {
+                    SqliteDatabase tagDb;
+                    const bool armed = freshTagDatabase(tagDb) && tagDb.execute("PRAGMA foreign_keys = ON;") &&
+                                       tagDb.execute("CREATE TABLE Anchor (id INTEGER PRIMARY KEY);") &&
+                                       tagDb.execute("CREATE TABLE Dangling (anchor_id INTEGER REFERENCES Anchor(id) DEFERRABLE INITIALLY DEFERRED);") &&
+                                       tagDb.execute("CREATE TRIGGER selftest_doom_tags AFTER INSERT ON Tags BEGIN INSERT INTO Dangling VALUES (42); END;");
+                    SqliteTagManager manager{tagDb};
+                    const auto created = armed ? manager.getOrCreateTagId("SelfTest Doomed Tag") : std::optional<TagId>{1};
+                    const auto cachedAfter = armed ? manager.getOrCreateTagId("SelfTest Doomed Tag", false) : std::optional<TagId>{1};
+                    int64_t rows = -1;
+                    if (armed)
+                    {
+                        SqliteStatement count{tagDb, "SELECT COUNT(*) FROM Tags;"};
+                        rows = count.getNextResult() ? count.getInt64(0) : -1;
+                    }
+                    report.check(armed && !created && !cachedAfter && rows == 0,
+                        std::format("#179: a tag whose commit fails is not returned or cached, and leaves no row (returned {}, cached {}, rows {})",
+                            created.value_or(-1),
+                            cachedAfter.value_or(-1),
+                            rows));
+                }
+
                 // The library's tag cache does not outlive its connection: a cache built on a database without tags must
                 // not answer for the next database the same object opens. The lookup on the first one builds the cache
                 // (getAllTags would not: it reads the table directly until the cache is built).
