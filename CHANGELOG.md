@@ -121,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a mix's track list, removing a selected row removes that row (#110). The view passed the rows' track ids, and the removal took the first occurrence of each, so in a mix holding a song twice, selecting the second removed the first, with its cue points, gain and envelope
 - Dragging rows to a new place in a mix's track list moves those rows, as one block in their order (#111). The drag passed the rows' track ids, so in a mix holding a song twice the first occurrence moved whichever one was dragged, and several rows moved one at a time to positions that shifted under them
 - The visualizer asks OpenGL for errors only during its first 300 frames after starting, instead of on every frame for as long as it runs (#95). The limit meant to stop it only counted frames that had an error
+- Clicking or moving through the track list no longer recomputes the whole view's totals for the status line (#94). Only the selection's statistics are computed per selection change; the view's totals are recomputed when its data, filter or view changes
 - macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---

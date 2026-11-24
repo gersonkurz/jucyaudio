@@ -327,6 +327,9 @@ namespace jucyaudio
                 // rest refresh on every keystroke of a filter, and re-querying there would be felt.
                 m_currentNode->refreshCache(true);
             }
+            // Whatever made the view refresh may have changed its totals; the status line recomputes them next
+            // time instead of reusing what it held (#94).
+            m_mainComponent.invalidateViewTotals();
             m_tableListBox.updateContent();
         }
 
@@ -724,8 +727,8 @@ namespace jucyaudio
 
         void DataViewComponent::selectedRowsChanged([[maybe_unused]] int lastRowSelected)
         {
-            // Notify MainComponent to update status bar with selection stats
-            m_mainComponent.updateTrackCountStatus();
+            // Only the selection changed: the view's totals are reused (#94).
+            m_mainComponent.updateSelectionStatus();
         }
 
         bool DataViewComponent::handleDeleteShortcut()

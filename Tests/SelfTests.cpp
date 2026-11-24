@@ -52,9 +52,9 @@
 #include <Database/UndoManager.h>
 #include <UI/CreateMixDialogComponent.h>
 
+#include <Audio/Equalizer.h>
 #include <Audio/Plugins/MasterPluginChainPersistence.h>
 #include <Audio/Plugins/PluginChain.h>
-#include <Audio/Equalizer.h>
 #include <Audio/Reverb.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
@@ -68,8 +68,9 @@
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
 #include <UI/TimelineComponent.h>
-#include <Utils/LoggingUtils.h>
+#include <UI/ViewTotals.h>
 #include <Utils/AssortedUtils.h>
+#include <Utils/LoggingUtils.h>
 
 #include <nlohmann/json.hpp>
 
@@ -10291,6 +10292,50 @@ namespace jucyaudio
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 1, -1), "and with nothing playing no row is");
                 report.check(node->bulkLookups == 0, std::format("no row needed the node's bulk track lookup ({} lookups)", node->bulkLookups));
                 node->release(REFCOUNT_DEBUG_ARGS);
+            }
+
+            // --- 8c. A selection change does not recompute the view's totals (#94) ---
+            //
+            // The status line recomputed the whole view's aggregate statistics - a query over the entire view -
+            // on every click and arrow key. ViewTotals holds them until MainComponent invalidates them (data,
+            // filter or node changed) or a different node is shown.
+            {
+                auto *first = new AlbumsNode{nullptr, "Albums A", "album", "albums"};
+                EnsureNodeIsReleased releaseFirst{first};
+                auto *second = new AlbumsNode{nullptr, "Albums B", "album", "albums"};
+                EnsureNodeIsReleased releaseSecond{second};
+                int computed = 0;
+                const auto compute = [&computed](const INavigationNode &)
+                {
+                    ++computed;
+                    ui::ViewTotals::Text text;
+                    text.message = std::format("totals #{}", computed);
+                    text.known = true;
+                    return text;
+                };
+                ui::ViewTotals totals;
+                std::ignore = totals.get(*first, compute);
+                const auto again = totals.get(*first, compute).message;
+                report.check(
+                    computed == 1 && again == "totals #1", std::format("#94: asking again for the same view reuses its totals ({} computations)", computed));
+                totals.invalidate();
+                std::ignore = totals.get(*first, compute);
+                report.check(computed == 2, std::format("#94: after an invalidation they are computed again ({} computations)", computed));
+                std::ignore = totals.get(*second, compute);
+                report.check(computed == 3, std::format("#94: and another view gets its own ({} computations)", computed));
+
+                // A view whose totals could not be read is asked again, not shown without totals until the next
+                // invalidation.
+                int failed = 0;
+                const auto failing = [&failed](const INavigationNode &)
+                {
+                    ++failed;
+                    return ui::ViewTotals::Text{};
+                };
+                totals.invalidate();
+                std::ignore = totals.get(*first, failing);
+                std::ignore = totals.get(*first, failing);
+                report.check(failed == 2, std::format("#94: a failed read is retried on the next update ({} attempts)", failed));
             }
 
             // --- 9. Each node opens where it was last left, and a new one at the top (#81) ---

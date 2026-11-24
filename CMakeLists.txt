@@ -619,6 +619,7 @@ target_sources(jucyaudio PRIVATE
     UI/CreateMixDialogComponent.h
     UI/CreateWorkingSetDialogComponent.h
     UI/DataViewComponent.h
+    UI/ViewTotals.h
     UI/DividerComponent.h
     UI/DynamicToolbarComponent.h
     UI/SettingsDialog.h

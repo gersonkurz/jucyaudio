@@ -2554,6 +2554,9 @@ namespace jucyaudio
                                 // below them have shifted up, so the old row indices no longer mean anything.
                                 m_dataViewComponent.clearSelection();
                                 m_dataViewComponent.refreshView();
+                                // The view's totals changed with the rows. Clearing the selection already
+                                // updated the status line, but from the totals held from before (#94).
+                                updateTrackCountStatus();
 
                                 // Show success message
                                 const auto itemCount = analysisResult.deletableObjectIds.size();
@@ -2644,6 +2647,9 @@ namespace jucyaudio
                                 // row indices below them have shifted.
                                 m_dataViewComponent.clearSelection();
                                 m_dataViewComponent.refreshView();
+                                // The view's totals changed with the rows. Clearing the selection already
+                                // updated the status line, but from the totals held from before (#94).
+                                updateTrackCountStatus();
 
                                 // Show success message
                                 const std::string fileInfo = deleteFiles ? " and files" : "";
@@ -4529,6 +4535,12 @@ namespace jucyaudio
 
         void MainComponent::updateTrackCountStatus()
         {
+            m_viewTotals.invalidate();
+            updateSelectionStatus();
+        }
+
+        void MainComponent::updateSelectionStatus()
+        {
             if (!m_currentNode)
             {
                 m_statusPanel.getStatusBar().setInfoMessage("");
@@ -4544,52 +4556,57 @@ namespace jucyaudio
                 }
             }
 
-            // Try album stats first (for Albums node)
-            database::AlbumAggregateStats albumStats;
-            if (m_currentNode->getAlbumAggregateStats(albumStats))
-            {
-                std::string statusMessage = formatAlbumAggregateStats(albumStats);
+            // The view's totals: album totals for the Albums node, track totals for most others. Held between
+            // calls - see ViewTotals.
+            const auto &totals = m_viewTotals.get(*m_currentNode,
+                [](const INavigationNode &node)
+                {
+                    ViewTotals::Text text;
+                    database::AlbumAggregateStats albumStats;
+                    if (node.getAlbumAggregateStats(albumStats))
+                    {
+                        text.message = formatAlbumAggregateStats(albumStats);
+                        text.albums = true;
+                        text.known = true;
+                        return text;
+                    }
+                    database::AggregateStats trackStats;
+                    if (node.getAggregateStats(trackStats))
+                    {
+                        text.message = formatAggregateStats(trackStats);
+                        text.known = true;
+                    }
+                    return text;
+                });
 
-                // Check if we're in DataView and have album selections
-                if (m_currentMainView == MainViewType::DataView)
+            if (!totals.known)
+            {
+                // Fallback to just showing node name
+                m_statusPanel.getStatusBar().setInfoMessage(m_currentNode->getName());
+                return;
+            }
+
+            std::string statusMessage = totals.message;
+            if (m_currentMainView == MainViewType::DataView)
+            {
+                if (totals.albums)
                 {
                     database::AlbumAggregateStats selectionStats;
                     if (m_dataViewComponent.getAlbumSelectionStats(selectionStats))
                     {
-                        // Append selection stats
-                        statusMessage += std::format(" ({} SELECTED)",
-                            formatAlbumAggregateStats(selectionStats));
+                        statusMessage += std::format(" ({} SELECTED)", formatAlbumAggregateStats(selectionStats));
                     }
                 }
-
-                m_statusPanel.getStatusBar().setInfoMessage(statusMessage);
-                return;
-            }
-
-            // Try track stats (for most other nodes)
-            database::AggregateStats trackStats;
-            if (m_currentNode->getAggregateStats(trackStats))
-            {
-                std::string statusMessage = formatAggregateStats(trackStats);
-
-                // Check if we're in DataView and have track selections
-                if (m_currentMainView == MainViewType::DataView)
+                else
                 {
                     database::AggregateStats selectionStats;
                     if (m_dataViewComponent.getSelectionStats(selectionStats))
                     {
-                        // Append selection stats
-                        statusMessage += std::format(" ({} SELECTED)",
-                            formatAggregateStats(selectionStats));
+                        statusMessage += std::format(" ({} SELECTED)", formatAggregateStats(selectionStats));
                     }
                 }
-
-                m_statusPanel.getStatusBar().setInfoMessage(statusMessage);
-                return;
             }
-
-            // Fallback to just showing node name
-            m_statusPanel.getStatusBar().setInfoMessage(m_currentNode->getName());
+            m_statusPanel.getStatusBar().setInfoMessage(statusMessage);
         }
 
         void MainComponent::showEqualizerWindow()

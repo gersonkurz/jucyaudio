@@ -1,5 +1,7 @@
 #pragma once
 
+#include <UI/ViewTotals.h>
+
 #include <filesystem>
 #include <Audio/AudioLibrary.h>
 #include <Audio/Includes/ActiveExportSettings.h>
@@ -98,11 +100,23 @@ namespace jucyaudio
             /// flagged missing lands here instead of trying to play it.
             void checkFilesForTracks(std::vector<TrackInfo> tracks);
 
-            // Update status bar with track count and statistics
+            // Update status bar with track count and statistics. Recomputes the view's totals: for any change
+            // to the view's data, filter or node.
             void updateTrackCountStatus();
+
+            // The same after a change of selection only: the view's totals are reused, only the selection's are
+            // computed (#94).
+            void updateSelectionStatus();
+
+            // The view's data may have changed: the next status update recomputes its totals.
+            void invalidateViewTotals()
+            {
+                m_viewTotals.invalidate();
+            }
 
         private:
             friend class MainPlaybackAndStatusComponent;
+            ViewTotals m_viewTotals;
             void handleNodeSelection(INavigationNode *selectedNode, bool forceDisplaySwitch = false, bool syncNavigationTree = false);
             void handleFilterChange(const juce::String &newFilterText);
             void handleNodeActionFromToolbar(DataAction action);
