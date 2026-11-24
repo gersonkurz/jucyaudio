@@ -28,6 +28,9 @@ namespace jucyaudio
             }
             else
             {
+                // Read while the connection is still claimed: once it is released, another thread's failed
+                // statement can replace the connection's error before the caller reads it (#159).
+                m_beginError = m_db.getLastError();
                 // Nothing was begun, so nothing is owed the connection.
                 releaseConnection();
             }

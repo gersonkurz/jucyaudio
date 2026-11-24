@@ -12625,6 +12625,12 @@ namespace jucyaudio
                 SqliteTransaction refused{db};
                 report.check(!refused, "BEGIN IMMEDIATE was refused while another connection held the write lock");
 
+                // #159: why it was refused is kept from the moment it happened. Once the transaction let go of the
+                // connection, anything else can fail on it and replace the connection's error.
+                std::ignore = db.execute("SELECT * FROM NoSuchTableAfterTheRefusedBegin;");
+                report.check(refused.beginError().find("locked") != std::string::npos && refused.beginError().find("NoSuchTable") == std::string::npos,
+                    std::format("#159: the refused BEGIN keeps its own reason after a later failure on the connection ('{}')", refused.beginError()));
+
                 report.check(blocker.execute("ROLLBACK;"), "the second connection released the write lock");
 
                 report.check(!refused.execute("INSERT INTO Marks (name) VALUES ('orphan');"),
@@ -13942,7 +13948,8 @@ namespace jucyaudio
                     const auto stored = (count.isValid() && count.getNextResult()) ? count.getInt64(0) : -1;
                     report.check(stored == 0, std::format("#114: the refused BPMs are not in the database ({} stored)", stored));
                     report.check(!succeeded && finalMessage.starts_with("Analyzed 0 / 3 tracks.") &&
-                                     finalMessage.find("3 analysed tracks could not be saved") != std::string::npos,
+                                     finalMessage.find("3 analysed tracks could not be saved") != std::string::npos &&
+                                     finalMessage.find("bpmskip self test") != std::string::npos,
                         std::format("#114: and the run reports failure, naming the 3 tracks it could not save ('{}')", finalMessage));
                 }
             }

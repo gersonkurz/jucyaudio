@@ -174,7 +174,10 @@ namespace jucyaudio
             /// Written and read only through setLastError/lastError, under m_lastErrorMutex (#115).
             mutable std::string m_lastErrorMessage;
             mutable std::mutex m_lastErrorMutex;
-            void setLastError(std::string message) const;
+            /// @return The message, for the failure result the caller builds. That result must be built from this
+            ///         copy, not by reading lastError() back: another thread can set its own message in between, and
+            ///         the result then reported the wrong failure, or none (#159).
+            std::string setLastError(std::string message) const;
             std::string lastError() const;
 
             mutable int m_cachedTotalTrackCount{0}; // Cache for total track count

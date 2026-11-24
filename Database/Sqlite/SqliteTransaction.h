@@ -48,6 +48,14 @@ namespace jucyaudio
                 return m_active;
             }
 
+            /// @brief Why BEGIN failed, when it did: the connection's error as it was before the connection was
+            ///        released. Report this, not the connection's error read afterwards, which another thread's
+            ///        failed statement may have replaced (#159). Empty when BEGIN succeeded.
+            const std::string &beginError() const
+            {
+                return m_beginError;
+            }
+
             template <typename... Args> bool execute(std::string_view sql, Args &&...args)
             {
                 if (!m_active)
@@ -78,6 +86,7 @@ namespace jucyaudio
             /// @brief Engaged for exactly as long as the transaction is open.
             std::optional<std::unique_lock<std::recursive_mutex>> m_connectionLock;
             bool m_active{false};
+            std::string m_beginError;
         };
 
     } // namespace database
