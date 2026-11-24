@@ -224,12 +224,17 @@ namespace jucyaudio
             {
                 if (buttonInfo.button)
                 {
-                    if (x + buttonSize > rightBoundary)
-                        break; // Don't overflow into always-visible buttons area
-
-                    buttonInfo.button->setBounds(x, buttonY, buttonSize, buttonSize);
-                    buttonInfo.button->setEdgeIndent(buttonSize / 5); // Add some padding inside the button (less padding for larger buttons)
-                    x += buttonSize + buttonSpacing;
+                    // A button that does not fit is hidden. Left alone it kept the bounds a wider toolbar gave it,
+                    // over the always-visible buttons, and still took clicks there (#84). It shows again when the
+                    // toolbar has room for it.
+                    const bool fits = x + buttonSize <= rightBoundary;
+                    buttonInfo.button->setVisible(fits);
+                    if (fits)
+                    {
+                        buttonInfo.button->setBounds(x, buttonY, buttonSize, buttonSize);
+                        buttonInfo.button->setEdgeIndent(buttonSize / 5); // Add some padding inside the button (less padding for larger buttons)
+                        x += buttonSize + buttonSpacing;
+                    }
                 }
             }
         }

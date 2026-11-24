@@ -505,6 +505,31 @@ namespace jucyaudio
             {
                 return DynamicToolbarComponent::minimumFilterWidth;
             }
+            static std::vector<juce::Component *> actionButtons(DynamicToolbarComponent &toolbar)
+            {
+                std::vector<juce::Component *> buttons;
+                for (const auto &info : toolbar.m_allActionButtons)
+                {
+                    if (info.button)
+                    {
+                        buttons.push_back(info.button.get());
+                    }
+                }
+                return buttons;
+            }
+            /// The left edge of the leftmost always-visible button.
+            static int alwaysVisibleLeft(DynamicToolbarComponent &toolbar)
+            {
+                int left = toolbar.getWidth();
+                for (const auto &info : toolbar.m_alwaysVisibleButtons)
+                {
+                    if (info.button)
+                    {
+                        left = std::min(left, info.button->getX());
+                    }
+                }
+                return left;
+            }
         };
 
         /// @brief A plugin that refuses every bus layout, for the prepareToPlay checks.
@@ -11071,6 +11096,72 @@ namespace jucyaudio
                 report.check(narrow == Toolbar::minimumWidth(),
                     std::format("#71: and never gets narrower than {} px ({} px in a 500 px toolbar)", Toolbar::minimumWidth(), narrow));
                 report.check(Toolbar::clear(toolbar).getX() >= Toolbar::filter(toolbar).getRight(), "#71: the clear button sits right of the box");
+
+                // #84: shrinking the toolbar hides the action buttons that no longer fit, rather than leaving them at the
+                // bounds the wider toolbar gave them, over the always-visible buttons. Widening it shows them again.
+                {
+                    const auto buttons = Toolbar::actionButtons(toolbar);
+                    const auto countVisible = [&buttons]()
+                    {
+                        return std::ranges::count_if(buttons,
+                            [](juce::Component *button)
+                            {
+                                return button->isVisible();
+                            });
+                    };
+                    toolbar.setSize(1800, 40);
+                    const auto visibleWhenWide = countVisible();
+                    toolbar.setSize(500, 40);
+                    const auto visibleWhenNarrow = countVisible();
+                    const auto boundary = Toolbar::alwaysVisibleLeft(toolbar);
+                    const bool noneOverlaps = std::ranges::none_of(buttons,
+                        [boundary](juce::Component *button)
+                        {
+                            return button->isVisible() && button->getRight() > boundary;
+                        });
+                    // A width where some fit and some do not: the ones shown are the first ones, side by side, and
+                    // none of them reaches the always-visible buttons.
+                    int partialWidth = 0;
+                    for (int width = 500; width <= 1800 && partialWidth == 0; width += 10)
+                    {
+                        toolbar.setSize(width, 40);
+                        const auto visible = countVisible();
+                        if (visible > 0 && visible < std::ssize(buttons))
+                        {
+                            partialWidth = width;
+                        }
+                    }
+                    const auto visibleWhenPartial = countVisible();
+                    const auto partialBoundary = Toolbar::alwaysVisibleLeft(toolbar);
+                    // The first visibleWhenPartial buttons are shown, every later one is hidden.
+                    bool shownArePrefix = true;
+                    for (size_t i = 0; i < buttons.size(); ++i)
+                    {
+                        shownArePrefix = shownArePrefix && buttons[i]->isVisible() == (static_cast<std::ptrdiff_t>(i) < visibleWhenPartial);
+                    }
+                    const bool partialNoneOverlaps = std::ranges::none_of(buttons,
+                        [partialBoundary](juce::Component *button)
+                        {
+                            return button->isVisible() && button->getRight() > partialBoundary;
+                        });
+                    report.check(partialWidth > 0 && shownArePrefix && partialNoneOverlaps,
+                        std::format("#84: where only some fit, the first {} of {} are shown and none overlaps the always-visible ones ({} px)",
+                            visibleWhenPartial,
+                            buttons.size(),
+                            partialWidth));
+
+                    toolbar.setSize(1800, 40);
+                    const auto visibleWhenWideAgain = countVisible();
+                    report.check(!buttons.empty() && visibleWhenWide == std::ssize(buttons) && visibleWhenNarrow < visibleWhenWide && noneOverlaps &&
+                                     visibleWhenWideAgain == visibleWhenWide,
+                        std::format("#84: action buttons that do not fit are hidden, none overlaps the always-visible ones, and they come back "
+                                    "(visible: {} of {} wide, {} narrow, {} wide again; overlap: {})",
+                            visibleWhenWide,
+                            buttons.size(),
+                            visibleWhenNarrow,
+                            visibleWhenWideAgain,
+                            !noneOverlaps));
+                }
 
                 Toolbar::filter(toolbar).setText("bpm:>120", false);
                 Toolbar::clear(toolbar).triggerClick();
