@@ -4120,6 +4120,78 @@ namespace jucyaudio
                 }
             }
 
+            // --- 8a. A save whose tags cannot be written fails as a whole (#171). ---
+            //
+            // saveTrackInfo replaces a track's tags by deleting them and inserting the new list, and ignored a failed
+            // insert: it committed the row without its tags and reported success. A trigger refuses one tag - the second
+            // of two, so a tag insert has already gone through when it fails. The whole save must roll back: row
+            // fields, the delete, the first insert, and for a new track the row itself and the id it would have had.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                auto &tags = db.getTagManager();
+                const auto kept = tags.getOrCreateTagId("SelfTest Kept Tag");
+                const auto refused = tags.getOrCreateTagId("SelfTest Refused Tag");
+                auto track = ids.empty() ? std::optional<TrackInfo>{} : db.getTrackById(ids.begin()->second);
+                bool tagged = false;
+                if (track && kept && refused)
+                {
+                    track->tag_ids = {*kept};
+                    tagged = db.saveTrackInfo(*track).isOk();
+                }
+                const auto tagsBefore = track ? db.getTrackTags(track->trackId) : std::vector<TagId>{};
+                report.check(tagged && tagsBefore == std::vector<TagId>{*kept}, "#171: a track was given one tag");
+                if (tagged && tagsBefore == std::vector<TagId>{*kept})
+                {
+                    SqliteDatabase side;
+                    const bool armed = side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                       side.execute(std::format("CREATE TRIGGER selftest_refuse_tag BEFORE INSERT ON TrackTags WHEN NEW.tag_id = {} "
+                                                                "BEGIN SELECT RAISE(ABORT, 'selftest refuses the tag'); END;",
+                                           *refused));
+                    report.check(armed, "#171: inserting one particular tag could be made to fail");
+
+                    // An existing track: a changed title and the tag list [kept, refused].
+                    const auto titleBefore = track->title;
+                    auto changed = *track;
+                    changed.title = "SelfTest #171 title that must not be saved";
+                    changed.tag_ids = {*kept, *refused};
+                    const auto updated = db.saveTrackInfo(changed);
+                    const auto afterUpdate = db.getTrackById(track->trackId);
+                    report.check(armed && !updated.isOk() && updated.errorMessage.find("selftest refuses the tag") != std::string::npos,
+                        std::format("#171: a save whose tags cannot be written fails, and says why ('{}')", updated.errorMessage));
+                    report.check(afterUpdate && afterUpdate->title == titleBefore && db.getTrackTags(track->trackId) == tagsBefore,
+                        std::format("#171: and the track keeps its title and the tag it had ('{}', {} tag(s))",
+                            afterUpdate ? afterUpdate->title : std::string{"(gone)"},
+                            db.getTrackTags(track->trackId).size()));
+
+                    // A new track: the failed save leaves no row and no id, and the same object can be saved again.
+                    auto fresh = *track;
+                    fresh.trackId = -1;
+                    fresh.filename = "selftest-171-new-track.wav";
+                    fresh.tag_ids = {*kept, *refused};
+                    const auto inserted = db.saveTrackInfo(fresh);
+                    const auto rowsNamed = [&side]()
+                    {
+                        SqliteStatement count{side, "SELECT COUNT(*) FROM Tracks WHERE filename = 'selftest-171-new-track.wav';"};
+                        return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                    };
+                    const auto rowsAfterFailure = rowsNamed();
+                    report.check(!inserted.isOk() && fresh.trackId == -1 && rowsAfterFailure == 0,
+                        std::format("#171: a new track whose tags cannot be written leaves no row and keeps no id (id {}, {} row(s))",
+                            fresh.trackId,
+                            rowsAfterFailure));
+
+                    std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_refuse_tag;");
+                    const auto retried = db.saveTrackInfo(fresh);
+                    const auto retriedTags = fresh.trackId > 0 ? db.getTrackTags(fresh.trackId) : std::vector<TagId>{};
+                    report.check(retried.isOk() && fresh.trackId > 0 && rowsNamed() == 1 && retriedTags.size() == 2,
+                        std::format("#171: and the same object saves once the tags can be written (id {}, {} tag(s))", fresh.trackId, retriedTags.size()));
+                    if (fresh.trackId > 0)
+                    {
+                        std::ignore = db.deleteTracksFromLibrary({fresh.trackId});
+                    }
+                }
+            }
+
             // --- 8b. A BPM result keeps the energy analysis a track already has (#93). ---
             //
             // updateTrackBpm set intro_end and outro_start to NULL on every track it wrote, to clear

@@ -3917,6 +3917,9 @@ CREATE TABLE MixUndoHistory (
             }
 
             bool success = false;
+            // The id the row has, handed to the caller only once the transaction committed: a new row that is rolled
+            // back has no id, and a caller holding one would retry as an UPDATE of nothing (#171).
+            TrackId savedId = trackInfo.trackId;
             if (trackInfo.trackId == -1)
             { // INSERT
                 const std::string sql = R"SQL(
@@ -3932,8 +3935,8 @@ CREATE TABLE MixUndoHistory (
                 SqliteStatement stmt{m_db, sql};
                 if (stmt.isValid() && bindTrackInfoToStatement(stmt, trackInfo, false) && stmt.execute())
                 {
-                    trackInfo.trackId = m_db.getLastInsertRowId();
-                    spdlog::debug("Inserted track ID: {}, Path: {}", trackInfo.trackId, pathToString(trackInfo.reconstructFullPath()));
+                    savedId = m_db.getLastInsertRowId();
+                    spdlog::debug("Inserted track ID: {}, Path: {}", savedId, pathToString(trackInfo.reconstructFullPath()));
                     success = true;
                 }
                 m_cachedTotalTrackCount = 0;
@@ -3965,14 +3968,22 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
-            updateTrackTagsFromInsideTransaction(trackInfo.trackId,
-                trackInfo.tag_ids); // Update tags after insert
+            // The tags replace the track's old ones - deleted first, then inserted - so a failure part way leaves the
+            // track with fewer tags than either. It fails the save and rolls back with it, instead of committing that
+            // and reporting success (#171). The error is read while the transaction still holds the connection.
+            if (!updateTrackTagsFromInsideTransaction(savedId, trackInfo.tag_ids))
+            {
+                const auto failureMessage = setLastError("SaveTrackInfo could not write the track's tags: " + m_db.getLastError());
+                transaction.rollback();
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
+            }
             if (!transaction.commit())
             {
                 // The transaction is still open and still owns the connection; its destructor rolls back.
                 const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
+            trackInfo.trackId = savedId;
             return DbResult::success();
         }
 
