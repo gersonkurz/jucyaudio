@@ -53,8 +53,11 @@ namespace jucyaudio
             SqliteDatabase(SqliteDatabase &&) = delete;
             SqliteDatabase &operator=(SqliteDatabase &&) = delete;
 
-            const auto &getLastError() const
+            /// @brief A copy of the last error, taken under its lock: another thread's failing statement may be
+            /// writing it, and callers often read it after their transaction has released the connection (#116).
+            std::string getLastError() const
             {
+                std::lock_guard<std::mutex> lock{m_lastErrorMutex};
                 return m_lastErrorMessage;
             }
 
@@ -85,6 +88,7 @@ namespace jucyaudio
             sqlite3 *m_db;
             mutable std::recursive_mutex m_mutex;
             mutable std::string m_lastErrorMessage;
+            mutable std::mutex m_lastErrorMutex; // guards m_lastErrorMessage only; a leaf, nothing is called under it
         };
 
     } // namespace database

@@ -117,7 +117,10 @@ namespace jucyaudio
             output.append(std::to_string(lno));
             output.append("): ");
             output.append(message);
-            m_lastErrorMessage = output;
+            {
+                std::lock_guard<std::mutex> lock{m_lastErrorMutex};
+                m_lastErrorMessage = output;
+            }
             spdlog::error("{}", output);
             return false;
         }
