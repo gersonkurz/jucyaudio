@@ -106,6 +106,13 @@ namespace jucyaudio
             // State
             std::atomic<bool> m_isRunning{false};
             std::atomic<bool> m_contextReady{false};
+
+            // GL error checking in renderOpenGL, on the GL thread only: the frames still to check after the
+            // current context was created (re-armed per context), and how many errors have been logged over the
+            // component's lifetime (capped at ten, never reset). See renderOpenGL.
+            static constexpr int kGlErrorCheckFrames = 300;
+            int m_glErrorChecksLeft{0};
+            int m_glErrorsLogged{0};
             int m_targetFps{30};
 
             // Auto-switch timer state

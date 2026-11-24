@@ -183,6 +183,7 @@ namespace jucyaudio
         void ProjectMComponent::newOpenGLContextCreated()
         {
             spdlog::info("newOpenGLContextCreated called");
+            m_glErrorChecksLeft = kGlErrorCheckFrames;
 
             // Log GL version using our wrapper
             logOpenGLInfo();
@@ -330,12 +331,20 @@ namespace jucyaudio
 
             // Render the frame
             projectm_opengl_render_frame(m_projectM);
-            
+
             // Check for errors
-            static int errorLogCount = 0;
-            if (errorLogCount < 10 && checkGLError("renderOpenGL"))
+            // Only for the first frames after the context is created. The query ran on every frame for as long
+            // as the visualizer ran, because the counter meant to stop it only counted frames that had an
+            // error (#95); on a driver that queues GL calls on its own thread each glGetError can wait for that
+            // queue. A setup problem shows in the first frames. At most ten errors are logged over the
+            // component's lifetime, as before, so once ten have been logged a new context checks nothing.
+            if (m_glErrorChecksLeft > 0)
             {
-                errorLogCount++;
+                --m_glErrorChecksLeft;
+                if (m_glErrorsLogged < 10 && checkGLError("renderOpenGL"))
+                {
+                    ++m_glErrorsLogged;
+                }
             }
         }
 

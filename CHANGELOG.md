@@ -120,6 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Filtering the folder tree by a search no longer hides every folder when some earlier, unrelated database error happened in the session (#117). The search checked the connection's last error, which a successful query leaves as it was, instead of its own result. A query limited to some folders whose folder list could not be prepared is now refused, instead of quietly returning tracks from every folder
 - In a mix's track list, removing a selected row removes that row (#110). The view passed the rows' track ids, and the removal took the first occurrence of each, so in a mix holding a song twice, selecting the second removed the first, with its cue points, gain and envelope
 - Dragging rows to a new place in a mix's track list moves those rows, as one block in their order (#111). The drag passed the rows' track ids, so in a mix holding a song twice the first occurrence moved whichever one was dragged, and several rows moved one at a time to positions that shifted under them
+- The visualizer asks OpenGL for errors only during its first 300 frames after starting, instead of on every frame for as long as it runs (#95). The limit meant to stop it only counted frames that had an error
 - macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---
