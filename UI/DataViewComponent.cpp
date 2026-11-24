@@ -19,6 +19,14 @@ namespace jucyaudio
         {
             // Add the overlay as a child component
             addAndMakeVisible(m_dropOverlay);
+
+            m_requestReorder = [this](const std::vector<int> &sourceRows, int targetRow)
+            {
+                if (auto *dataView = findParentComponentOfClass<DataViewComponent>())
+                {
+                    dataView->handleTracksReorder(sourceRows, targetRow);
+                }
+            };
         }
 
         void ScalableTableListBox::mouseWheelMove(const juce::MouseEvent &event, const juce::MouseWheelDetails &wheel)
@@ -71,7 +79,15 @@ namespace jucyaudio
         void ScalableTableListBox::itemDragMove(const SourceDetails &dragSourceDetails)
         {
             auto pos = dragSourceDetails.localPosition.toInt();
-            auto row = getRowContainingPosition(pos.x, pos.y);
+            // Only over the rows themselves: getRowContainingPosition checks x but not y, so just above the first row -
+            // over the column header - integer division makes it row 0, and the viewport's own bounds include its
+            // scrollbars, where a release also found a row (#161). The visible row content is the viewport's area
+            // without them.
+            const auto *viewport = getViewport();
+            const bool overRows =
+                viewport != nullptr &&
+                juce::Rectangle<int>{viewport->getX(), viewport->getY(), viewport->getMaximumVisibleWidth(), viewport->getMaximumVisibleHeight()}.contains(pos);
+            auto row = overRows ? getRowContainingPosition(pos.x, pos.y) : -1;
 
             if (row >= 0)
             {
@@ -91,6 +107,13 @@ namespace jucyaudio
                     m_dropOverlay.setDropPosition(insertAbove ? rowPos.getY() : rowPos.getBottom());
                 }
             }
+            else if (m_dropTargetRow >= 0)
+            {
+                // Over no row - the blank space below the last one. No target: the row the pointer last crossed kept
+                // its marker, and a release here moved the dragged rows there (#161).
+                m_dropTargetRow = -1;
+                m_dropOverlay.clearDropPosition();
+            }
         }
 
         void ScalableTableListBox::itemDragExit(const SourceDetails &dragSourceDetails)
@@ -102,6 +125,9 @@ namespace jucyaudio
 
         void ScalableTableListBox::itemDropped(const SourceDetails &dragSourceDetails)
         {
+            // The target from where the release is, not from the last move: JUCE calls this directly on mouse-up, and
+            // a release over the blank space below the last row used the row the last move had found (#161).
+            itemDragMove(dragSourceDetails);
             spdlog::info("ScalableTableListBox::itemDropped at row {}", m_dropTargetRow);
 
             if (m_dropTargetRow >= 0)
@@ -143,10 +169,7 @@ namespace jucyaudio
                     spdlog::info("Dropping {} rows at position {}", sourceRows.size(), targetRow);
 
                     // Notify the parent DataViewComponent about the drop
-                    if (auto *dataView = findParentComponentOfClass<DataViewComponent>())
-                    {
-                        dataView->handleTracksReorder(sourceRows, targetRow);
-                    }
+                    m_requestReorder(sourceRows, targetRow);
                 }
             }
 

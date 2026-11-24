@@ -282,6 +282,19 @@ namespace jucyaudio
             }
         };
 
+        /// @brief The row a drop on the mix view would insert at, for the #161 check.
+        struct ScalableTableListBoxTestAccess
+        {
+            static int dropTargetRow(const ScalableTableListBox &list)
+            {
+                return list.m_dropTargetRow;
+            }
+            static std::function<void(const std::vector<int> &, int)> &requestReorder(ScalableTableListBox &list)
+            {
+                return list.m_requestReorder;
+            }
+        };
+
         /// @brief A track's gain slider, so a check can drive it the way a mouse drag does.
         struct MixTrackComponentTestAccess
         {
@@ -10688,6 +10701,92 @@ namespace jucyaudio
                         upperAgain,
                         row.getY(),
                         row.getBottom()));
+
+                // #161: below the last row there is no row to drop at. The marker goes, and so does the target the
+                // drop would have used: a release there moves nothing. The model has no mix, so a drop that did use
+                // a target would only log; the target itself is what is checked.
+                const auto lastRow = list.getRowPosition(rows.getNumRows() - 1, true);
+                const auto overBlank = dragTo(lastRow.getBottom() + 40);
+                report.check(lastRow.getBottom() + 40 < list.getHeight() && overBlank == -1 && ui::ScalableTableListBoxTestAccess::dropTargetRow(list) == -1,
+                    std::format("#161: over the blank space below the last row there is no marker and no drop target (marker {}, target {})",
+                        overBlank,
+                        ui::ScalableTableListBoxTestAccess::dropTargetRow(list)));
+
+                // And a release there, straight after a move over a row: JUCE calls itemDropped on mouse-up without
+                // another move, so the drop itself must go by where the release is. Row 0 dragged; the reorders asked
+                // for are recorded instead of applied.
+                std::vector<std::pair<std::vector<int>, int>> reorders;
+                ui::ScalableTableListBoxTestAccess::requestReorder(list) = [&reorders](const std::vector<int> &sourceRows, int targetRow)
+                {
+                    reorders.emplace_back(sourceRows, targetRow);
+                };
+                const auto dropAt = [&list](int y)
+                {
+                    list.itemDropped(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, y}});
+                };
+                std::ignore = dragTo(row.getY() + 3);
+                dropAt(lastRow.getBottom() + 40);
+                const auto afterBlankDrop = reorders.size();
+                // A release over the bottom of the column header, with no target from a move before it (the drag
+                // came in from outside the table): the header is not a row, and the drop moves nothing.
+                list.itemDragEnter(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, 0}});
+                const auto viewportTop = list.getViewport()->getY();
+                dropAt(viewportTop - 2);
+                const auto afterHeaderDrop = reorders.size();
+                report.check(viewportTop > 2 && afterHeaderDrop == 0,
+                    std::format("#161: a release over the bottom of the column header moves nothing (rows start at y={}, {} reorder(s))",
+                        viewportTop,
+                        afterHeaderDrop));
+
+                // A release on the vertical scrollbar, again with no target from a move: the scrollbar is inside the
+                // viewport but over no row. A list long enough to have one.
+                {
+                    struct ManyRows : juce::TableListBoxModel
+                    {
+                        int getNumRows() override
+                        {
+                            return 50;
+                        }
+                        void paintRowBackground(juce::Graphics &, int, int, int, bool) override
+                        {
+                        }
+                        void paintCell(juce::Graphics &, int, int, int, int, bool) override
+                        {
+                        }
+                    };
+                    ManyRows manyRows;
+                    ui::ScalableTableListBox longList{{}, &manyRows};
+                    longList.getHeader().addColumn("Title", 1, 200);
+                    longList.setRowHeight(20);
+                    longList.setSize(400, 300);
+                    longList.updateContent();
+                    int scrollbarReorders = 0;
+                    ui::ScalableTableListBoxTestAccess::requestReorder(longList) = [&scrollbarReorders](const std::vector<int> &, int)
+                    {
+                        ++scrollbarReorders;
+                    };
+                    auto *longViewport = longList.getViewport();
+                    const auto &scrollbar = longViewport->getVerticalScrollBar();
+                    const auto onScrollbar = scrollbar.getBounds().getCentre() + longViewport->getPosition();
+                    longList.itemDragEnter(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, 0}});
+                    longList.itemDropped(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, onScrollbar});
+                    report.check(scrollbar.isVisible() && longList.getRowContainingPosition(onScrollbar.x, onScrollbar.y) >= 0 && scrollbarReorders == 0,
+                        std::format("#161: a release on the vertical scrollbar moves nothing (scrollbar visible={}, at ({}, {}), {} reorder(s))",
+                            scrollbar.isVisible(),
+                            onScrollbar.x,
+                            onScrollbar.y,
+                            scrollbarReorders));
+                }
+
+                std::ignore = dragTo(row.getY() + 3);
+                dropAt(row.getY() + 3);
+                // Row 0 dropped above row 2: index 2 with row 0 taken out is 1.
+                report.check(afterBlankDrop == 0 && reorders.size() == 1 && reorders[0].first == std::vector<int>{0} && reorders[0].second == 1,
+                    std::format("#161: a release over the blank space moves nothing, and a release over a row moves the dragged row there "
+                                "({} reorder(s) after the blank drop, {} in all{})",
+                        afterBlankDrop,
+                        reorders.size(),
+                        reorders.empty() ? std::string{} : std::format(", last to {}", reorders.back().second)));
             }
 
             // --- 9b. A track change asks the GL thread for a new preset and leaves its counter alone (#162) ---
