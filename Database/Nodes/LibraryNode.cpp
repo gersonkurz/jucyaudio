@@ -216,6 +216,13 @@ namespace jucyaudio
             {
                 m_cachedRowCount = theTrackLibrary.getTotalTrackCount(m_queryArgs);
             }
+            // -1 is the count query's failure, not a number of rows (#119); asked again next time.
+            if (m_cachedRowCount < 0)
+            {
+                spdlog::error("LibraryNode::getNumberOfRows: the track count failed");
+                outCount = 0;
+                return false;
+            }
             outCount = m_cachedRowCount;
             const auto end{std::chrono::high_resolution_clock::now()};
             const auto duration{std::chrono::duration_cast<std::chrono::microseconds>(end - start)};

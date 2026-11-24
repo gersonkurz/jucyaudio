@@ -201,6 +201,14 @@ namespace jucyaudio
                 spdlog::info("VirtualFolderNode::getNumberOfRows - loaded track count for folder ID {}: {}",
                             m_folderId, m_cachedRowCount);
             }
+            // -1 is the count query's failure, not a number of rows: added to the folder rows it hid the last one,
+            // or made the total negative (#119). Not cached - -1 is also "not loaded", so the next call asks again.
+            if (m_cachedRowCount < 0)
+            {
+                spdlog::error("VirtualFolderNode::getNumberOfRows: the track count for folder ID {} failed", m_folderId);
+                outCount = 0;
+                return false;
+            }
             int64_t trackCount = m_cachedRowCount;
 
             // Add folder rows

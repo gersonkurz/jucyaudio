@@ -38,6 +38,7 @@
 #include <Database/Nodes/BaseNode.h>
 #include <Database/Nodes/LibraryNode.h>
 #include <Database/Nodes/MixNode.h>
+#include <Database/Nodes/VirtualFolderNode.h>
 #include <Database/Nodes/WorkingSetNode.h>
 #include <Database/Scanners/Id3TagScanner.h>
 #include <Database/Sqlite/SqliteDatabase.h>
@@ -5120,6 +5121,30 @@ namespace jucyaudio
                             scopedTracks.size(),
                             scopedIds.size(),
                             outsideFolder ? "some" : "none"));
+                }
+
+                // #119: a folder view whose track count fails reports a failed read, not one row less. The count is
+                // folder-scoped, so query_only makes it fail as above.
+                if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                {
+                    auto *folderNode = new VirtualFolderNode{nullptr, *rootInfo};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    int64_t failedRows = -2;
+                    std::ignore = connection.execute("PRAGMA query_only=ON;");
+                    const bool failedRead = folderNode->getNumberOfRows(failedRows);
+                    std::ignore = connection.execute("PRAGMA query_only=OFF;");
+                    int64_t rows = -2;
+                    const bool read = folderNode->getNumberOfRows(rows);
+                    report.check(!failedRead && failedRows == 0 && read && rows > 0,
+                        std::format("#119: a folder view whose track count fails says so ({}, {} rows), and counts again once it can ({}, {} rows)",
+                            failedRead ? "ok" : "failed",
+                            failedRows,
+                            read ? "ok" : "failed",
+                            rows));
+                }
+                else
+                {
+                    report.check(false, "#119: the root folder could be read");
                 }
 
                 SqliteStatement tempStore{connection, "PRAGMA temp_store;"};
