@@ -2,7 +2,6 @@
 #include <Utils/AssortedUtils.h>
 #include <spdlog/spdlog.h>
 #include "fileref.h"
-#include "id3v2tag.h"
 #include "tag.h"
 #include "taglib.h"
 #include "tpropertymap.h"
@@ -24,6 +23,11 @@ namespace jucyaudio
                 // filePath.c_str() is problematic if path contains non-ASCII and not UTF-8 aware.
                 // Using native() for TagLib is often recommended.
 
+                // Accurate, deliberately (#92). In TagLib 2.x Fast saves nothing on MP3 - a headerless MP3's
+                // length comes from the first frame's bitrate and the stream size in both styles - while it
+                // only looks for an ID3v2 tag at byte zero, so a tag after leading bytes would be missed and a
+                // rescan would overwrite the stored title, artist and album with nothing. It also gives ADTS
+                // AAC a length of 0.
                 TagLib::FileRef f{trackPath.c_str(), true, TagLib::AudioProperties::Accurate};
 
                 if (f.isNull() || !f.tag())
@@ -75,19 +79,6 @@ namespace jucyaudio
                         }
                     }
                 }
-                // Example: Get disc number if ID3v2
-                if (const auto id3v2tag = dynamic_cast<TagLib::ID3v2::Tag *>(f.tag()))
-                {
-                    const auto frameListMap = id3v2tag->frameListMap();
-                    if (frameListMap.contains("TPOS"))
-                    {
-                        TagLib::String tpos = frameListMap["TPOS"].front()->toString();
-                        // TPOS is often "1/2" for disc 1 of 2. Parse if needed.
-                        // For simplicity, just store raw string or parse the first number
-                        // info.disc_number = tpos.toInt(); // Needs parsing logic
-                    }
-                }
-
                 // Extract Bandcamp URL from comments (example)
                 //if (!tag->comment().isEmpty())
                 //{
