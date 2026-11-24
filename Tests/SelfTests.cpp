@@ -12723,6 +12723,54 @@ namespace jucyaudio
                 report.check(countOf("orphan") == 0, "nothing reached the table through the refused transaction");
             }
 
+            // #172: maintenance skips the search index only where it does not exist. A rebuild that fails on an index
+            // that does exist - here its content table has lost the column the index is built from - fails the
+            // maintenance instead of being skipped and reported as success.
+            {
+                const auto maintenanceRoot = workRoot / "maintenance";
+                std::filesystem::create_directories(maintenanceRoot, ec);
+                const auto runMaintenanceOn = [&](const std::string &name, const std::string &damage) -> std::pair<bool, bool>
+                {
+                    const auto path = maintenanceRoot / (name + ".db");
+                    std::filesystem::remove(path, ec);
+                    {
+                        SqliteTrackDatabase fresh;
+                        if (!fresh.connect(path).isOk())
+                        {
+                            return {false, false};
+                        }
+                    }
+                    SqliteDatabase side;
+                    const bool damaged = side.open(pathToString(path)) && side.execute(damage);
+                    side.close();
+                    SqliteTrackDatabase library;
+                    if (!damaged || !library.connect(path).isOk())
+                    {
+                        return {false, false};
+                    }
+                    std::atomic<bool> cancel{false};
+                    return {true, library.runMaintenanceTasks(cancel)};
+                };
+                const auto [brokenSetUp, brokenSucceeded] =
+                    runMaintenanceOn("broken-index", "ALTER TABLE TracksSearchData RENAME COLUMN search_content TO renamed_content;");
+                report.check(brokenSetUp && !brokenSucceeded,
+                    std::format(
+                        "#172: maintenance fails when the search index exists and its rebuild fails (set up={}, succeeded={})", brokenSetUp, brokenSucceeded));
+                // The same index declared with its name in lower case: SQLite resolves table names regardless of
+                // case, so the statements reach it and the rebuild fails the same way - and the lookup must find it.
+                const auto [casedSetUp, casedSucceeded] = runMaintenanceOn("lower-case-index",
+                    "DROP TABLE TracksSearchFTS; "
+                    "CREATE VIRTUAL TABLE trackssearchfts USING fts5(search_content, content='TracksSearchData', content_rowid='track_id', "
+                    "tokenize='unicode61'); "
+                    "ALTER TABLE TracksSearchData RENAME COLUMN search_content TO renamed_content;");
+                report.check(casedSetUp && !casedSucceeded,
+                    std::format("#172: so it does when the index's name is declared in another case (set up={}, succeeded={})", casedSetUp, casedSucceeded));
+                const auto [missingSetUp, missingSucceeded] = runMaintenanceOn("no-index", "DROP TABLE TracksSearchFTS;");
+                report.check(missingSetUp && missingSucceeded,
+                    std::format(
+                        "#172: and still succeeds where there is no search index to maintain (set up={}, succeeded={})", missingSetUp, missingSucceeded));
+            }
+
             writeResultsFile(resultsPath, "jucyaudio transaction self test", report);
             spdlog::info("[SelfTest] Transaction test finished with {} failure(s). Results: {}", report.failures(), pathToString(resultsPath));
             return report.failures() == 0 ? 0 : 1;

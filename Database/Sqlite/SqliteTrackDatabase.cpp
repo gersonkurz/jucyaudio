@@ -1096,7 +1096,24 @@ namespace jucyaudio
             
             const int totalSteps = 5; // 4 SQL operations + 1 WAV enrichment
             int currentStep = 0;
-            
+
+            // Whether the search index exists: true, false, or nullopt when the lookup itself failed. Not
+            // doesTableExist, which says false for a failed lookup too, and compares the name with its case while
+            // SQLite resolves table names without it (#172).
+            const auto searchIndexExists = [this]() -> std::optional<bool>
+            {
+                SqliteStatement lookup{m_db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'TracksSearchFTS' COLLATE NOCASE;"};
+                if (!lookup.isValid())
+                {
+                    return std::nullopt;
+                }
+                if (lookup.getNextResult())
+                {
+                    return true;
+                }
+                return lookup.hasError() ? std::nullopt : std::optional<bool>{false};
+            };
+
             for (const auto *sql : maintenanceSqlStatements)
             {
                 if (shouldCancel)
@@ -1139,8 +1156,10 @@ namespace jucyaudio
                 // The statement's own error: the connection's, read after execute returns, can be another thread's (#169).
                 if (std::string statementError; !m_db.execute(sql, statementError))
                 {
-                    // FTS5 optimize might fail if the table doesn't exist yet (pre-migration databases)
-                    if (std::string(sql).find("TracksSearchFTS") != std::string::npos)
+                    // The search index is skipped only where it does not exist yet (pre-migration databases). Any
+                    // other failure of its rebuild or optimize is a failed maintenance: skipping those too reported
+                    // success over a search index left stale (#172).
+                    if (std::string(sql).find("TracksSearchFTS") != std::string::npos && searchIndexExists() == false)
                     {
                         spdlog::warn("FTS5 maintenance skipped (table may not exist): {}", statementError);
                         currentStep++;  // Still count this as a completed step
