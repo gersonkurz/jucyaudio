@@ -171,7 +171,11 @@ namespace jucyaudio
             mutable SqliteReverbPresetManager m_reverbPresetManager; // Reverb preset manager instance
             mutable SqliteMasterPluginChainManager m_masterPluginChainManager; // Master plugin chain persistence
             std::filesystem::path m_databaseFilePath; // Store the path
-            mutable std::string m_lastErrorMessage;   // For getLastError()
+            /// Written and read only through setLastError/lastError, under m_lastErrorMutex (#115).
+            mutable std::string m_lastErrorMessage;
+            mutable std::mutex m_lastErrorMutex;
+            void setLastError(std::string message) const;
+            std::string lastError() const;
 
             mutable int m_cachedTotalTrackCount{0}; // Cache for total track count
             mutable bool m_cachedTotalTrackCountValid{false}; // Flag to check if cache is valid
