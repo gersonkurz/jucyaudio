@@ -66,6 +66,7 @@
 #include <UI/LibraryRootsComponent.h>
 #include <UI/MarkerEditDialog.h>
 #include <UI/MixEditorComponent.h>
+#include <UI/PlaybackController.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
 #include <UI/TimelineComponent.h>
@@ -10696,6 +10697,147 @@ namespace jucyaudio
                     report.check(refusals.size() == 1 && refusals.front().find("so the scan was not started") != std::string::npos,
                         std::format("#69: a failed backup says the scan was not started ({} message(s))", refusals.size()));
                     report.check(windowNamed("Scanning Library") == nullptr, "#69: and no scan was started");
+                }
+            }
+
+            // --- 13a. A track removal the database refuses leaves playback running (#107) ---
+            //
+            // The timeline stopped playback before it saved the mix without the selected row, and on a failed save
+            // called play(), which starts the mix from the beginning. A trigger refuses the save; a real
+            // PlaybackController plays the mix (its state machine needs no audio device).
+            {
+                MixId playMixId{0};
+                {
+                    std::vector<MixTrack> playRows;
+                    for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
+                    {
+                        MixTrack row{};
+                        row.trackId = entry.second.trackId;
+                        row.orderInMix = static_cast<int>(playRows.size());
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        playRows.push_back(row);
+                    }
+                    MixInfo playMix{};
+                    playMix.name = "SelfTest Refused Removal";
+                    if (playRows.size() >= 2 && theTrackLibrary.getMixManager().createOrUpdateMix(playMix, playRows))
+                    {
+                        playMixId = playMix.mixId;
+                    }
+                }
+                SqliteDatabase direct;
+                const bool armed = playMixId > 0 && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                   direct.execute(std::format("CREATE TRIGGER selftest_refuse_removal BEFORE DELETE ON MixTracks WHEN OLD.mix_id = {} "
+                                                              "BEGIN SELECT RAISE(ABORT, 'selftest refuses the removal'); END;",
+                                       playMixId));
+                report.check(armed, "#107: a mix whose rows cannot be deleted was set up");
+                if (armed)
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(playMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    ui::PlaybackController controller;
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.setPlaybackController(&controller);
+                        editor.loadMix(node);
+                        auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+                        ui::MixTrackComponent *second = nullptr;
+                        for (int i = 0; second == nullptr && i < timeline.getNumChildComponents(); ++i)
+                        {
+                            auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                            if (component != nullptr && component->getOrderInMix() == 1)
+                            {
+                                second = component;
+                            }
+                        }
+                        // The engine applies a seek in its audio callback, and there is no audio device here,
+                        // so the callback is called by hand: once to apply the start position, and once after
+                        // the removal, to apply whatever seek the removal asked for.
+                        controller.prepareToPlay(512, 44100.0);
+                        juce::AudioBuffer<float> block{2, 512};
+                        const auto runAudioBlock = [&controller, &block]()
+                        {
+                            controller.getNextAudioBlock(juce::AudioSourceChannelInfo{&block, 0, block.getNumSamples()});
+                        };
+                        const bool loaded = controller.loadMix(&node->getMixProjectLoader());
+                        controller.playMixFrom(0.5);
+                        runAudioBlock();
+                        const bool playingBefore = controller.isPlaying();
+                        report.check(second != nullptr && loaded && playingBefore,
+                            std::format("#107: the mix is playing with its second track selected (track {}, loaded={}, playing={})",
+                                second != nullptr ? "found" : "missing",
+                                loaded,
+                                playingBefore));
+                        if (second != nullptr && playingBefore)
+                        {
+                            // Through TimelineComponent::deleteSelectedTrack, which Delete, Backspace and the track's
+                            // context menu all call.
+                            const auto positionBefore = controller.getCurrentPositionSeconds();
+                            const auto storedBefore = theTrackLibrary.getMixManager().getMixTracks(playMixId).size();
+                            const auto loadedBefore = node->getMixProjectLoader().getMixTracks().size();
+                            timeline.setSelectedTrack(second);
+                            const bool deleted = timeline.deleteSelectedTrack();
+                            runAudioBlock();
+                            const auto positionAfter = controller.getCurrentPositionSeconds();
+                            const auto storedAfter = theTrackLibrary.getMixManager().getMixTracks(playMixId).size();
+                            const auto loadedAfter = node->getMixProjectLoader().getMixTracks().size();
+                            report.check(!deleted && controller.isPlaying() && positionBefore >= 0.5 && positionAfter >= positionBefore &&
+                                             storedAfter == storedBefore && loadedAfter == loadedBefore,
+                                std::format("#107: the refused removal leaves the mix playing where it was, its rows in place "
+                                            "(deleted={}, playing={}, position {} -> {} s, {} -> {} rows stored, {} -> {} loaded)",
+                                    deleted,
+                                    controller.isPlaying(),
+                                    positionBefore,
+                                    positionAfter,
+                                    storedBefore,
+                                    storedAfter,
+                                    loadedBefore,
+                                    loadedAfter));
+
+                            // And once the database lets it: the same row is removed while the mix plays - exactly
+                            // that row, from storage and from the loader - and playback resumes where it was.
+                            const auto trackIdsOf = [](const std::vector<MixTrack> &rows)
+                            {
+                                std::vector<TrackId> ids;
+                                for (const auto &row : rows)
+                                {
+                                    ids.push_back(row.trackId);
+                                }
+                                return ids;
+                            };
+                            auto expectedIds = trackIdsOf(theTrackLibrary.getMixManager().getMixTracks(playMixId));
+                            if (expectedIds.size() == 3)
+                            {
+                                expectedIds.erase(expectedIds.begin() + 1);
+                            }
+                            std::ignore = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_removal;");
+                            const auto resumeFrom = controller.getCurrentPositionSeconds();
+                            const bool removed = timeline.deleteSelectedTrack();
+                            runAudioBlock();
+                            const auto positionResumed = controller.getCurrentPositionSeconds();
+                            const auto storedIds = trackIdsOf(theTrackLibrary.getMixManager().getMixTracks(playMixId));
+                            const auto loadedIds = trackIdsOf(node->getMixProjectLoader().getMixTracks());
+                            report.check(removed && expectedIds.size() == 2 && storedIds == expectedIds && loadedIds == expectedIds,
+                                std::format("#107: a removal the database accepts takes exactly the selected row, from storage and the loader "
+                                            "(removed={}, {} stored, {} loaded)",
+                                    removed,
+                                    storedIds.size(),
+                                    loadedIds.size()));
+                            report.check(controller.isPlaying() && positionResumed >= resumeFrom && positionResumed < resumeFrom + 0.1,
+                                std::format("#107: and playback resumes where it was (playing={}, position {} -> {} s)",
+                                    controller.isPlaying(),
+                                    resumeFrom,
+                                    positionResumed));
+                        }
+                        controller.stop();
+                        controller.releaseResources();
+                        editor.setPlaybackController(nullptr);
+                    }
+                }
+                std::ignore = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_removal;");
+                if (playMixId > 0)
+                {
+                    theTrackLibrary.getMixManager().removeMix(playMixId);
                 }
             }
 

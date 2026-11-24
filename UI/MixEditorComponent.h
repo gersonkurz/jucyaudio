@@ -142,8 +142,6 @@ namespace jucyaudio
 
             // Playback is now handled by PlaybackController
 
-            void handleDeleteSelectedTrack();
-
             /// @brief Rebuilds the timeline from `loader` the way the editor does it: the views, the ruler's length, the
             ///        markers, and keyboard focus back on the timeline. Public so the timeline's own edits that rebuild
             ///        it (removeAllTracksAfterSelected) refresh the same way - rebuilding destroys the focused track

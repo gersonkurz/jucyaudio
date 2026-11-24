@@ -197,22 +197,10 @@ namespace jucyaudio
                 }
             }
 
-            // --- FIX: Stop playback BEFORE any data model changes ---
-            const bool wasPlaying = playbackController->isPlaying();
-            double playbackPosition = 0.0;
-
-            if (wasPlaying)
-            {
-                playbackPosition = playbackController->getCurrentPositionSeconds();
-                spdlog::debug("TimelineComponent: Was playing at position {}. Stopping playback.", playbackPosition);
-                // No sleep after this: it used to wait 50 ms on the message thread "for the audio
-                // thread to stop", which it does not need to. The engine plays from its own published
-                // state, which the edits below do not touch, and the controller's state is atomic
-                // (#96, #101).
-                playbackController->stop();
-            }
-
-            // 4. Remove exactly the selected row from the mix
+            // 4. Remove exactly the selected row from the mix. Playback keeps running until the removal is saved:
+            // the engine plays from its own published state, which neither this copy nor the database write
+            // touches. Stopping first left a refused removal with playback stopped, and the failure paths then
+            // called play(), which restarts the mix from the beginning (#107).
             auto mixTracks = m_mixLoader->getMixTracks();
             const auto beforeCount = mixTracks.size();
             mixTracks.erase(std::remove_if(mixTracks.begin(), mixTracks.end(),
@@ -225,7 +213,6 @@ namespace jucyaudio
             if (mixTracks.size() + 1 != beforeCount)
             {
                 spdlog::error("Failed to find selected track instance at order {} for deletion", orderInMixToRemove);
-                if (wasPlaying) playbackController->play();
                 return false;
             }
 
@@ -238,9 +225,19 @@ namespace jucyaudio
             if (!theTrackLibrary.getMixManager().createOrUpdateMix(mixInfo, mixTracks))
             {
                 spdlog::error("Failed to persist mix after track deletion.");
-                // Attempt to restart playback if it was active
-                if (wasPlaying) playbackController->play();
                 return false;
+            }
+
+            // Saved. Stop now: the reload below replaces the loader's rows the engine was built from, and the
+            // engine is reloaded from them and resumed where it was. No sleep after the stop: the engine plays
+            // from its own published state and the controller's state is atomic (#96, #101).
+            const bool wasPlaying = playbackController->isPlaying();
+            double playbackPosition = 0.0;
+            if (wasPlaying)
+            {
+                playbackPosition = playbackController->getCurrentPositionSeconds();
+                spdlog::debug("TimelineComponent: Was playing at position {}. Stopping playback.", playbackPosition);
+                playbackController->stop();
             }
 
             // 5. If we should also remove from working set, do it now
