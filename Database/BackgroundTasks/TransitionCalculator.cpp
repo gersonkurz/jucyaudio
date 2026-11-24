@@ -145,17 +145,35 @@ namespace jucyaudio::database::background_tasks
         float bestEnergyDiff = 1.0f;
         float bestAvgEnergy = 0.0f;
 
+        // Track B's candidate points do not depend on the point in A, so their energy and phrase proximity are
+        // computed once here rather than once per point in A (#141). Same points, same order. Not at all when A has
+        // no point to pair them with - an outro marker at or past the end of a track shortened by a rescan - since
+        // the old nested loop did no work for B then either.
+        struct CandidateB
+        {
+            int64_t pointMs;
+            float energy;
+            bool nearPhrase;
+        };
+        std::vector<CandidateB> candidatesB;
+        if (searchStartA < searchEndA)
+        {
+            for (int64_t pointB = searchStartB; pointB < searchEndB; pointB += SEARCH_STEP_MS)
+            {
+                const float energy = getEnergyAt(energyB.energyContour, pointB);
+                const bool nearPhrase = isNearPhraseBoundary(energyB.phraseBoundaries, pointB, PHRASE_SNAP_TOLERANCE_MS);
+                candidatesB.push_back({pointB, energy, nearPhrase});
+            }
+        }
+
         // Search for best matching points
         for (int64_t pointA = searchStartA; pointA < searchEndA; pointA += SEARCH_STEP_MS)
         {
             const float energyAtA = getEnergyAt(energyA.energyContour, pointA);
             const bool nearPhraseA = isNearPhraseBoundary(energyA.phraseBoundaries, pointA, PHRASE_SNAP_TOLERANCE_MS);
 
-            for (int64_t pointB = searchStartB; pointB < searchEndB; pointB += SEARCH_STEP_MS)
+            for (const auto &[pointB, energyAtB, nearPhraseB] : candidatesB)
             {
-                const float energyAtB = getEnergyAt(energyB.energyContour, pointB);
-                const bool nearPhraseB = isNearPhraseBoundary(energyB.phraseBoundaries, pointB, PHRASE_SNAP_TOLERANCE_MS);
-
                 const float energyDiff = std::abs(energyAtA - energyAtB);
                 const float score = scoreCandidate(energyDiff, nearPhraseA, nearPhraseB);
 

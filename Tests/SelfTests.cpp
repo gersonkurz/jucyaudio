@@ -29,6 +29,7 @@
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
+#include <Database/BackgroundTasks/TransitionCalculator.h>
 #include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/AlbumInfo.h>
 #include <Database/Includes/IAlbumManager.h>
@@ -10574,6 +10575,44 @@ namespace jucyaudio
                         std::format("#112: asString returns every written character (NUL kept: {}, full buffer: {} of 1024)",
                             withNulText.size() == withNulContent.size(),
                             fullText.size()));
+                }
+
+                // #141: TransitionCalculator scores every pair of a second in A's outro and a second in B's intro.
+                // A's contour is 0.9 except 0.6 at 25 s, which is on a phrase boundary; B's is 0.1 except 0.6 at 4 s,
+                // also on one. The only pair with equal energy and both on a phrase is (25 s, 4 s), scoring 1.0.
+                {
+                    using jucyaudio::database::background_tasks::TransitionCalculator;
+                    jucyaudio::database::background_tasks::EnergyAnalysisResult energyA{};
+                    energyA.energyContour.assign(30, 0.9f);
+                    energyA.energyContour[25] = 0.6f;
+                    energyA.phraseBoundaries = {Duration_t{25000}};
+                    energyA.outroStart = Duration_t{20000};
+                    energyA.isValid = true;
+                    jucyaudio::database::background_tasks::EnergyAnalysisResult energyB{};
+                    energyB.energyContour.assign(20, 0.1f);
+                    energyB.energyContour[4] = 0.6f;
+                    energyB.phraseBoundaries = {Duration_t{4000}};
+                    energyB.introEnd = Duration_t{10000};
+                    energyB.isValid = true;
+                    const auto transition = TransitionCalculator::calculate(energyA, Duration_t{30000}, energyB, Duration_t{20000});
+                    report.check(transition.isValid && transition.attachToA == Duration_t{25000} && transition.attachFromB == Duration_t{4000} &&
+                                     transition.score > 0.99f,
+                        std::format("#141: the transition joins the two matching phrase points (A at {} ms, B at {} ms, score {:.2f})",
+                            transition.attachToA.count(),
+                            transition.attachFromB.count(),
+                            transition.score));
+
+                    // An outro marker at the end of A (a track shortened by a rescan keeps its old marker): no point in A
+                    // to search. The result is what it was before #141 - no pair scored, A attached at its outro marker,
+                    // B at 0 - whether or not that is the right answer, which #178 tracks.
+                    auto endedA = energyA;
+                    endedA.outroStart = Duration_t{30000};
+                    const auto noSearch = TransitionCalculator::calculate(endedA, Duration_t{30000}, energyB, Duration_t{20000});
+                    report.check(noSearch.isValid && noSearch.attachToA == Duration_t{30000} && noSearch.attachFromB == Duration_t{0} && noSearch.score < 0.0f,
+                        std::format("#141: with no point in A to search, the result is unchanged (A at {} ms, B at {} ms, score {:.2f})",
+                            noSearch.attachToA.count(),
+                            noSearch.attachFromB.count(),
+                            noSearch.score));
                 }
 
                 // #166: a TOML integer that does not fit an int32_t is refused, not narrowed. The target keeps
