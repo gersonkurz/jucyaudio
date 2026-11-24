@@ -59,7 +59,23 @@ namespace jucyaudio
 
         bool MixNode::removeObjects(const std::vector<ObjectId> &objectIds) const
         {
-            const bool success = theTrackLibrary.getMixManager().removeTracksFromMix(m_queryArgs.mixId, objectIds);
+            // For a mix the ids analyzeDeletionRequest hands out are row positions (order_in_mix), not track
+            // ids: a mix may hold a track more than once, and by track id the first occurrence was removed
+            // whichever one was selected (#110). The rows themselves, as they were when analyzed, go with
+            // them, so a mix changed meanwhile in another window is refused instead of losing another row.
+            std::vector<MixTrack> expectedRows;
+            expectedRows.reserve(objectIds.size());
+            for (const auto id : objectIds)
+            {
+                const auto it = m_rowsSelectedForRemoval.find(static_cast<int>(id));
+                if (it == m_rowsSelectedForRemoval.end())
+                {
+                    spdlog::error("MixNode: position {} was not part of the last removal analysis; removing nothing", id);
+                    return false;
+                }
+                expectedRows.push_back(it->second);
+            }
+            const bool success = theTrackLibrary.getMixManager().removeTracksFromMixAtOrders(m_queryArgs.mixId, expectedRows);
 
             if (success)
             {
@@ -187,7 +203,8 @@ namespace jucyaudio
         DeletionAnalysisResult MixNode::analyzeDeletionRequest(const std::vector<RowIndex_t>& selectedRows) const
         {
             DeletionAnalysisResult result;
-            
+            m_rowsSelectedForRemoval.clear();
+
             // For a MixNode, all deletable items are tracks in the mix
             result.itemTypeSingular = "track";
             result.itemTypePlural = "tracks";
@@ -202,10 +219,15 @@ namespace jucyaudio
             {
                 // A MixNode only contains tracks, which are always deletable
                 const auto* trackInfo = m_mixProjectLoader.getTrackInfoForRow(rowIndex);
-                if (trackInfo)
+                const auto &rows = m_mixProjectLoader.getMixTracks();
+                if (trackInfo && rowIndex >= 0 && static_cast<size_t>(rowIndex) < rows.size())
                 {
-                    result.deletableObjectIds.push_back(trackInfo->trackId);
-                    
+                    // The row's position, which removeObjects removes, and the row as it is now, which the
+                    // removal checks is still there - see removeObjects.
+                    const auto &row = rows[static_cast<size_t>(rowIndex)];
+                    result.deletableObjectIds.push_back(row.orderInMix);
+                    m_rowsSelectedForRemoval[row.orderInMix] = row;
+
                     // If this is the only item being deleted, store its name
                     if (selectedRows.size() == 1)
                     {

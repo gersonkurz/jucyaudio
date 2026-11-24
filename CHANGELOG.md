@@ -118,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run BPM Analysis saves pending results about every five seconds, as intended, instead of only per hundred tracks (#93). The progress display reset the timer, so cancelling a long analysis threw away up to 99 analyzed tracks
 - BPM analysis no longer writes the track database's error message from several threads at once, which was undefined behaviour while the analysis workers and the batch writer ran together (#115), and the database connection's own last-error text is read and written under a lock too (#116)
 - Filtering the folder tree by a search no longer hides every folder when some earlier, unrelated database error happened in the session (#117). The search checked the connection's last error, which a successful query leaves as it was, instead of its own result. A query limited to some folders whose folder list could not be prepared is now refused, instead of quietly returning tracks from every folder
+- In a mix's track list, removing a selected row removes that row (#110). The view passed the rows' track ids, and the removal took the first occurrence of each, so in a mix holding a song twice, selecting the second removed the first, with its cue points, gain and envelope
 - macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---

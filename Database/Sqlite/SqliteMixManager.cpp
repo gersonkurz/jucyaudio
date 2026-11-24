@@ -1305,6 +1305,80 @@ WHERE m.export_folder IS NULL
 
         bool SqliteMixManager::removeTracksFromMix(MixId mixId, const std::vector<TrackId> &trackIds) const
         {
+            return removeRowsFromMix(mixId,
+                [mixId, &trackIds](const std::vector<MixTrack> &oldTracks, std::vector<int> &deletedOrders)
+                {
+                    // Resolve concrete row instances (order_in_mix) from the pre-delete snapshot.
+                    // This is critical when the same track_id appears multiple times in one mix.
+                    std::unordered_map<TrackId, int> requestedCounts;
+                    for (const auto trackId : trackIds)
+                    {
+                        requestedCounts[trackId]++;
+                    }
+                    for (const auto &track : oldTracks)
+                    {
+                        auto it = requestedCounts.find(track.trackId);
+                        if (it != requestedCounts.end() && it->second > 0)
+                        {
+                            deletedOrders.push_back(track.orderInMix);
+                            --it->second;
+                        }
+                    }
+
+                    // All of it or nothing, as the interface promises. A request for an occurrence the mix does
+                    // not hold - [A, A] when one A is left - used to remove what it could and report success (#108).
+                    for (const auto &[trackId, missing] : requestedCounts)
+                    {
+                        if (missing > 0)
+                        {
+                            spdlog::error("Not removing from mix {}: {} requested occurrence(s) of track {} are not in it", mixId, missing, trackId);
+                            return false;
+                        }
+                    }
+                    return true;
+                });
+        }
+
+        bool SqliteMixManager::removeTracksFromMixAtOrders(MixId mixId, const std::vector<MixTrack> &expectedRows) const
+        {
+            return removeRowsFromMix(mixId,
+                [mixId, &expectedRows](const std::vector<MixTrack> &oldTracks, std::vector<int> &deletedOrders)
+                {
+                    // Each position once, each one the mix holds, and each still holding the row the caller saw:
+                    // same track, same stored settings (compared as stored, as JSON). A mix changed in another
+                    // window since then is refused rather than losing whatever row now sits there.
+                    std::unordered_set<int> requested;
+                    for (const auto &expected : expectedRows)
+                    {
+                        const auto order = expected.orderInMix;
+                        if (!requested.insert(order).second)
+                        {
+                            spdlog::error("Not removing from mix {}: position {} was given twice", mixId, order);
+                            return false;
+                        }
+                        const auto current = std::ranges::find_if(oldTracks,
+                            [order](const MixTrack &track)
+                            {
+                                return track.orderInMix == order;
+                            });
+                        if (current == oldTracks.end())
+                        {
+                            spdlog::error("Not removing from mix {}: it has no row at position {}", mixId, order);
+                            return false;
+                        }
+                        if (current->trackId != expected.trackId || json(*current).dump() != json(expected).dump())
+                        {
+                            spdlog::error("Not removing from mix {}: the row at position {} has changed since it was selected", mixId, order);
+                            return false;
+                        }
+                        deletedOrders.push_back(order);
+                    }
+                    return true;
+                });
+        }
+
+        bool SqliteMixManager::removeRowsFromMix(MixId mixId, const std::function<bool(const std::vector<MixTrack> &, std::vector<int> &)> &resolve) const
+        {
             if (SqliteTransaction transaction{m_db})
             {
                 // Read before anything is touched, and a failure stops the operation. Continuing
@@ -1316,33 +1390,10 @@ WHERE m.export_folder IS NULL
                     return transaction.rollback();
                 }
 
-                // Resolve concrete row instances (order_in_mix) from the pre-delete snapshot.
-                // This is critical when the same track_id appears multiple times in one mix.
                 std::vector<int> deletedOrders;
-                std::unordered_map<TrackId, int> requestedCounts;
-                for (const auto trackId : trackIds)
+                if (!resolve(oldTracks, deletedOrders))
                 {
-                    requestedCounts[trackId]++;
-                }
-                for (const auto &track : oldTracks)
-                {
-                    auto it = requestedCounts.find(track.trackId);
-                    if (it != requestedCounts.end() && it->second > 0)
-                    {
-                        deletedOrders.push_back(track.orderInMix);
-                        --it->second;
-                    }
-                }
-
-                // All of it or nothing, as the interface promises. A request for an occurrence the mix does
-                // not hold - [A, A] when one A is left - used to remove what it could and report success (#108).
-                for (const auto &[trackId, missing] : requestedCounts)
-                {
-                    if (missing > 0)
-                    {
-                        spdlog::error("Not removing from mix {}: {} requested occurrence(s) of track {} are not in it", mixId, missing, trackId);
-                        return transaction.rollback();
-                    }
+                    return transaction.rollback();
                 }
 
                 // Sort the orders so we can calculate the shift correctly

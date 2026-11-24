@@ -41,6 +41,7 @@ namespace jucyaudio
             bool removeTrackFromMix(MixId mixId, TrackId trackId) const override;
             bool removeTrackFromMixAtOrder(MixId mixId, int orderInMix) const override;
             bool removeTracksFromMix(MixId mixId, const std::vector<TrackId> &trackIds) const override;
+            bool removeTracksFromMixAtOrders(MixId mixId, const std::vector<MixTrack> &expectedRows) const override;
             DbResult recomputeMixDuration(MixId mixId, MixDurationCheck &result) const override;
             DbResult readMixTracks(MixId mixId, std::vector<MixTrack> &tracksOut) const override;
             bool reorderTrackInMix(MixId mixId, int currentOrderInMix, int newOrderInMix) const override;
@@ -65,6 +66,11 @@ namespace jucyaudio
             std::vector<ScheduledExport> getMixesScheduledForExport() const override;
 
         private:
+            /// @brief The shared body of the two batch removals: reads the mix, lets @p resolve pick the
+            ///        positions to delete from that snapshot (false refuses), deletes exactly one row at each,
+            ///        renumbers, recalculates transitions and the summary, all in one transaction.
+            bool removeRowsFromMix(MixId mixId, const std::function<bool(const std::vector<MixTrack> &, std::vector<int> &)> &resolve) const;
+
             database::SqliteDatabase &m_db;
         };
 

@@ -273,6 +273,15 @@ namespace jucyaudio
             // @return True if all specified tracks were successfully removed from the mix, false otherwise.
             virtual bool removeTracksFromMix(MixId mixId, const std::vector<TrackId> &trackIds) const = 0;
 
+            // @brief Remove exactly the given rows from a mix, in one step.
+            // @param expectedRows The rows as the caller saw them: each is found by its orderInMix and must
+            //        still hold the same track with the same settings, or nothing is removed - another window
+            //        may have changed the mix since the user chose (#110).
+            // @details All or nothing: also refused if a position is given twice, is not in the mix, or is held
+            //          by more than one row. By position, not track id, so that in a mix holding a track more
+            //          than once the occurrence the user selected is the one removed.
+            virtual bool removeTracksFromMixAtOrders(MixId mixId, const std::vector<MixTrack> &expectedRows) const = 0;
+
             /**
              * @brief Recomputes one mix's stored track count and length from its rows, if they differ.
              *

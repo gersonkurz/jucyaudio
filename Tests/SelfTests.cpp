@@ -3333,7 +3333,10 @@ namespace jucyaudio
                         // Deleting a row in the mix's view goes through the node, and what it reports next has
                         // to follow. [A B A C] less B is [A A C].
                         AggregateStats afterRemoval{};
-                        const bool removed = node->removeObjects({orderedIds[1]});
+                        // As MainComponent does it: analyze the selected row (B, row 1), then remove what the analysis
+                        // offered. Since #110 that is the row's position, checked against the row as analyzed.
+                        INavigationNode &asNode = *node;
+                        const bool removed = asNode.removeObjects(asNode.analyzeDeletionRequest({1}).deletableObjectIds);
                         const bool answeredAfter = node->getAggregateStats(afterRemoval);
                         node->release(REFCOUNT_DEBUG_ARGS);
                         report.check(removed && answeredAfter && afterRemoval.totalTracks == 3,
@@ -3510,6 +3513,101 @@ namespace jucyaudio
                         report.check(mixes.getMixTracks(partialMix.mixId).size() == 1,
                             std::format("#108: and removes it ({} rows)", mixes.getMixTracks(partialMix.mixId).size()));
                         mixes.removeMix(partialMix.mixId);
+                    }
+
+                    // (#110) Deleting a selected row of a mix view removes that row. The node handed the rows' track
+                    // ids to the removal, which took the first occurrence of each - so selecting the second A of
+                    // [A B A] removed the first. Each occurrence has a gain of its own here, to tell them apart.
+                    {
+                        MixInfo viewMix{};
+                        viewMix.name = "SelfTest Row Removal Mix";
+                        auto aba = buildTracks(2);
+                        auto secondA = aba.front();
+                        secondA.orderInMix = 2;
+                        aba.push_back(secondA);
+                        aba[0].gainAdjustment = 1.0f;
+                        aba[1].gainAdjustment = 1.5f;
+                        aba[2].gainAdjustment = 2.0f;
+                        report.check(mixes.createOrUpdateMix(viewMix, aba) && viewMix.mixId > 0, "#110: a mix [A B A] could be created");
+
+                        auto *view = new MixNode{nullptr, mixes.getMix(viewMix.mixId)};
+                        EnsureNodeIsReleased releaseView{view};
+                        INavigationNode &asView = *view;
+                        const auto analysis = asView.analyzeDeletionRequest({2});
+                        const bool removed = !analysis.deletableObjectIds.empty() && asView.removeObjects(analysis.deletableObjectIds);
+                        std::vector<float> gains;
+                        for (const auto &row : mixes.getMixTracks(viewMix.mixId))
+                        {
+                            gains.push_back(row.gainAdjustment);
+                        }
+                        report.check(removed, "#110: the selected row could be removed through the mix's view");
+                        report.check(gains == std::vector<float>{1.0f, 1.5f},
+                            std::format("#110: and it is the selected occurrence that went - the first A stays ({} rows left)", gains.size()));
+
+                        // The position-based removal is all or nothing.
+                        const auto left = mixes.getMixTracks(viewMix.mixId);
+                        report.check(left.size() == 2, std::format("#110: the mix holds the two rows the refusals are tried on ({})", left.size()));
+                        if (left.size() == 2)
+                        {
+                            auto nowhere = left.front();
+                            nowhere.orderInMix = 7;
+                            report.check(!mixes.removeTracksFromMixAtOrders(viewMix.mixId, {left[0], left[0]}), "#110: a position given twice is refused");
+                            report.check(!mixes.removeTracksFromMixAtOrders(viewMix.mixId, {left[0], nowhere}), "#110: so is a position the mix does not have");
+                            report.check(mixes.getMixTracks(viewMix.mixId).size() == 2, "#110: and neither removes anything");
+                        }
+
+                        // The same with two occurrences of one track, where only their settings tell them apart:
+                        // A1 selected in [A1 B A2], then A2 moved to the front, so A2 sits where A1 was.
+                        {
+                            MixInfo swapMix{};
+                            swapMix.name = "SelfTest Stale Occurrence Mix";
+                            auto swapRows = buildTracks(2);
+                            auto a2 = swapRows.front();
+                            a2.orderInMix = 2;
+                            swapRows.push_back(a2);
+                            swapRows[0].gainAdjustment = 1.0f;
+                            swapRows[1].gainAdjustment = 1.5f;
+                            swapRows[2].gainAdjustment = 2.0f;
+                            report.check(mixes.createOrUpdateMix(swapMix, swapRows) && swapMix.mixId > 0, "#110: a mix [A1 B A2] could be created");
+                            auto *swapView = new MixNode{nullptr, mixes.getMix(swapMix.mixId)};
+                            EnsureNodeIsReleased releaseSwap{swapView};
+                            INavigationNode &asSwap = *swapView;
+                            const auto swapAnalysis = asSwap.analyzeDeletionRequest({0});
+                            const bool a2Moved = mixes.reorderTrackInMix(swapMix.mixId, 2, 0);
+                            const bool swapRemoved = asSwap.removeObjects(swapAnalysis.deletableObjectIds);
+                            std::vector<float> swapGains;
+                            for (const auto &row : mixes.getMixTracks(swapMix.mixId))
+                            {
+                                swapGains.push_back(row.gainAdjustment);
+                            }
+                            report.check(a2Moved && !swapRemoved, "#110: a removal of A1 confirmed after A2 took its place is refused");
+                            report.check(swapGains == std::vector<float>{2.0f, 1.0f, 1.5f},
+                                std::format("#110: and every occurrence keeps its row and its gain ({} rows)", swapGains.size()));
+                            mixes.removeMix(swapMix.mixId);
+                        }
+
+                        // A removal confirmed after the mix changed in another window is refused. Analyzed with B
+                        // at position 1 of [A, B, C]; then B is moved to the end, so C sits at position 1.
+                        auto abc = buildTracks(3);
+                        MixInfo staleMix{};
+                        staleMix.name = "SelfTest Stale Removal Mix";
+                        report.check(mixes.createOrUpdateMix(staleMix, abc) && staleMix.mixId > 0, "#110: a mix [A B C] could be created");
+                        auto *staleView = new MixNode{nullptr, mixes.getMix(staleMix.mixId)};
+                        EnsureNodeIsReleased releaseStale{staleView};
+                        INavigationNode &asStale = *staleView;
+                        const auto staleAnalysis = asStale.analyzeDeletionRequest({1});
+                        const bool movedElsewhere = mixes.reorderTrackInMix(staleMix.mixId, 1, 2);
+                        const bool staleRemoved = asStale.removeObjects(staleAnalysis.deletableObjectIds);
+                        std::vector<TrackId> afterStale;
+                        for (const auto &row : mixes.getMixTracks(staleMix.mixId))
+                        {
+                            afterStale.push_back(row.trackId);
+                        }
+                        report.check(movedElsewhere && !staleRemoved, "#110: a removal confirmed after the row moved elsewhere is refused");
+                        report.check(afterStale == std::vector<TrackId>{abc[0].trackId, abc[2].trackId, abc[1].trackId},
+                            std::format("#110: and the mix keeps all three rows, as moved ({} rows)", afterStale.size()));
+                        mixes.removeMix(staleMix.mixId);
+                        mixes.removeMix(viewMix.mixId);
                     }
 
                     // (f) A track deleted from the middle of the mix.

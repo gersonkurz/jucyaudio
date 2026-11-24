@@ -67,6 +67,9 @@ namespace jucyaudio
             MixInfo m_mixInfo;
             mutable audio::MixProjectLoader m_mixProjectLoader;
             mutable DataActions m_dynamicActions;
+            // The rows the last analyzeDeletionRequest offered for removal, by position, as they were then.
+            // removeObjects removes exactly these, or nothing (#110).
+            mutable std::unordered_map<int, MixTrack> m_rowsSelectedForRemoval;
         };
     } // namespace database
 } // namespace jucyaudio
