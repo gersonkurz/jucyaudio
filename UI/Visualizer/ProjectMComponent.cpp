@@ -93,11 +93,10 @@ namespace jucyaudio
 
         void ProjectMComponent::lockPreset(bool locked)
         {
+            // Only the flag: renderOpenGL hands it to projectM on the GL thread, like the other preset commands.
+            // Calling projectM from here read m_projectM while newOpenGLContextCreated could be assigning it, and
+            // changed projectM's preset state while the GL thread was loading a preset (#122).
             m_presetLocked = locked;
-            if (m_projectM)
-            {
-                projectm_set_preset_locked(m_projectM, locked);
-            }
         }
 
         bool ProjectMComponent::isPresetLocked() const
@@ -190,6 +189,8 @@ namespace jucyaudio
 
             if (initializeProjectM())
             {
+                // A new projectM instance starts unlocked; renderOpenGL applies m_presetLocked to it.
+                m_presetLockApplied = false;
                 m_contextReady = true;
 
                 // Set initial size with DPI awareness
@@ -244,6 +245,13 @@ namespace jucyaudio
                 const int physicalW = juce::roundToInt(pendingW * scale);
                 const int physicalH = juce::roundToInt(pendingH * scale);
                 projectm_set_window_size(m_projectM, static_cast<size_t>(physicalW), static_cast<size_t>(physicalH));
+            }
+
+            // The preset lock, as last set on the message thread.
+            if (const bool locked = m_presetLocked; locked != m_presetLockApplied)
+            {
+                projectm_set_preset_locked(m_projectM, locked);
+                m_presetLockApplied = locked;
             }
 
             // Handle pending preset changes

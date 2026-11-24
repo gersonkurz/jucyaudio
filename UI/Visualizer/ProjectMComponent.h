@@ -102,6 +102,7 @@ namespace jucyaudio
             juce::StringArray m_presetFiles;
             int m_currentPresetIndex{0};
             std::atomic<bool> m_presetLocked{false};
+            bool m_presetLockApplied{false}; // GL thread only: what projectM was last told about m_presetLocked
 
             // State
             std::atomic<bool> m_isRunning{false};
