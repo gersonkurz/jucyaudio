@@ -4987,6 +4987,42 @@ namespace jucyaudio
                     }
                     return plan;
                 };
+                // #117: an earlier, unrelated SQLite failure on the connection does not empty a folder search.
+                const auto foldersBefore = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
+                std::ignore = connection.execute("SELECT * FROM NoSuchTableForTheSelfTest;");
+                const auto foldersAfter = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
+                report.check(!foldersBefore.empty() && foldersAfter == foldersBefore,
+                    std::format("#117: a folder search after an unrelated SQLite error finds the same folders ({} before, {} after)",
+                        foldersBefore.size(),
+                        foldersAfter.size()));
+
+                // #117: a folder-scoped query whose folder table cannot be written is refused. It was built
+                // without the folder condition and returned tracks from every folder. query_only makes the temp
+                // table write fail while a plain SELECT still works.
+                {
+                    TrackQueryArgs scoped{};
+                    scoped.folderIds = {rootFolderId};
+                    scoped.recursive = false;
+                    scoped.usePaging = false;
+                    std::vector<TrackInfo> scopedTracks;
+                    const bool readOnly = connection.execute("PRAGMA query_only=ON;");
+                    const auto scopedRead = theTrackLibrary.getTrackDatabase().getTracks(scoped, scopedTracks);
+                    const auto scopedIds = theTrackLibrary.getTrackDatabase().getTrackIds(scoped);
+                    std::ignore = connection.execute("PRAGMA query_only=OFF;");
+                    const bool outsideFolder = std::ranges::any_of(scopedTracks,
+                        [rootFolderId](const TrackInfo &track)
+                        {
+                            return track.folderId != rootFolderId;
+                        });
+                    report.check(readOnly && !scopedRead.isOk() && scopedTracks.empty() && scopedIds.empty(),
+                        std::format("#117: a folder query that cannot build its folder list fails instead of reading every folder "
+                                    "({}, {} tracks, {} ids, {} outside the folder)",
+                            scopedRead.isOk() ? "ok" : "failed",
+                            scopedTracks.size(),
+                            scopedIds.size(),
+                            outsideFolder ? "some" : "none"));
+                }
+
                 SqliteStatement tempStore{connection, "PRAGMA temp_store;"};
                 const auto store = (tempStore.isValid() && tempStore.getNextResult()) ? tempStore.getInt32(0) : -1;
                 report.check(store == 2, std::format("#87: the library sorts and keeps temporary tables in memory (temp_store {})", store));

@@ -129,7 +129,10 @@ namespace jucyaudio
                 }
                 else
                 {
+                    // Not a statement without the folder condition: that would return tracks from every
+                    // folder as if they were in these. finalizeStatement refuses it instead (#117).
                     spdlog::error("addWhereClause: Failed to populate QueryScopeFolders temp table");
+                    m_scopeFailed = true;
                 }
             }
 
@@ -248,6 +251,12 @@ namespace jucyaudio
 
         bool SqliteStatementConstruction::finalizeStatement(StringWriter &writer, const TrackQueryArgs &args, WorkingSetId wsId)
         {
+            if (m_scopeFailed)
+            {
+                spdlog::error("Refusing a folder-scoped query whose folder list could not be prepared");
+                return false;
+            }
+
             // The logic for INSERT...SELECT needs a closing parenthesis
             if (wsId > 0)
             {
@@ -296,6 +305,7 @@ namespace jucyaudio
             m_paramIndex = 1;
             m_workingSetParamIndex = 0;
             m_filterParams.clear();
+            m_scopeFailed = false;
             StringWriter writer;
             
             // If we have search terms, use FTS5 for searching
@@ -399,6 +409,7 @@ namespace jucyaudio
         {
             m_paramIndex = 1;
             m_filterParams.clear();
+            m_scopeFailed = false;
             StringWriter writer;
             
             // If we have search terms, use FTS5 for searching
@@ -457,6 +468,7 @@ namespace jucyaudio
         {
             m_paramIndex = 1;
             m_filterParams.clear();
+            m_scopeFailed = false;
             StringWriter writer;
 
             // If we have search terms, use FTS5 for searching
@@ -515,6 +527,7 @@ namespace jucyaudio
         {
             m_paramIndex = 1;
             m_filterParams.clear();
+            m_scopeFailed = false;
             StringWriter writer;
             
             // If we have search terms, use FTS5 for searching

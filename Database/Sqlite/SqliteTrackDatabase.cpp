@@ -4113,10 +4113,7 @@ CREATE TABLE MixUndoHistory (
                 result.tag_ids = getTrackTags(result.trackId);
                 return result;
             }
-            // If getNextResult returns false, it might be an error or just no
-            // rows. Your SqliteStatement::getNextResult() should distinguish
-            // this or m_db.getLastError() should be checked.
-            if (!m_db.getLastError().empty() && m_db.getLastError().find("SQLITE_DONE") == std::string::npos)
+            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
             { // Crude check
                 setLastError(m_db.getLastError());
             }
@@ -4716,7 +4713,7 @@ CREATE TABLE MixUndoHistory (
             {
                 setLastError(m_db.getLastError());
             }
-            if (!m_db.getLastError().empty() && m_db.getLastError().find("SQLITE_DONE") == std::string::npos)
+            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
             {
                 setLastError(m_db.getLastError());
             }
@@ -4886,7 +4883,7 @@ CREATE TABLE MixUndoHistory (
                     tags.emplace_back(stmt.getInt64(0));
                 }
             }
-            if (!m_db.getLastError().empty() && m_db.getLastError().find("SQLITE_DONE") == std::string::npos)
+            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
             {
                 setLastError(m_db.getLastError());
             }
@@ -4950,7 +4947,10 @@ CREATE TABLE MixUndoHistory (
                 directFolders.insert(folderId);
             }
 
-            if (!m_db.getLastError().empty() && m_db.getLastError().find("SQLITE_DONE") == std::string::npos)
+            // This statement's own status, not the connection's last error: a successful query leaves that
+            // string as some earlier, unrelated failure set it, and reading it here threw valid matches away
+            // and hid every matching folder (#117).
+            if (!stmt.isValid() || stmt.hasError())
             {
                 spdlog::error("getFoldersContainingMatchingTracks query failed: {}", m_db.getLastError());
                 return result;
@@ -4991,7 +4991,7 @@ CREATE TABLE MixUndoHistory (
                     tags.emplace_back(stmt.getInt64(0));
                 }
             }
-            if (!m_db.getLastError().empty() && m_db.getLastError().find("SQLITE_DONE") == std::string::npos)
+            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
             {
                 setLastError(m_db.getLastError());
             }

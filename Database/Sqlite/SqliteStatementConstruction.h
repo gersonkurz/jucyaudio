@@ -55,6 +55,9 @@ namespace jucyaudio
             int m_paramIndex; // Renamed for clarity from m_searchTermIndex
             /// @brief The ?N the ws_id condition was bound to, so ORDER BY can name the same parameter; 0 if none.
             int m_workingSetParamIndex{0};
+            // Set when a folder-scoped query could not build its folder table. The statement is then
+            // refused (finalizeStatement), rather than built without the folder condition (#117).
+            bool m_scopeFailed{false};
             std::vector<std::string> m_filterParams; // Stores filter values for parameterized binding
 
             void addWhereClause(StringWriter &writer, const TrackQueryArgs &trackQueryArgs);
