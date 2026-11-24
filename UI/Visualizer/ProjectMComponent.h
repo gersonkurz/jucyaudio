@@ -119,7 +119,8 @@ namespace jucyaudio
             int m_targetFps{30};
 
             // Auto-switch timer state
-            int m_autoSwitchIntervalSeconds{5};  // Loaded from config
+            static constexpr int kMaxAutoSwitchSeconds = 24 * 60 * 60;
+            int m_autoSwitchIntervalSeconds{5};  // Loaded from config, within [0, kMaxAutoSwitchSeconds]
             bool m_switchOnTrackChange{true};    // Loaded from config
             int m_framesSinceLastSwitch{0};      // Counter for auto-switch timing
             int m_framesPerAutoSwitch{150};      // Calculated as fps * seconds

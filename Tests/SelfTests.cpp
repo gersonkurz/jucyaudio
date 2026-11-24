@@ -276,6 +276,10 @@ namespace jucyaudio
             {
                 return component.m_pendingRandomPreset.load();
             }
+            static int framesPerAutoSwitch(const ProjectMComponent &component)
+            {
+                return component.m_framesPerAutoSwitch;
+            }
         };
 
         /// @brief A track's gain slider, so a check can drive it the way a mouse drag does.
@@ -10706,6 +10710,21 @@ namespace jucyaudio
                         counter,
                         switchesOnTrackChange));
                 report.check(switchesOnTrackChange, "#162: the setting that makes a track change switch presets is on, so the check above tested something");
+            }
+
+            // --- 9c. An auto-switch interval too large for the frame count is capped, not overflowed (#164) ---
+            {
+                auto &interval = config::theSettings.audioSettings.visualizerPresetAutoSwitchSeconds;
+                const auto intervalBefore = interval.get();
+                interval.set(100000000);
+                int frames = 0;
+                {
+                    ui::ProjectMComponent visualizer;
+                    frames = ui::ProjectMComponentTestAccess::framesPerAutoSwitch(visualizer);
+                }
+                interval.set(intervalBefore);
+                report.check(frames == 30 * 24 * 60 * 60,
+                    std::format("#164: an interval of 100000000 s is capped at a day, and the frame count is 30 fps times that ({} frames)", frames));
             }
 
             // --- 10. A timeline rebuilds itself when its mix's rows change under it (#37) ---

@@ -24,7 +24,10 @@ namespace jucyaudio
             setWantsKeyboardFocus(true);
 
             // Load auto-switch settings from config
-            m_autoSwitchIntervalSeconds = config::theSettings.audioSettings.visualizerPresetAutoSwitchSeconds;
+            // At most a day, so that fps * seconds fits an int at any frame rate setTargetFrameRate allows (120):
+            // the setting comes from a hand-editable file, and 100000000 overflowed the product (#164). 0 or less
+            // still turns auto-switching off.
+            m_autoSwitchIntervalSeconds = std::clamp(config::theSettings.audioSettings.visualizerPresetAutoSwitchSeconds.get(), 0, kMaxAutoSwitchSeconds);
             m_switchOnTrackChange = config::theSettings.audioSettings.visualizerSwitchPresetOnTrackChange;
             m_framesPerAutoSwitch = m_targetFps * m_autoSwitchIntervalSeconds;
 
