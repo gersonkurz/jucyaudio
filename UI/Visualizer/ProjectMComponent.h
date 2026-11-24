@@ -11,6 +11,8 @@ namespace jucyaudio
 {
     namespace ui
     {
+        struct ProjectMComponentTestAccess;
+
         /**
          * @brief OpenGL-based music visualizer component using projectM.
          *
@@ -128,6 +130,8 @@ namespace jucyaudio
             std::atomic<bool> m_pendingRandomPreset{false};
             std::atomic<int> m_pendingWidth{0};
             std::atomic<int> m_pendingHeight{0};
+
+            friend struct ProjectMComponentTestAccess;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProjectMComponent)
         };

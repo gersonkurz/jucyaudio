@@ -70,6 +70,7 @@
 #include <UI/SingletonDialog.h>
 #include <UI/TimelineComponent.h>
 #include <UI/ViewTotals.h>
+#include <UI/Visualizer/ProjectMComponent.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/LoggingUtils.h>
 
@@ -262,6 +263,19 @@ namespace jucyaudio
 
     namespace ui
     {
+        /// @brief The visualizer's GL-thread state, so a check can see which thread a call writes it from.
+        struct ProjectMComponentTestAccess
+        {
+            static int &framesSinceLastSwitch(ProjectMComponent &component)
+            {
+                return component.m_framesSinceLastSwitch;
+            }
+            static bool randomPresetPending(const ProjectMComponent &component)
+            {
+                return component.m_pendingRandomPreset.load();
+            }
+        };
+
         /// @brief A track's gain slider, so a check can drive it the way a mouse drag does.
         struct MixTrackComponentTestAccess
         {
@@ -10487,6 +10501,28 @@ namespace jucyaudio
                         upperAgain,
                         row.getY(),
                         row.getBottom()));
+            }
+
+            // --- 9b. A track change asks the GL thread for a new preset and leaves its counter alone (#162) ---
+            //
+            // The auto-switch counter is read and written by renderOpenGL on the GL thread. onTrackChanged runs on the
+            // message thread; resetting the counter there was a data race. The GL thread resets it itself when it
+            // applies the queued preset change. No GL context is needed: nothing here renders.
+            {
+                ui::ProjectMComponent visualizer;
+                ui::ProjectMComponentTestAccess::framesSinceLastSwitch(visualizer) = 77;
+                visualizer.lockPreset(false);
+                visualizer.onTrackChanged();
+                const auto counter = ui::ProjectMComponentTestAccess::framesSinceLastSwitch(visualizer);
+                const bool queued = ui::ProjectMComponentTestAccess::randomPresetPending(visualizer);
+                const bool switchesOnTrackChange = config::theSettings.audioSettings.visualizerSwitchPresetOnTrackChange;
+                report.check(!switchesOnTrackChange || (queued && counter == 77),
+                    std::format("#162: a track change queues a preset change for the GL thread and does not write its counter "
+                                "(queued={}, counter={}, switch on track change={})",
+                        queued,
+                        counter,
+                        switchesOnTrackChange));
+                report.check(switchesOnTrackChange, "#162: the setting that makes a track change switch presets is on, so the check above tested something");
             }
 
             // --- 10. A timeline rebuilds itself when its mix's rows change under it (#37) ---

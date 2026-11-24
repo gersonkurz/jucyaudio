@@ -129,8 +129,9 @@ namespace jucyaudio
             if (m_switchOnTrackChange && !m_presetLocked)
             {
                 spdlog::info("Track changed - switching to random preset");
+                // The auto-switch counter belongs to the GL thread, which resets it when it applies this preset
+                // change. Resetting it here wrote it from the message thread while renderOpenGL counted (#162).
                 randomPreset();
-                m_framesSinceLastSwitch = 0; // Reset auto-switch counter
             }
         }
 
