@@ -4969,6 +4969,10 @@ namespace jucyaudio
                     }
                     return plan;
                 };
+                SqliteStatement tempStore{connection, "PRAGMA temp_store;"};
+                const auto store = (tempStore.isValid() && tempStore.getNextResult()) ? tempStore.getInt32(0) : -1;
+                report.check(store == 2, std::format("#87: the library sorts and keeps temporary tables in memory (temp_store {})", store));
+
                 const auto bpmPlan = planFor("bpm");
                 report.check(bpmPlan.find("idx_tracks_bpm") != std::string::npos && bpmPlan.find("TEMP B-TREE FOR ORDER BY") == std::string::npos,
                     std::format("#87: sorting by BPM walks its index, no temporary sort ('{}')", bpmPlan));

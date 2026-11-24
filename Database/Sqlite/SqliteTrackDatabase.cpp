@@ -1038,6 +1038,13 @@ namespace jucyaudio
             m_db.execute("PRAGMA cache_size=-16000;");   // 16MB cache (was default ~2MB)
             m_db.execute("PRAGMA mmap_size=268435456;"); // 256MB memory-mapped I/O for faster reads
 
+            // Sorts and temporary tables in memory rather than in temporary files (#87). Measured on a
+            // library of 1,534,336 tracks: a page 1,000,000 rows deep into a list sorted by an unindexed
+            // column took 38.9 s with temporary files and 5.5 s in memory; sorting every track took 8.2 s
+            // against 7.1 s. The cost is memory while such a sort runs - about 0.8 to 1.1 GB for that
+            // library, released when it finishes.
+            m_db.execute("PRAGMA temp_store=MEMORY;");
+
             DbResult schemaResult = createTablesIfNeeded();
             if (!schemaResult.isOk())
             {
