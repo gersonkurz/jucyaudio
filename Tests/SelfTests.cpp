@@ -27,6 +27,7 @@
 #include <Audio/MixRecoveryM3U.h>
 #include <Config/toml_backend.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
+#include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
 #include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/AlbumInfo.h>
@@ -3791,6 +3792,187 @@ namespace jucyaudio
                     }
 
                     mixes.removeMix(durationMix.mixId);
+                }
+
+                // #120, #109: after a removal, Smart Automix recalculates the transitions at the boundaries the
+                // removal created, and only those. A, B and X/C are three fixture tracks; A and B get valid
+                // cached energy analysis, so a recalculation moves A's attachTo off 1234 ms and B's attachFrom
+                // off 777 ms. Rows whose values stay are rows that were left alone. The tracks are read again here:
+                // checks above remove some of the fixtures.
+                std::vector<TrackId> currentIds;
+                for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
+                {
+                    currentIds.push_back(entry.second.trackId);
+                }
+                if (currentIds.size() >= 3)
+                {
+                    const auto trackA = currentIds[0];
+                    const auto trackB = currentIds[1];
+                    const auto trackOther = currentIds[2];
+                    SqliteDatabase side;
+                    const bool sideOpen = side.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                    // The tracks' own energy columns, put back afterwards for the sections below.
+                    const bool backedUp = sideOpen && side.execute(std::format("CREATE TABLE selftest_energy_backup AS SELECT track_id, intro_end, "
+                                                                               "outro_start, beat_locations_json FROM Tracks WHERE track_id IN ({}, {})",
+                                                          trackA,
+                                                          trackB));
+                    background_tasks::EnergyAnalysisResult energy{};
+                    energy.energyContour = {0.2f, 0.9f};
+                    energy.isValid = true;
+                    const auto energyJson = energy.toJson().dump();
+                    auto &trackDb = theTrackLibrary.getTrackDatabase();
+                    const bool analysed = backedUp && trackDb.updateTrackEnergyData(trackA, Duration_t{500}, Duration_t{1500}, energyJson).isOk() &&
+                                          trackDb.updateTrackEnergyData(trackB, Duration_t{500}, Duration_t{1500}, energyJson).isOk();
+                    const bool smartBefore = config::theSettings.mixEditingSettings.useSmartAutomix.get();
+                    config::theSettings.mixEditingSettings.useSmartAutomix.set(true);
+                    report.check(analysed, "#120: two tracks were given energy analysis for the recalculation");
+
+                    const auto row = [](TrackId trackId, int order)
+                    {
+                        MixTrack mixTrack{};
+                        mixTrack.trackId = trackId;
+                        mixTrack.orderInMix = order;
+                        mixTrack.attachFrom = Duration_t{777};
+                        mixTrack.attachTo = Duration_t{1234};
+                        return mixTrack;
+                    };
+                    const auto attachText = [](const std::vector<MixTrack> &rows)
+                    {
+                        std::string text;
+                        for (const auto &r : rows)
+                        {
+                            text += std::format("{}[{}..{}]", text.empty() ? "" : " ", r.attachFrom.count(), r.attachTo.count());
+                        }
+                        return text;
+                    };
+
+                    // #120: [A1 X B1 A2 B2] without X. The new boundary is A1 -> B1; B1 -> A2 and A2 -> B2 were there
+                    // before. Through each of the three removals, which delete and renumber on their own and then
+                    // share the recalculation.
+                    const auto removeX = [&](const std::string &how, const std::function<bool(MixId, const std::vector<MixTrack> &)> &remove)
+                    {
+                        MixInfo pairMix{};
+                        pairMix.name = "SelfTest Repeated Pair Mix";
+                        std::vector<MixTrack> pairRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2), row(trackA, 3), row(trackB, 4)};
+                        const bool made = mixes.createOrUpdateMix(pairMix, pairRows) && pairMix.mixId > 0;
+                        const bool removed = made && remove(pairMix.mixId, mixes.getMixTracks(pairMix.mixId));
+                        const auto after = mixes.getMixTracks(pairMix.mixId);
+                        report.check(
+                            removed && after.size() == 4, std::format("#120 ({}): X could be removed from [A1 X B1 A2 B2] ({} rows left)", how, after.size()));
+                        if (after.size() == 4)
+                        {
+                            report.check(after[0].attachTo != Duration_t{1234} && after[1].attachFrom != Duration_t{777},
+                                std::format("#120 ({}): the new boundary A1 -> B1 is recalculated ({})", how, attachText(after)));
+                            report.check(after[1].attachTo == Duration_t{1234} && after[2].attachFrom == Duration_t{777} &&
+                                             after[2].attachTo == Duration_t{1234} && after[3].attachFrom == Duration_t{777} &&
+                                             after[3].attachTo == Duration_t{1234},
+                                std::format(
+                                    "#120 ({}): and the boundaries that were there before - B1 -> A2, A2 -> B2 - are left alone ({})", how, attachText(after)));
+                        }
+                        if (made)
+                        {
+                            mixes.removeMix(pairMix.mixId);
+                        }
+                    };
+                    if (analysed)
+                    {
+                        removeX("by position",
+                            [&mixes](MixId mixId, const std::vector<MixTrack> &)
+                            {
+                                return mixes.removeTrackFromMixAtOrder(mixId, 1);
+                            });
+                        removeX("by track id",
+                            [&mixes, trackOther](MixId mixId, const std::vector<MixTrack> &)
+                            {
+                                return mixes.removeTrackFromMix(mixId, trackOther);
+                            });
+                        removeX("as the mix view removes rows",
+                            [&mixes](MixId mixId, const std::vector<MixTrack> &rows)
+                            {
+                                return rows.size() == 5 && mixes.removeTracksFromMixAtOrders(mixId, {rows[1]});
+                            });
+                    }
+
+                    // A recalculated row whose write changes nothing - here a trigger that ignores the update of the
+                    // row now at position 1, B1, after A1's write went through - fails the removal, and the whole
+                    // removal is rolled back: the mix is as it was.
+                    if (analysed)
+                    {
+                        MixInfo ignoredMix{};
+                        ignoredMix.name = "SelfTest Ignored Rewrite Mix";
+                        std::vector<MixTrack> ignoredRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2), row(trackA, 3), row(trackB, 4)};
+                        const bool made = mixes.createOrUpdateMix(ignoredMix, ignoredRows) && ignoredMix.mixId > 0;
+                        const auto before = mixes.getMixTracks(ignoredMix.mixId);
+                        const bool armed = made && side.execute(std::format("CREATE TRIGGER selftest_ignore_rewrite BEFORE UPDATE OF mix_data ON MixTracks "
+                                                                            "WHEN OLD.mix_id = {} AND OLD.order_in_mix = 1 BEGIN SELECT RAISE(IGNORE); END;",
+                                                       ignoredMix.mixId));
+                        const bool removed = armed && mixes.removeTrackFromMixAtOrder(ignoredMix.mixId, 1);
+                        std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_ignore_rewrite;");
+                        const auto after = mixes.getMixTracks(ignoredMix.mixId);
+                        const auto sameRows = [](const std::vector<MixTrack> &left, const std::vector<MixTrack> &right)
+                        {
+                            return left.size() == right.size() && std::ranges::equal(left,
+                                                                      right,
+                                                                      [](const MixTrack &l, const MixTrack &r)
+                                                                      {
+                                                                          return l.trackId == r.trackId && l.orderInMix == r.orderInMix &&
+                                                                                 l.attachFrom == r.attachFrom && l.attachTo == r.attachTo;
+                                                                      });
+                        };
+                        report.check(armed && !removed && before.size() == 5 && sameRows(after, before),
+                            std::format("#120: a recalculated row whose write changes nothing fails the removal, and the mix is as it was "
+                                        "(armed={}, removed={}, {} rows: {})",
+                                armed,
+                                removed,
+                                after.size(),
+                                attachText(after)));
+                        if (made)
+                        {
+                            mixes.removeMix(ignoredMix.mixId);
+                        }
+                    }
+
+                    // #109: a damaged mix with two A rows at position 0, then C, then B. Removing C makes the second
+                    // A row and B neighbours; only that A row may change, not both rows at its position.
+                    if (analysed)
+                    {
+                        MixInfo damagedMix{};
+                        damagedMix.name = "SelfTest Shared Position Mix";
+                        std::vector<MixTrack> damagedRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2)};
+                        const bool made = mixes.createOrUpdateMix(damagedMix, damagedRows) && damagedMix.mixId > 0;
+                        const bool duplicated = made && side.execute(std::format("INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) "
+                                                                                 "SELECT mix_id, track_id, order_in_mix, mix_data FROM MixTracks "
+                                                                                 "WHERE mix_id = {} AND order_in_mix = 0",
+                                                            damagedMix.mixId));
+                        const bool removed = duplicated && mixes.removeTrackFromMixAtOrder(damagedMix.mixId, 1);
+                        const auto after = mixes.getMixTracks(damagedMix.mixId);
+                        report.check(removed && after.size() == 3,
+                            std::format("#109: C could be removed from a mix holding two A rows at position 0 ({} rows left)", after.size()));
+                        if (after.size() == 3)
+                        {
+                            report.check(
+                                after[0].attachTo == Duration_t{1234} && after[1].attachTo != Duration_t{1234} && after[2].attachFrom != Duration_t{777},
+                                std::format("#109: only the A row next to B is recalculated, not every row at its position ({})", attachText(after)));
+                        }
+                        if (made)
+                        {
+                            mixes.removeMix(damagedMix.mixId);
+                        }
+                    }
+
+                    config::theSettings.mixEditingSettings.useSmartAutomix.set(smartBefore);
+                    if (backedUp)
+                    {
+                        const bool restored = side.execute("UPDATE Tracks SET intro_end = b.intro_end, outro_start = b.outro_start, "
+                                                           "beat_locations_json = b.beat_locations_json FROM selftest_energy_backup AS b "
+                                                           "WHERE Tracks.track_id = b.track_id") &&
+                                              side.execute("DROP TABLE selftest_energy_backup");
+                        report.check(restored, "#120: the two tracks' energy columns were put back");
+                    }
+                }
+                else
+                {
+                    report.check(false, std::format("#120: three fixture tracks for the recalculation checks ({})", currentIds.size()));
                 }
             }
 

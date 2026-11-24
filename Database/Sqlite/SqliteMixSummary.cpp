@@ -83,10 +83,12 @@ namespace jucyaudio
             }
         } // namespace
 
-        DbResult readMixTracksChecked(SqliteDatabase &db, MixId mixId, std::vector<MixTrack> &tracksOut)
+        DbResult readMixTracksChecked(SqliteDatabase &db, MixId mixId, std::vector<MixTrack> &tracksOut, std::vector<int64_t> *rowIdsOut)
         {
-            SqliteStatement stmt{db,
-                std::format("SELECT {} FROM MixTracks WHERE mix_id=? ORDER BY order_in_mix ASC", mixTrackColumnsForDecoding)};
+            // rowid last, after the columns the decoder reads by position, and as the tie-break: a damaged mix can
+            // hold two rows at one position, and two reads must list them the same way round.
+            SqliteStatement stmt{
+                db, std::format("SELECT {}, rowid FROM MixTracks WHERE mix_id=? ORDER BY order_in_mix ASC, rowid ASC", mixTrackColumnsForDecoding)};
             if (!stmt.isValid() || !stmt.addParam(mixId))
             {
                 return DbResult::failure(DbResultStatus::ErrorDB, std::format("could not query the rows of mix {}: {}", mixId, db.getLastError()));
@@ -96,8 +98,10 @@ namespace jucyaudio
             // would leave a caller holding a prefix of the mix when a later row fails to decode, and a
             // prefix is indistinguishable from a shorter mix - which the next save would make true.
             std::vector<MixTrack> tracks;
+            std::vector<int64_t> rowIds;
             while (stmt.getNextResult())
             {
+                rowIds.push_back(stmt.getInt64(stmt.getNumberOfColumns() - 1));
                 MixTrack track{};
                 std::string decodeError;
                 if (!mixTrackFromStatement(stmt, track, &decodeError))
@@ -115,6 +119,10 @@ namespace jucyaudio
             }
 
             tracksOut = std::move(tracks);
+            if (rowIdsOut != nullptr)
+            {
+                *rowIdsOut = std::move(rowIds);
+            }
             return DbResult::success();
         }
 

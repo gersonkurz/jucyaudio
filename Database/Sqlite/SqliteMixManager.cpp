@@ -135,12 +135,15 @@ namespace
     /// recalculate. An empty vector is a legitimate answer for an empty mix, so a failed read must
     /// not look like one: "no old tracks" makes the comparison conclude nothing changed and skip
     /// the recalculation entirely, on a mix that was then modified anyway.
-    DbResult loadMixTracksForMix(database::SqliteDatabase &db, MixId mixId, std::vector<MixTrack> &tracksOut)
+    DbResult loadMixTracksForMix(database::SqliteDatabase &db, MixId mixId, std::vector<MixTrack> &tracksOut, std::vector<int64_t> &rowIdsOut)
     {
-        return database::readMixTracksChecked(db, mixId, tracksOut);
+        return database::readMixTracksChecked(db, mixId, tracksOut, &rowIdsOut);
     }
 
-    bool recalculateNewAdjacenciesAfterTrackRemoval(database::SqliteDatabase &db, MixId mixId, const std::vector<MixTrack> &oldTracks)
+    /// @param oldRowIds The rowid of each of @p oldTracks, read with them. Rows keep their rowid through the
+    ///        removal's renumbering, which is what lets a remaining row be found where it was.
+    bool recalculateNewAdjacenciesAfterTrackRemoval(
+        database::SqliteDatabase &db, MixId mixId, const std::vector<MixTrack> &oldTracks, const std::vector<int64_t> &oldRowIds)
     {
         using namespace jucyaudio::database::background_tasks;
 
@@ -150,7 +153,8 @@ namespace
         }
 
         std::vector<MixTrack> newTracks;
-        if (const auto read = loadMixTracksForMix(db, mixId, newTracks); !read.isOk())
+        std::vector<int64_t> newRowIds;
+        if (const auto read = loadMixTracksForMix(db, mixId, newTracks, newRowIds); !read.isOk())
         {
             // Not "nothing to do". Returning true here would let the caller commit a mix whose
             // transitions were never recalculated, with nothing to say so.
@@ -163,24 +167,25 @@ namespace
             return true;
         }
 
-        // Count old adjacency pairs (supports duplicate track IDs in a mix)
-        std::map<std::pair<TrackId, TrackId>, int> oldAdjacencyCounts;
-        for (size_t i = 0; i + 1 < oldTracks.size(); ++i)
+        // A boundary is new when its two rows were not next to each other before the removal - found by row, not
+        // by track ids. Matching pairs of track ids let a new A -> B boundary take the place of an old A -> B
+        // elsewhere in a mix that repeats the pair, and the wrong one was recalculated (#120).
+        std::unordered_map<int64_t, size_t> oldIndexOfRow;
+        for (size_t i = 0; i < oldRowIds.size(); ++i)
         {
-            ++oldAdjacencyCounts[{oldTracks[i].trackId, oldTracks[i + 1].trackId}];
+            oldIndexOfRow.emplace(oldRowIds[i], i);
         }
-
-        // Identify adjacency boundaries that are new after removal.
+        const auto oldIndexOf = [&oldIndexOfRow](int64_t rowId) -> std::optional<size_t>
+        {
+            const auto it = oldIndexOfRow.find(rowId);
+            return it == oldIndexOfRow.end() ? std::nullopt : std::optional<size_t>{it->second};
+        };
         std::vector<size_t> newBoundaryIndices;
         for (size_t i = 0; i + 1 < newTracks.size(); ++i)
         {
-            const auto key = std::pair<TrackId, TrackId>{newTracks[i].trackId, newTracks[i + 1].trackId};
-            const auto it = oldAdjacencyCounts.find(key);
-            if (it != oldAdjacencyCounts.end() && it->second > 0)
-            {
-                --it->second;
-            }
-            else
+            const auto before = oldIndexOf(newRowIds[i]);
+            const auto after = oldIndexOf(newRowIds[i + 1]);
+            if (!before || !after || *after != *before + 1)
             {
                 newBoundaryIndices.push_back(i);
             }
@@ -302,7 +307,9 @@ namespace
             return true;
         }
 
-        SqliteStatement updateStmt{db, "UPDATE MixTracks SET mix_data=? WHERE mix_id=? AND order_in_mix=?;"};
+        // By rowid: a damaged mix can hold two rows at one position, and writing by position gave both the settings
+        // of the one that was recalculated (#109).
+        SqliteStatement updateStmt{db, "UPDATE MixTracks SET mix_data=? WHERE mix_id=? AND rowid=?;"};
         for (const auto trackIndex : changedTrackIndices)
         {
             const auto &track = newTracks[trackIndex];
@@ -310,8 +317,8 @@ namespace
 
             updateStmt.addParam(mixDataJson.dump());
             updateStmt.addParam(mixId);
-            updateStmt.addParam(track.orderInMix);
-            if (!updateStmt.execute())
+            updateStmt.addParam(newRowIds[trackIndex]);
+            if (!updateStmt.execute() || db.getChangesCount() != 1)
             {
                 spdlog::error("Failed to persist recalculated transition data for mix {}, order {}", mixId, track.orderInMix);
                 return false;
@@ -1384,7 +1391,8 @@ WHERE m.export_folder IS NULL
                 // Read before anything is touched, and a failure stops the operation. Continuing
                 // with an empty "before" would skip the transition recalculation and commit anyway.
                 std::vector<MixTrack> oldTracks;
-                if (const auto read = loadMixTracksForMix(m_db, mixId, oldTracks); !read.isOk())
+                std::vector<int64_t> oldRowIds;
+                if (const auto read = loadMixTracksForMix(m_db, mixId, oldTracks, oldRowIds); !read.isOk())
                 {
                     spdlog::error("Refusing to change mix {}: {}", mixId, read.errorMessage);
                     return transaction.rollback();
@@ -1440,7 +1448,7 @@ WHERE m.export_folder IS NULL
                     spdlog::info("Re-enumerated orderInMix after deleting {} tracks", deletedOrders.size());
                 }
 
-                if (!recalculateNewAdjacenciesAfterTrackRemoval(m_db, mixId, oldTracks))
+                if (!recalculateNewAdjacenciesAfterTrackRemoval(m_db, mixId, oldTracks, oldRowIds))
                 {
                     spdlog::error("Failed to recalculate transitions after batch track deletion");
                     return transaction.rollback();
@@ -1542,7 +1550,8 @@ WHERE m.export_folder IS NULL
                 // Read before anything is touched, and a failure stops the operation. Continuing
                 // with an empty "before" would skip the transition recalculation and commit anyway.
                 std::vector<MixTrack> oldTracks;
-                if (const auto read = loadMixTracksForMix(m_db, mixId, oldTracks); !read.isOk())
+                std::vector<int64_t> oldRowIds;
+                if (const auto read = loadMixTracksForMix(m_db, mixId, oldTracks, oldRowIds); !read.isOk())
                 {
                     spdlog::error("Refusing to change mix {}: {}", mixId, read.errorMessage);
                     return transaction.rollback();
@@ -1593,7 +1602,7 @@ WHERE m.export_folder IS NULL
                     spdlog::info("Re-enumerated orderInMix for tracks after position {}", deletedTrackOrder);
                 }
 
-                if (!recalculateNewAdjacenciesAfterTrackRemoval(m_db, mixId, oldTracks))
+                if (!recalculateNewAdjacenciesAfterTrackRemoval(m_db, mixId, oldTracks, oldRowIds))
                 {
                     spdlog::error("Failed to recalculate transitions after track deletion");
                     return transaction.rollback();
@@ -1624,7 +1633,8 @@ WHERE m.export_folder IS NULL
                 // Read before anything is touched, and a failure stops the operation. Continuing
                 // with an empty "before" would skip the transition recalculation and commit anyway.
                 std::vector<MixTrack> oldTracks;
-                if (const auto read = loadMixTracksForMix(m_db, mixId, oldTracks); !read.isOk())
+                std::vector<int64_t> oldRowIds;
+                if (const auto read = loadMixTracksForMix(m_db, mixId, oldTracks, oldRowIds); !read.isOk())
                 {
                     spdlog::error("Refusing to change mix {}: {}", mixId, read.errorMessage);
                     return transaction.rollback();
@@ -1669,7 +1679,7 @@ WHERE m.export_folder IS NULL
                     return transaction.rollback();
                 }
 
-                if (!recalculateNewAdjacenciesAfterTrackRemoval(m_db, mixId, oldTracks))
+                if (!recalculateNewAdjacenciesAfterTrackRemoval(m_db, mixId, oldTracks, oldRowIds))
                 {
                     spdlog::error("Failed to recalculate transitions after track deletion");
                     return transaction.rollback();
