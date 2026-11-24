@@ -987,6 +987,8 @@ namespace jucyaudio
                 spdlog::info("Closing SQLite database: {}", pathToString(m_databaseFilePath));
             }
             m_db.close();
+            // The tag cache describes the database just closed; the next connect may open another (#133).
+            m_tagManager.invalidateCache();
             m_databaseFilePath.clear(); // Clear path only if close was
                                         // intentional by this class
         }
@@ -1283,11 +1285,6 @@ namespace jucyaudio
 
         std::filesystem::path SqliteTrackDatabase::reconstructFullPath(FolderId folderId) const
         {
-            if (folderId == m_lastKnownFolderId)
-            {
-                return m_lastKnownFolderPath;
-            }
-
             auto folderOpt = m_folderDatabase.getFolderById(folderId);
             if (!folderOpt)
             {

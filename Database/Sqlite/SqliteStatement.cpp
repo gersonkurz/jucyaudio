@@ -62,7 +62,6 @@ namespace jucyaudio
                 m_param_index = 1;
                 m_done = false;
                 m_failed = false;
-                m_copy_of_string_args.clear();
             }
         }
 
@@ -150,14 +149,17 @@ namespace jucyaudio
 
         bool SqliteStatement::addParam(std::string_view text)
         {
-            //spdlog::debug("addParam text \"{}\" at {}", text, m_param_index);
-            m_copy_of_string_args.emplace_back(std::string{text});
-            const auto &item{m_copy_of_string_args.back()};
-
-            const int rc = sqlite3_bind_text(m_statement, m_param_index++, item.c_str(), (int)item.length(), nullptr);
+            // SQLITE_TRANSIENT: SQLite copies the text before this returns, so the caller's buffer need not outlive the
+            // call. It replaces a std::list<std::string> that kept a copy of every argument alive for the statement's
+            // lifetime, a node and a string per parameter (#133).
+            // A default-constructed view has no data pointer, and SQLite binds a null pointer as NULL where the empty
+            // string it stands for is ''. bind_text64 takes the full size_t length; one SQLite cannot hold fails with
+            // SQLITE_TOOBIG instead of being narrowed to an int.
+            const char *data = text.data() != nullptr ? text.data() : "";
+            const int rc = sqlite3_bind_text64(m_statement, m_param_index++, data, text.size(), SQLITE_TRANSIENT, SQLITE_UTF8);
             if (rc)
             {
-                return m_db.formatError(__LINE__, rc, "sqlite3_bind_text({}) failed", item);
+                return m_db.formatError(__LINE__, rc, "sqlite3_bind_text({}) failed", text);
             }
             return true;
         }
@@ -226,7 +228,11 @@ namespace jucyaudio
             }
             auto p = reinterpret_cast<const char *>(sqlite3_column_text(m_statement, index));
             if (p)
-                return std::string{p};
+            {
+                // The length SQLite already knows, read after sqlite3_column_text as its documentation requires, rather
+                // than strlen: no second pass over the text, and a NUL inside the value no longer cuts it short (#133).
+                return std::string{p, static_cast<size_t>(sqlite3_column_bytes(m_statement, index))};
+            }
 
             return {};
         }

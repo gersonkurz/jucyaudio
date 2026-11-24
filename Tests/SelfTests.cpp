@@ -4254,6 +4254,154 @@ namespace jucyaudio
                 }
             }
 
+            // --- 8a2. Tags compare without case, as Tags.name does; text binds and reads back whole (#133). ---
+            //
+            // The tag cache was keyed by the exact name while the column is COLLATE NOCASE: asking for "rock" after "Rock"
+            // missed the cache, found Rock's row, and then cached "rock" as that tag's name. And SqliteStatement read text
+            // with strlen, which stops at a NUL the value contains.
+            {
+                auto &tags = db.getTagManager();
+                const auto created = tags.getOrCreateTagId("SelfTest Case Tag");
+                const auto otherCase = tags.getOrCreateTagId("selftest CASE tag");
+                const auto lookedUp = tags.getOrCreateTagId("SELFTEST case TAG", false);
+                const auto name = created ? tags.getTagNameById(*created) : std::nullopt;
+                report.check(created && otherCase == created && lookedUp == created && name == "SelfTest Case Tag",
+                    std::format("#133: a tag is found under any case and keeps the name it was stored with (ids {}, {}, {}; name '{}')",
+                        created.value_or(-1),
+                        otherCase.value_or(-1),
+                        lookedUp.value_or(-1),
+                        name.value_or("(none)")));
+
+                SqliteDatabase memory;
+                bool roundTrip = false;
+                size_t readBack = 0;
+                int64_t stored = -1;
+                const bool memoryOpen = memory.open(":memory:");
+                if (memoryOpen && memory.execute("CREATE TABLE T (x TEXT);"))
+                {
+                    const std::string_view withNul{"before\0after", 12};
+                    {
+                        SqliteStatement insert{memory, "INSERT INTO T (x) VALUES (?);"};
+                        roundTrip = insert.addParam(withNul) && insert.execute();
+                    }
+                    SqliteStatement select{memory, "SELECT x, length(CAST(x AS BLOB)) FROM T;"};
+                    if (roundTrip && select.getNextResult())
+                    {
+                        const auto text = select.getText(0);
+                        readBack = text.size();
+                        stored = select.getInt64(1);
+                        roundTrip = text == withNul;
+                    }
+                }
+                report.check(roundTrip && stored == 12,
+                    std::format("#133: text with a NUL in it is bound and read back whole ({} bytes stored, {} read)", stored, readBack));
+
+                // An empty view binds the empty string, not NULL: a default-constructed string_view has no data pointer.
+                bool emptyBound = false;
+                std::string emptyType;
+                if (memoryOpen && memory.execute("CREATE TABLE E (x TEXT NOT NULL);"))
+                {
+                    {
+                        SqliteStatement insert{memory, "INSERT INTO E (x) VALUES (?);"};
+                        emptyBound = insert.addParam(std::string_view{}) && insert.execute();
+                    }
+                    SqliteStatement select{memory, "SELECT typeof(x), length(x) FROM E;"};
+                    if (emptyBound && select.getNextResult())
+                    {
+                        emptyType = select.getText(0);
+                        emptyBound = select.getInt64(1) == 0;
+                    }
+                }
+                report.check(emptyBound && emptyType == "text",
+                    std::format("#133: an empty string_view binds as empty text, accepted by a NOT NULL column (type '{}')", emptyType));
+
+                // The tag cache on its own connection, with the library's Tags definition.
+                const auto freshTagDatabase = [](SqliteDatabase &tagDb) -> bool
+                {
+                    return tagDb.open(":memory:") && tagDb.execute("CREATE TABLE Tags (tag_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);");
+                };
+
+                // A table without tags is read once, not on every lookup.
+                {
+                    SqliteDatabase tagDb;
+                    const bool opened = freshTagDatabase(tagDb);
+                    SqliteTagManager manager{tagDb};
+                    // Only on an open connection: the trace helper hands the raw handle to sqlite3_trace_v2.
+                    int statements = -1;
+                    if (opened)
+                    {
+                        statements = SqliteDatabaseTestAccess::statementsRunBy(tagDb,
+                            [&manager]()
+                            {
+                                std::ignore = manager.getOrCreateTagId("first", false);
+                                std::ignore = manager.getOrCreateTagId("second", false);
+                                std::ignore = manager.getTagNameById(1);
+                            });
+                    }
+                    report.check(
+                        opened && statements == 1, std::format("#133: an empty tag table is read once for three lookups ({} statement(s))", statements));
+                }
+
+                // A read that fails leaves the cache unbuilt, so a later lookup reads again and finds the tag.
+                {
+                    SqliteDatabase tagDb;
+                    const bool opened = freshTagDatabase(tagDb);
+                    SqliteTagManager manager{tagDb};
+                    const bool movedAway = opened && tagDb.execute("ALTER TABLE Tags RENAME TO TagsAside;");
+                    const auto duringFailure = movedAway ? manager.getOrCreateTagId("Rock", false) : std::nullopt;
+                    const bool restored = movedAway && tagDb.execute("ALTER TABLE TagsAside RENAME TO Tags;") &&
+                                          tagDb.execute("INSERT INTO Tags (tag_id, name) VALUES (7, 'Rock');");
+                    const auto afterwards = restored ? manager.getOrCreateTagId("rock", false) : std::nullopt;
+                    report.check(restored && !duringFailure && afterwards == TagId{7},
+                        std::format("#133: a failed read of the tags is tried again, and then finds them (found {})", afterwards.value_or(-1)));
+                }
+
+                // Names with a NUL in them are equal exactly as NOCASE says: the text before the NUL without case, and
+                // the same total length.
+                {
+                    SqliteDatabase tagDb;
+                    bool stored = freshTagDatabase(tagDb);
+                    if (stored)
+                    {
+                        SqliteStatement insert{tagDb, "INSERT INTO Tags (tag_id, name) VALUES (9, ?);"};
+                        stored = insert.addParam(std::string_view{"Rock\0A", 6}) && insert.execute();
+                    }
+                    SqliteTagManager manager{tagDb};
+                    const auto sameToSqlite = stored ? manager.getOrCreateTagId(std::string{"rock\0b", 6}, false) : std::nullopt;
+                    const auto longer = stored ? manager.getOrCreateTagId(std::string{"rock\0bc", 7}, false) : std::nullopt;
+                    report.check(stored && sameToSqlite == TagId{9} && !longer,
+                        std::format("#133: a name with a NUL matches as SQLite's NOCASE matches it (same length: {}, longer: {})",
+                            sameToSqlite.value_or(-1),
+                            longer.value_or(-1)));
+                }
+
+                // The library's tag cache does not outlive its connection: a cache built on a database without tags must
+                // not answer for the next database the same object opens. The lookup on the first one builds the cache
+                // (getAllTags would not: it reads the table directly until the cache is built).
+                {
+                    const auto tagless = selfTestRoot / "tags-reopen-without.db";
+                    const auto tagged = selfTestRoot / "tags-reopen-with.db";
+                    std::error_code removeError;
+                    std::filesystem::remove(tagless, removeError);
+                    std::filesystem::remove(tagged, removeError);
+                    bool prepared = false;
+                    {
+                        SqliteTrackDatabase seed;
+                        prepared = seed.connect(tagged).isOk() && seed.getTagManager().getOrCreateTagId("SelfTest Reopen Tag").has_value();
+                    }
+                    SqliteTrackDatabase library;
+                    const bool first = library.connect(tagless).isOk() && !library.getTagManager().getOrCreateTagId("selftest reopen tag", false).has_value();
+                    library.close();
+                    const bool second = library.connect(tagged).isOk();
+                    const auto found = second ? library.getTagManager().getOrCreateTagId("selftest reopen tag", false) : std::nullopt;
+                    report.check(prepared && first && second && found.has_value(),
+                        std::format("#133: after reconnecting to another database, its tags are found (prepared={}, first empty={}, found={})",
+                            prepared,
+                            first,
+                            found.has_value()));
+                }
+            }
+
             // --- 8b. A BPM result keeps the energy analysis a track already has (#93). ---
             //
             // updateTrackBpm set intro_end and outro_start to NULL on every track it wrote, to clear

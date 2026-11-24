@@ -169,8 +169,6 @@ namespace jucyaudio
             std::string setLastError(std::string message) const;
             std::string lastError() const;
 
-            mutable FolderId m_lastKnownFolderId{-1};            // Cache for last known folder ID
-            mutable std::filesystem::path m_lastKnownFolderPath; // Cache for last known folder path
 
             // Schema versioning helpers
             int getDBSchemaVersion() const;
