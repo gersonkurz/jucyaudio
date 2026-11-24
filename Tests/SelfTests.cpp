@@ -10485,6 +10485,32 @@ namespace jucyaudio
             // file while load() looked under the parent section: a configured column layout never came back.
             // A scratch file, so the app's own config is not involved.
             {
+                // #166: a TOML integer that does not fit an int32_t is refused, not narrowed. The target keeps
+                // the value it had, which for a setting is its default.
+                {
+                    const auto rangeFile = pathToString(selfTestRoot / "int-range.toml");
+                    {
+                        std::ofstream out{rangeFile, std::ios::trunc};
+                        out << "[Range]\nTooLarge = 4294967296\nTooSmall = -2147483649\nFits = -2147483648\n";
+                    }
+                    config::TomlBackend backend{rangeFile};
+                    int32_t tooLarge = 5;
+                    int32_t tooSmall = 5;
+                    int32_t fits = 5;
+                    const bool loadedTooLarge = backend.load("Range/TooLarge", tooLarge);
+                    const bool loadedTooSmall = backend.load("Range/TooSmall", tooSmall);
+                    const bool loadedFits = backend.load("Range/Fits", fits);
+                    report.check(!loadedTooLarge && tooLarge == 5 && !loadedTooSmall && tooSmall == 5 && loadedFits && fits == INT32_MIN,
+                        std::format("#166: integers outside int32_t are refused and leave the value alone; the smallest int32_t loads "
+                                    "(too large: {}/{}, too small: {}/{}, fits: {}/{})",
+                            loadedTooLarge,
+                            tooLarge,
+                            loadedTooSmall,
+                            tooSmall,
+                            loadedFits,
+                            fits));
+                }
+
                 const auto columnsFile = pathToString(selfTestRoot / "columns-roundtrip.toml");
                 {
                     // What every config file written before #80 holds: the defaults, at the top level.
