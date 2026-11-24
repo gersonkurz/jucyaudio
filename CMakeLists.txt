@@ -437,7 +437,6 @@ target_sources(jucyaudio PRIVATE
     
     # Utils files
     Utils/AssortedUtils.cpp
-    Utils/StringWriter.cpp
     Utils/UiUtils.cpp
     Utils/LoggingUtils.cpp
     Utils/FilterParser.cpp

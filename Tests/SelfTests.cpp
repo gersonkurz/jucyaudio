@@ -10501,6 +10501,15 @@ namespace jucyaudio
                         filled = full.append('x') && filled;
                     }
                     const auto fullText = full.asString();
+                    // #174: a writer at exactly that size moves and copies whole; the old moves asserted on it.
+                    StringWriter moved{std::move(full)};
+                    StringWriter copied{moved};
+                    StringWriter assigned;
+                    assigned = std::move(copied);
+                    report.check(moved.asString() == fullText && assigned.asString() == fullText,
+                        std::format("#174: a 1024-byte writer survives a move, a copy and a move assignment ({} and {} bytes)",
+                            moved.asString().size(),
+                            assigned.asString().size()));
                     report.check(appended && withNulText == withNulContent && filled && fullText == std::string(1024, 'x'),
                         std::format("#112: asString returns every written character (NUL kept: {}, full buffer: {} of 1024)",
                             withNulText.size() == withNulContent.size(),
@@ -13967,6 +13976,33 @@ namespace jucyaudio
                 const std::vector<std::string> remaining{"good.wav", "lowrate.mp3", "padded.mp3"};
                 report.check(membersOf(analyzed.id) == remaining, "Remove takes the unreadable tracks out of the analyzed set, and keeps the policy skip");
                 report.check(membersOf(other.id) == all, "and leaves every membership of the other working set alone");
+
+                // Finalizing a mix takes its tracks out of the working set it was built from. The DELETE that does it
+                // lists the track ids in SQL text built with StringWriter (#174/#175 rewrote StringWriter). Two of the
+                // six go into a mix built from one set; afterwards that set holds the other four, and a second set
+                // holding all six is untouched.
+                WorkingSetInfo source{}, bystander{};
+                const bool setsCreated = wsManager.createWorkingSetFromTrackInfos(tracks, "BpmSkip finalize source", source) &&
+                    wsManager.createWorkingSetFromTrackInfos(tracks, "BpmSkip finalize bystander", bystander);
+                MixInfo finalized{};
+                finalized.name = "BpmSkip finalized mix";
+                finalized.source_ws_id = source.id;
+                std::vector<MixTrack> mixTracks(2);
+                mixTracks[0].trackId = idOf["good.wav"];
+                mixTracks[0].orderInMix = 0;
+                mixTracks[1].trackId = idOf["padded.mp3"];
+                mixTracks[1].orderInMix = 1;
+                const bool mixCreated = setsCreated && theTrackLibrary.getMixManager().createOrUpdateMix(finalized, mixTracks) && finalized.mixId > 0;
+                const bool finalizedOk = mixCreated && theTrackLibrary.getMixManager().finalizeMix(finalized.mixId);
+                const std::vector<std::string> afterFinalize{"bogus.mp3", "lowrate.mp3", "missing.wav", "noise.wav"};
+                const auto sourceMembers = membersOf(source.id);
+                report.check(finalizedOk && sourceMembers == afterFinalize && membersOf(bystander.id) == all,
+                    std::format("finalizing a mix removes exactly its tracks from its source working set and no other "
+                                "(sets={}, mix={}, finalized={}, source keeps {} of 6)",
+                        setsCreated,
+                        mixCreated,
+                        finalizedOk,
+                        sourceMembers.size()));
             }
 
             const auto summary = background_tasks::summarizeSkippedTracks(skipped);
