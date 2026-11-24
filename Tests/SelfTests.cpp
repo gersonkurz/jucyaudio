@@ -4211,9 +4211,44 @@ namespace jucyaudio
                     const auto retriedTags = fresh.trackId > 0 ? db.getTrackTags(fresh.trackId) : std::vector<TagId>{};
                     report.check(retried.isOk() && fresh.trackId > 0 && rowsNamed() == 1 && retriedTags.size() == 2,
                         std::format("#171: and the same object saves once the tags can be written (id {}, {} tag(s))", fresh.trackId, retriedTags.size()));
+                    // #125: deleting a track from the library takes its working-set and mix rows with it, through the
+                    // foreign keys' ON DELETE CASCADE, and the mix's stored summary follows. The new track is put in a
+                    // working set and in a mix with one other track, then deleted.
                     if (fresh.trackId > 0)
                     {
-                        std::ignore = db.deleteTracksFromLibrary({fresh.trackId});
+                        WorkingSetInfo holding{};
+                        const bool inSet =
+                            theTrackLibrary.getWorkingSetManager().createWorkingSetFromTrackInfos({fresh}, "SelfTest #125 set", holding) && holding.id > 0;
+                        MixInfo mix{};
+                        mix.name = "SelfTest #125 mix";
+                        std::vector<MixTrack> mixTracks(2);
+                        mixTracks[0].trackId = track->trackId;
+                        mixTracks[0].orderInMix = 0;
+                        mixTracks[1].trackId = fresh.trackId;
+                        mixTracks[1].orderInMix = 1;
+                        const bool inMix = theTrackLibrary.getMixManager().createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
+                        const auto rowsFor = [&side](std::string_view table, TrackId trackId)
+                        {
+                            SqliteStatement count{side, std::format("SELECT COUNT(*) FROM {} WHERE track_id = {};", table, trackId)};
+                            return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                        };
+                        const bool staged = inSet && inMix && rowsFor("WorkingSetTracks", fresh.trackId) == 1 && rowsFor("MixTracks", fresh.trackId) == 1;
+
+                        const auto deleted = db.deleteTracksFromLibrary({fresh.trackId});
+                        const auto setRows = rowsFor("WorkingSetTracks", fresh.trackId);
+                        const auto mixRows = rowsFor("MixTracks", fresh.trackId);
+                        const auto mixAfter = theTrackLibrary.getMixManager().getMix(mix.mixId);
+                        report.check(staged && deleted.isOk() && rowsNamed() == 0 && setRows == 0 && mixRows == 0 && mixAfter.numberOfTracks == 1,
+                            std::format("#125: deleting a track removes its working-set and mix rows and the mix counts what is left "
+                                        "(staged={}, deleted={}, track rows={}, set rows={}, mix rows={}, mix tracks={})",
+                                staged,
+                                deleted.isOk(),
+                                rowsNamed(),
+                                setRows,
+                                mixRows,
+                                mixAfter.numberOfTracks));
+                        theTrackLibrary.getMixManager().removeMix(mix.mixId);
+                        theTrackLibrary.getWorkingSetManager().removeWorkingSet(holding.id);
                     }
                 }
             }

@@ -70,15 +70,6 @@ namespace jucyaudio
             std::vector<TrackId> getTrackIds(const TrackQueryArgs &args) const override;
             int getTotalTrackCount(const TrackQueryArgs &baseFilters) const override;
             bool getAggregateStats(const TrackQueryArgs &args, AggregateStats &outStats) const override;
-            int getTotalTrackCount() const // Without filters, but with cache
-            {
-                if (!m_cachedTotalTrackCountValid)
-                {
-                    m_cachedTotalTrackCount = getTotalTrackCount(TrackQueryArgs{});
-                    m_cachedTotalTrackCountValid = true;
-                }
-                return m_cachedTotalTrackCount;
-            }
 
             DbResult updateTrackRating(TrackId trackId, int rating) override;
             DbResult updateTrackLikedStatus(TrackId trackId, int likedStatus) override;
@@ -177,9 +168,6 @@ namespace jucyaudio
             ///         the result then reported the wrong failure, or none (#159).
             std::string setLastError(std::string message) const;
             std::string lastError() const;
-
-            mutable int m_cachedTotalTrackCount{0}; // Cache for total track count
-            mutable bool m_cachedTotalTrackCountValid{false}; // Flag to check if cache is valid
 
             mutable FolderId m_lastKnownFolderId{-1};            // Cache for last known folder ID
             mutable std::filesystem::path m_lastKnownFolderPath; // Cache for last known folder path

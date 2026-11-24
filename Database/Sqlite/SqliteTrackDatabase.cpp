@@ -851,9 +851,7 @@ namespace jucyaudio
               m_reverbPresetManager{m_db},
               m_masterPluginChainManager{m_db},
               m_databaseFilePath{},
-              m_lastErrorMessage{},
-              m_cachedTotalTrackCount{0},
-              m_cachedTotalTrackCountValid{false}
+              m_lastErrorMessage{}
 
         {
             spdlog::debug("SqliteTrackDatabase created.");
@@ -3959,7 +3957,6 @@ CREATE TABLE MixUndoHistory (
                     spdlog::debug("Inserted track ID: {}, Path: {}", savedId, pathToString(trackInfo.reconstructFullPath()));
                     success = true;
                 }
-                m_cachedTotalTrackCount = 0;
             }
             else
             { // UPDATE
@@ -4502,94 +4499,16 @@ CREATE TABLE MixUndoHistory (
             }
             else
             {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin the transaction to delete tracks.");
             }
         }
 
         DbResult SqliteTrackDatabase::deleteTracksFromLibrary(const std::vector<TrackId> &trackIds)
         {
-            if (trackIds.empty())
-            {
-                return DbResult::success();
-            }
-
-            // One transaction, for the same reason as removeTracks above: a read that decides what to write.
-            if (SqliteTransaction transaction{m_db})
-            {
-                // Which mixes are about to change, captured before the rows go. MixTracks.track_id
-                // cascades, so once the tracks are deleted there is nothing left to say which mixes
-                // were affected - and their stored length would go on describing tracks they no longer
-                // contain. Deleting a track is a mix mutation, even though nothing here mentions mixes.
-                std::vector<MixId> affectedMixes;
-                if (!findMixesContainingTracks(m_db, trackIds, affectedMixes).isOk())
-                {
-                    transaction.rollback();
-                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to find the mixes affected by the deletion.");
-                }
-
-                // Step 1: Delete from MixTracks table
-                SqliteStatement stmtMixTracks{m_db, "DELETE FROM MixTracks WHERE track_id = ?"};
-                for (const auto &trackId : trackIds)
-                {
-                    stmtMixTracks.addParam(trackId);
-                    if (!stmtMixTracks.execute())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to delete track {} from MixTracks", trackId));
-                    }
-                    stmtMixTracks.reset();
-                }
-
-                // Step 2: Delete from WorkingSetTracks table
-                SqliteStatement stmtWorkingSetTracks{m_db, "DELETE FROM WorkingSetTracks WHERE track_id = ?"};
-                for (const auto &trackId : trackIds)
-                {
-                    stmtWorkingSetTracks.addParam(trackId);
-                    if (!stmtWorkingSetTracks.execute())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to delete track {} from WorkingSetTracks", trackId));
-                    }
-                    stmtWorkingSetTracks.reset();
-                }
-
-                // Step 3: Delete from Tracks table
-                SqliteStatement stmtTracks{m_db, "DELETE FROM Tracks WHERE track_id = ?"};
-                for (const auto &trackId : trackIds)
-                {
-                    stmtTracks.addParam(trackId);
-                    if (!stmtTracks.execute())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to delete track {} from Tracks", trackId));
-                    }
-                    stmtTracks.reset();
-                }
-
-                for (const auto mixId : affectedMixes)
-                {
-                    if (!refreshMixSummary(m_db, transaction, mixId).isOk())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to refresh the summary of mix {} after deletion.", mixId));
-                    }
-                }
-
-                if (!transaction.commit())
-                {
-                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit deleteTracksFromLibrary transaction.");
-                }
-
-                // Invalidate cached track count
-                m_cachedTotalTrackCountValid = false;
-
-                spdlog::info("[SqliteTrackDatabase] Deleted {} track(s) from library (Tracks, MixTracks, WorkingSetTracks)", trackIds.size());
-                return DbResult::success();
-            }
-            else
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin deleteTracksFromLibrary transaction.");
-            }
+            // The same deletion as removeTracks. This one deleted the tracks' WorkingSetTracks and MixTracks rows by
+            // hand first, which the ON DELETE CASCADE on both tables already does: foreign keys are switched on for
+            // every connection in connect(), which fails if they cannot be (#125).
+            return removeTracks(trackIds);
         }
 
         // GetTracks and GetTotalTrackCount need more complex SQL building based
@@ -4612,8 +4531,6 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for getTracks.");
             }
             setLastError({});
-            m_cachedTotalTrackCountValid = false;
-
             SqliteStatement stmt{m_db};
             SqliteStatementConstruction stmtConstruction{stmt};
             if (!stmtConstruction.createSelectStatement(args))
