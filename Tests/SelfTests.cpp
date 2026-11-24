@@ -75,6 +75,7 @@
 #include <UI/Visualizer/ProjectMComponent.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/LoggingUtils.h>
+#include <Utils/StringWriter.h>
 
 #include <nlohmann/json.hpp>
 
@@ -10485,6 +10486,27 @@ namespace jucyaudio
             // file while load() looked under the parent section: a configured column layout never came back.
             // A scratch file, so the app's own config is not involved.
             {
+                // #112: asString copies by length. It no longer appends a NUL to find the end, which on a full buffer
+                // needed an allocation that could fail. By length, a NUL written into the content is kept, and a
+                // buffer filled to the last byte of its built-in storage comes back whole.
+                {
+                    const std::string_view withNulContent{"before\0after", 12};
+                    StringWriter withNul;
+                    const bool appended = withNul.append(withNulContent);
+                    const auto withNulText = withNul.asString();
+                    StringWriter full;
+                    bool filled = true;
+                    for (int i = 0; i < 1024; ++i)
+                    {
+                        filled = full.append('x') && filled;
+                    }
+                    const auto fullText = full.asString();
+                    report.check(appended && withNulText == withNulContent && filled && fullText == std::string(1024, 'x'),
+                        std::format("#112: asString returns every written character (NUL kept: {}, full buffer: {} of 1024)",
+                            withNulText.size() == withNulContent.size(),
+                            fullText.size()));
+                }
+
                 // #166: a TOML integer that does not fit an int32_t is refused, not narrowed. The target keeps
                 // the value it had, which for a setting is its default.
                 {

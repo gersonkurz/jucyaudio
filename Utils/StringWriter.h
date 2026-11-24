@@ -137,16 +137,13 @@ namespace jucyaudio
         /**
          * @brief Converts the current content to a std::string
          * @return String containing all written characters
-         * @note This operation temporarily appends a null terminator
          * @note The returned string is a copy, so it's safe to use after StringWriter destruction
-         * @warning This method modifies internal state temporarily (mutable operation)
          */
         std::string asString() const
         {
-            // this is needed to ensure that the string is zero-terminated
-            const_cast<StringWriter *>(this)->append('\0');
-            --m_write_position;
-            return m_dynamic_buffer ? m_dynamic_buffer : m_builtin_buffer;
+            // By length, not by terminator: appending a NUL could fail to grow the buffer, and the copy would then
+            // read past it (#112).
+            return {m_dynamic_buffer ? m_dynamic_buffer : m_builtin_buffer, m_write_position};
         }
 
         /**
