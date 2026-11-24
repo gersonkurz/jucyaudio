@@ -14055,6 +14055,55 @@ namespace jucyaudio
                     report.check(!unallocatedSucceeded && message.find("Task failed") != std::string::npos,
                         std::format("#160: when a worker start throws std::bad_alloc, the run reports the failure instead of terminating ('{}')", message));
                 }
+
+                // #168: the progress callback is called by the coordinator while the workers run. One that throws took
+                // the coordinator out of runInternal with the workers still joinable. One worker and a clock that
+                // moves 600 ms per pass, so a report is due on every pass; the callback throws on the first in-loop
+                // report ("Processed ..."), made before the workers are joined. The run must end through run()'s report,
+                // not std::terminate.
+                const auto throwingProgress = stageTracks("throwing-progress", 5);
+                report.check(throwingProgress > 0, "#168: tracks were staged for a run whose progress report throws");
+                if (throwingProgress > 0)
+                {
+                    TrackQueryArgs args{};
+                    args.folderIds = {throwingProgress};
+                    args.usePaging = false;
+                    auto *task = new background_tasks::BpmAnalysisTask{trackDb.getTracks(args)};
+                    background_tasks::BpmAnalysisTaskTestAccess::setWorkerCount(*task, 1);
+                    const auto start = std::chrono::steady_clock::now();
+                    auto passes = std::make_shared<int>(0);
+                    background_tasks::BpmAnalysisTaskTestAccess::setClock(*task,
+                        [start, passes]()
+                        {
+                            return start + std::chrono::milliseconds{600} * (*passes)++;
+                        });
+                    std::atomic<bool> cancel{false};
+                    bool succeeded = true;
+                    std::string message;
+                    int reportsWhileRunning = 0;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run(
+                        [&reportsWhileRunning](int, const std::string &status)
+                        {
+                            // The coordinator's in-loop report, made while the workers are joinable, by its text: at any
+                            // percentage, because a fast worker can be done before the first one is due (100%).
+                            if (status.starts_with("Processed ") && reportsWhileRunning++ == 0)
+                            {
+                                throw std::runtime_error{"selftest progress report fails"};
+                            }
+                        },
+                        [&succeeded, &message](bool success, const std::string &text)
+                        {
+                            succeeded = success;
+                            message = text;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                    report.check(reportsWhileRunning >= 1 && !succeeded && message.find("selftest progress report fails") != std::string::npos,
+                        std::format("#168: a progress report that throws while workers run ends the run with a reported failure ({} report(s), '{}')",
+                            reportsWhileRunning,
+                            message));
+                }
             }
 
             // --- The v34 rung puts every bad_format mark back to unknown, and nothing else ---
