@@ -1,6 +1,5 @@
 #pragma once
 
-#include <Database/BackgroundService.h>
 #include <Database/Includes/LibraryRootInfo.h> // Corrected include
 #include <Database/TrackLibrary.h>
 #include <juce_graphics/juce_graphics.h>
@@ -35,10 +34,6 @@ namespace jucyaudio
 
             void run(database::ProgressCallback progressCb, database::CompletionCallback completionCb, std::atomic<bool> &shouldCancel) override
             {
-                if (!database::theBackgroundTaskService.pause())
-                {
-                    spdlog::warn("LibraryScanTask: Background service did not pause in time, proceeding anyway");
-                }
                 try
                 {
                     // Two answers, because a scan has two ways of not covering a root and they are
@@ -110,7 +105,6 @@ namespace jucyaudio
                 {
                     spdlog::error("ScanRootsTask: Exception during scan: {}", e.what());
                 }
-                database::theBackgroundTaskService.resume();
 
                 if (m_onComplete)
                 {

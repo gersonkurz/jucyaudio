@@ -1,6 +1,4 @@
 #include <Config/toml_backend.h>
-#include <Database/BackgroundService.h>
-#include <Database/BackgroundTasks/BpmAnalysis.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
 #include <Database/Includes/MixInfo.h>
 #include <Database/Nodes/AlbumsNode.h>
@@ -745,16 +743,6 @@ namespace jucyaudio
             setup.useDefaultOutputChannels = true;  // Follow default output device
             deviceManager.setAudioDeviceSetup(setup, true);
             #endif
-
-            // Setup the background service
-            theBackgroundTaskService.start();
-
-            // Create and register our new BPM analysis task.
-            // Note: the service will retain() the task, so we can release our initial reference.
-            /* auto *bpmTask = new background_tasks::BpmAnalysis{};
-            theBackgroundTaskService.registerTask(bpmTask);
-            bpmTask->release(REFCOUNT_DEBUG_ARGS);
-            */
         }
 
         MainComponent::~MainComponent()
@@ -766,8 +754,6 @@ namespace jucyaudio
             deviceManager.removeChangeListener(this);
 
             shutdownAudio();
-            
-            theBackgroundTaskService.stop();
 #if JUCE_MAC
             juce::MenuBarModel::setMacMainMenu(nullptr);
 #endif
@@ -4181,11 +4167,6 @@ namespace jucyaudio
 
                     void run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool> &shouldCancel) override
                     {
-                        if (!theBackgroundTaskService.pause())
-                        {
-                            spdlog::warn("DatabaseMaintenanceTask: Background service did not pause in time, proceeding anyway");
-                        }
-
                         // Step 1: Backup if requested
                         if (m_doBackup)
                         {
@@ -4202,7 +4183,6 @@ namespace jucyaudio
                             if (shouldCancel)
                             {
                                 completionCb(false, "Database maintenance cancelled.");
-                                theBackgroundTaskService.resume();
                                 return;
                             }
                         }
@@ -4236,8 +4216,6 @@ namespace jucyaudio
                         {
                             completionCb(true, "Database backup completed successfully.");
                         }
-
-                        theBackgroundTaskService.resume();
                     }
 
                 private:
@@ -4266,13 +4244,6 @@ namespace jucyaudio
 
                 void run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool>& /*shouldCancel*/) override
                 {
-                    if (!theBackgroundTaskService.pause())
-                    {
-                        spdlog::error("RestoreDatabaseTask: Background service did not pause in time, aborting restore");
-                        completionCb(false, "Could not pause background tasks. Please try again.");
-                        return;
-                    }
-
                     progressCb(10, "Closing database...");
                     spdlog::info("Restoring database from backup: {}", m_backupPath.string());
 
@@ -4308,8 +4279,6 @@ namespace jucyaudio
                         spdlog::error("Database restore failed: {}", e.what());
                         completionCb(false, std::string("Restore failed: ") + e.what());
                     }
-
-                    theBackgroundTaskService.resume();
                 }
 
             private:

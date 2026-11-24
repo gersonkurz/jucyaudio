@@ -92,10 +92,6 @@ namespace jucyaudio
 
             IFolderDatabase &getFolderDatabase() const override;
 
-            // Finds one track that has no BPM data and returns its info.
-            // Returns std::nullopt if no such tracks are found.
-            std::optional<TrackInfo> getNextTrackForBpmAnalysis() const override;
-
             DbResult updateTrackBpm(TrackId trackId, const AudioMetadata& am) override;
             DbResult updateTrackBpm(const std::vector<std::pair<TrackId, AudioMetadata>>& results) override;
 

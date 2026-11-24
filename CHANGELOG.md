@@ -65,6 +65,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, path and name comparisons that ignore case and Unicode form answer plain-ASCII text directly instead of asking the operating system, about six times faster for such names, which most paths are; scans and folder sorting call this for every entry. Dates in the track list are formatted without building a stream per cell (#89)
 - Windows release builds link with `/OPT:REF /OPT:ICF`, which `/DEBUG` had switched off; the x64 executable shrinks from 27.9 MB to 14.2 MB. SQLite is compiled with `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_USE_ALLOCA`, so its allocations no longer take a global mutex for statistics nothing reads (#99)
 
+### Removed
+- The always-on background service and its BPM analysis task. No task had been registered with it since `02e67c1`, so it only woke every five seconds to find nothing to do; BPM analysis runs when started from the menu, as before (#91)
+
 ### Fixed
 - Fix shuffle and repeat mode persistence by saving to TOML backend
 - Fix virtual dispatch bug in VirtualFolderNode causing off-by-one errors

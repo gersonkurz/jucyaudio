@@ -1,4 +1,3 @@
-#include <Database/BackgroundService.h>
 #include <Database/BackgroundTasks/AudioAnalysis.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
@@ -166,10 +165,6 @@ namespace jucyaudio
 
             void BpmAnalysisTask::run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool> &shouldCancel)
             {
-                if (!theBackgroundTaskService.pause())
-                {
-                    spdlog::warn("BpmAnalysisTask: Background service did not pause in time, proceeding anyway");
-                }
                 try
                 {
                     runInternal(progressCb, completionCb, shouldCancel);
@@ -179,7 +174,6 @@ namespace jucyaudio
                     spdlog::error("BpmAnalysisTask: Exception during analysis: {}", e.what());
                     completionCb(false, std::format("Task failed: {}", e.what()));
                 }
-                theBackgroundTaskService.resume();
             }
 
             inline bool shouldProcess(const TrackInfo& trackInfo)

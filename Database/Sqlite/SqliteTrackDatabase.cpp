@@ -4101,48 +4101,6 @@ CREATE TABLE MixUndoHistory (
             return std::nullopt;
         }
 
-        std::optional<TrackInfo> SqliteTrackDatabase::getNextTrackForBpmAnalysis() const
-        {
-            if (!isOpen())
-            {
-                return std::nullopt;
-            }
-            m_lastErrorMessage.clear(); // mutable m_lastErrorMessage
-
-            // Un-analyzed means bpm IS NULL. Only analysis writes bpm, and it writes 0 for a file that
-            // decoded with no beat to find; picking those again analyzed them forever, so the
-            // background analyzer marked them bad format to stop (#78).
-            //
-            // --- PRIORITY 1: Un-analyzed tracks that are part of ANY mix project ---
-            //
-            // Unaliased, so the one qualified column list works here as well as in the unjoined query
-            // below. The alias was only ever a shorthand.
-            const auto sql_priority1 = std::format(R"SQL(
-                SELECT {} FROM Tracks
-                JOIN MixTracks ON Tracks.track_id = MixTracks.track_id
-                WHERE Tracks.bpm IS NULL
-                AND Tracks.status != 'bad_format'
-                LIMIT 1;
-            )SQL",
-                trackColumnsForDecoding);
-
-            SqliteStatement stmt1{m_db, sql_priority1};
-            if (stmt1.getNextResult())
-            {
-                return trackInfoFromStatement(stmt1); // Found a high-priority track
-            }
-
-            // --- PRIORITY 2: Any other un-analyzed track ---
-            const auto sql_priority2 =
-                std::format("SELECT {} FROM Tracks WHERE bpm IS NULL AND status != 'bad_format' LIMIT 1;", trackColumnsForDecoding);
-            SqliteStatement stmt2{m_db, sql_priority2};
-            if (stmt2.getNextResult())
-            {
-                return trackInfoFromStatement(stmt2); // Found a regular-priority track
-            }
-            return std::nullopt;
-        }
-
         // --- Generic single field update helper ---
         template <typename T>
         DbResult SqliteTrackDatabase::updateSingleTrackField(

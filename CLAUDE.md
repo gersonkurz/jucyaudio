@@ -154,9 +154,9 @@ Nodes implement a command pattern where the node itself decides behavior for UI 
 - Export: `MixExporter` dispatches to format-specific implementations (`ExportMixToMp3`, `ExportMixToWav`, `ExportMixToM3U`)
 - Audio thread safety: use lock-free primitives or `AtomicSharedPtr` for parameters accessed by the audio thread
 
-### Background Services
+### Background Tasks
 
-`Database/BackgroundService.*` coordinates async tasks in `Database/BackgroundTasks/`: BPM analysis, energy analysis, waveform loading, MP3 quick check, transition calculation.
+`Database/BackgroundTasks/` holds the long-running work - BPM analysis, energy analysis, waveform loading, missing-file checks - as `ILongRunningTask`s that run when the user (or a mix build) starts them, plus the helpers they share (MP3 quick check, energy analyzer, transition calculator). There is no always-on background service: the one that existed had no task registered since `02e67c1` and was removed (#91).
 
 ### UI Layer
 

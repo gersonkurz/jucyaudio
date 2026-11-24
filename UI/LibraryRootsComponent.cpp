@@ -1,4 +1,3 @@
-#include <Database/BackgroundService.h>
 #include <Database/DatabaseBackupManager.h>
 #include <Database/TrackLibrary.h>
 #include <UI/Settings.h>

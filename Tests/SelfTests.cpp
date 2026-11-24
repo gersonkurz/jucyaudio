@@ -26,7 +26,6 @@
 #include <Audio/MixPlaybackEngine.h>
 #include <Audio/MixRecoveryM3U.h>
 #include <Config/toml_backend.h>
-#include <Database/BackgroundTasks/BpmAnalysis.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
 #include <Database/DatabaseBackupManager.h>
@@ -4796,118 +4795,6 @@ namespace jucyaudio
 
                 report.check(database::calculateMixTrackStarts({}).empty(), "an empty mix has no positions");
                 report.check(database::calculateMixDuration(std::vector<MixTrack>{}, lengthOf) == ms(0), "and no length");
-            }
-
-            // --- The BPM picker reads a whole track row, and reads it by position ---
-            //
-            // getNextTrackForBpmAnalysis is the one such read nothing else here exercises, and it is
-            // the one where a mistake is worst: BpmAnalysis writes the result back keyed by the
-            // track_id this decodes, so a column list out of step with trackInfoFromStatement would
-            // file one track's BPM against another track's id. Both of its queries are covered, because
-            // they are written differently - the first joins MixTracks and so has to qualify every
-            // column, the second does not.
-            //
-            // What each field is compared against is read back out of the database by name, in a
-            // separate query, which is the comparison that matters: not "did it return a track" but
-            // "did this value land in the field SQL says it belongs to".
-            //
-            // Four fields rather than all twenty-eight, chosen for where they sit in the row - folder_id
-            // and filename near the front, title in the middle, status last. A list that is wrong by one
-            // shifts everything after the mistake, so a sample spread across the row catches it wherever
-            // it is, while comparing every field would only say the same thing at more length.
-            {
-                auto &tracks = theTrackLibrary.getTrackDatabase();
-
-                SqliteDatabase probe;
-                if (!probe.open(pathToString(databasePath)))
-                {
-                    report.check(false, "a probe connection could be opened for the BPM picker check");
-                }
-                else
-                {
-                    const auto scalar = [&probe](const std::string &sql)
-                    {
-                        SqliteStatement stmt{probe, sql};
-                        return (stmt.isValid() && stmt.getNextResult()) ? stmt.getText(0) : std::string{"<query failed>"};
-                    };
-
-                    // Nothing left to analyse, so the picker has to come back empty. Without this the
-                    // checks below would pass on a picker that simply returned the first track it saw.
-                    report.check(probe.execute("UPDATE Tracks SET bpm = 120;"), "every scratch track could be marked as analysed");
-                    report.check(!tracks.getNextTrackForBpmAnalysis().has_value(), "with every track analysed the BPM picker offers nothing");
-
-                    // Priority 1: a track that is in a mix. This is the joined query.
-                    const auto inMixId = scalar("SELECT t.track_id FROM Tracks t JOIN MixTracks m ON t.track_id = m.track_id "
-                                                "ORDER BY t.track_id LIMIT 1");
-                    report.check(inMixId != "<query failed>" && inMixId != "",
-                        std::format("the scratch library has a track in a mix to offer the picker (id '{}')", inMixId));
-
-                    if (inMixId != "<query failed>" && !inMixId.empty())
-                    {
-                        report.check(probe.execute(std::format("UPDATE Tracks SET bpm = NULL WHERE track_id = {};", inMixId)),
-                            "that track could be marked as un-analysed");
-
-                        const auto offered = tracks.getNextTrackForBpmAnalysis();
-                        report.check(offered.has_value() && std::to_string(offered->trackId) == inMixId,
-                            std::format("the picker offers the un-analysed track that is in a mix (offered '{}', expected '{}')",
-                                offered.has_value() ? std::to_string(offered->trackId) : std::string{"nothing"},
-                                inMixId));
-
-                        if (offered.has_value())
-                        {
-                            // Three fields from three different places in the row - near the front, the
-                            // middle and the end - because a list that is wrong by one shifts some
-                            // fields and not others.
-                            report.check(offered->filename == scalar(std::format("SELECT filename FROM Tracks WHERE track_id = {};", inMixId)),
-                                "the filename it decoded is the one that row holds");
-                            report.check(offered->title == scalar(std::format("SELECT title FROM Tracks WHERE track_id = {};", inMixId)),
-                                "and so is the title");
-                            report.check(std::to_string(offered->folderId) ==
-                                    scalar(std::format("SELECT folder_id FROM Tracks WHERE track_id = {};", inMixId)),
-                                "and the folder it points at");
-                            // The last column, and the one that would catch a list too long or too
-                            // short. Compared against what the row holds through the same mapping the
-                            // decoder uses, rather than against a pair of acceptable values - "either
-                            // of two" would have passed on a status that decoded from the wrong column.
-                            const auto statusText = scalar(std::format("SELECT status FROM Tracks WHERE track_id = {};", inMixId));
-                            const auto expectedStatus = (statusText == "ok") ? TrackStatus::Ok
-                                : (statusText == "bad_format")               ? TrackStatus::BadFormat
-                                                                             : TrackStatus::Unknown;
-                            report.check(offered->status == expectedStatus,
-                                std::format("the status column decoded into the status field (got {}, row says '{}')",
-                                    static_cast<int>(offered->status),
-                                    statusText));
-                        }
-
-                        // Priority 2: nothing in a mix needs analysing, but something outside one does.
-                        report.check(probe.execute(std::format("UPDATE Tracks SET bpm = 120 WHERE track_id = {};", inMixId)),
-                            "the mixed track could be marked as analysed again");
-
-                        const auto outsideId = scalar("SELECT track_id FROM Tracks WHERE track_id NOT IN (SELECT track_id FROM MixTracks) "
-                                                      "ORDER BY track_id LIMIT 1");
-                        report.check(outsideId != "<query failed>" && !outsideId.empty(),
-                            std::format("the scratch library has a track outside every mix (id '{}')", outsideId));
-
-                        if (outsideId != "<query failed>" && !outsideId.empty())
-                        {
-                            report.check(probe.execute(std::format("UPDATE Tracks SET bpm = NULL WHERE track_id = {};", outsideId)),
-                                "that track could be marked as un-analysed");
-
-                            const auto second = tracks.getNextTrackForBpmAnalysis();
-                            report.check(second.has_value() && std::to_string(second->trackId) == outsideId,
-                                std::format("the picker falls through to a track in no mix (offered '{}', expected '{}')",
-                                    second.has_value() ? std::to_string(second->trackId) : std::string{"nothing"},
-                                    outsideId));
-                            if (second.has_value())
-                            {
-                                report.check(second->filename == scalar(std::format("SELECT filename FROM Tracks WHERE track_id = {};", outsideId)),
-                                    "with the filename that row holds");
-                                report.check(second->title == scalar(std::format("SELECT title FROM Tracks WHERE track_id = {};", outsideId)),
-                                    "and its title");
-                            }
-                        }
-                    }
-                }
             }
 
             // --- The Albums view adds up its albums with one query, not one per album and two per track (#86) ---
@@ -12953,8 +12840,8 @@ namespace jucyaudio
             report.check(summary == "4 skipped: 1 file missing, 1 skipped by the MP3 size/bitrate rule, 2 no decoder could open it.",
                 std::format("the summary counts each reason (said: '{}')", summary));
 
-            // What is marked: a track that could not be read is bad_format, which the background analyzer
-            // leaves alone; a policy skip is not, and an analyzed track is ok (#77).
+            // What is marked: a track that could not be read is bad_format; a policy skip is not, and an
+            // analyzed track is ok (#77).
             SqliteDatabase check;
             if (check.open(pathToString(databasePath)))
             {
@@ -13023,73 +12910,6 @@ namespace jucyaudio
                 report.check(writeBytes(truncatedPath, fullHeader.substr(0, 7)), "#79: a truncated ID3 file could be written");
                 const auto info = background_tasks::Mp3QuickCheck::checkMp3File(truncatedPath);
                 report.check(info.has_value() && !info->isValid, "#79: checkMp3File leaves a file with a truncated ID3 header to the decoder");
-            }
-
-            // --- #78: the background analyzer records a beatless track as analyzed, and finishes ---
-            //
-            // Run the way the background service runs it, one analyzeNextTrack per step, until it says
-            // there is nothing left. Every track of the self test library it has not analyzed goes through
-            // it; this suite runs last, so marking theirs changes nothing a later check reads.
-            // - bg-silent.wav decodes and has no beat: BPM 0, ok;
-            // - bg-garbage.wav cannot be decoded: bad format;
-            // - bg-earlier.wav has BPM 0 and status unknown, what the manual analyzer left before #77 (the
-            //   DARK AMBIENT case): already analyzed, so not touched;
-            // - good.wav, analyzed above to BPM 0 and ok, is not picked again. With the old selection it
-            //   was, on every step, and the queue never emptied.
-            {
-                SqliteDatabase direct;
-                const bool seeded = writeSilentWav(workRoot / "bg-silent.wav", 44100) && writeSilentWav(workRoot / "bg-earlier.wav", 44100) &&
-                    writeBytes(workRoot / "bg-garbage.wav", garbage) && direct.open(pathToString(databasePath)) &&
-                    direct.execute(std::format("INSERT INTO Tracks (folder_id, filename, bpm, status) VALUES ({0}, 'bg-silent.wav', NULL, 'unknown'), "
-                                               "({0}, 'bg-garbage.wav', NULL, 'unknown'), ({0}, 'bg-earlier.wav', 0, 'unknown');",
-                        folderId));
-                report.check(seeded, std::format("#78: the background fixtures could be written ({})", direct.getLastError()));
-
-                // good.wav in a mix as well, so the mix-track query (priority 1) is the one that would pick it again.
-                MixInfo bgMix{};
-                bgMix.name = "SelfTest #78 Mix";
-                MixTrack inMix{};
-                inMix.trackId = idOf["good.wav"];
-                std::vector<MixTrack> bgMixTracks{inMix};
-                report.check(theTrackLibrary.getMixManager().createOrUpdateMix(bgMix, bgMixTracks) && bgMix.mixId > 0,
-                    "#78: the BPM-0 track could be put in a mix");
-
-                const auto countWhere = [&direct](const std::string &condition)
-                {
-                    SqliteStatement stmt{direct, std::format("SELECT COUNT(*) FROM Tracks WHERE {};", condition)};
-                    return stmt.getNextResult() ? stmt.getInt64(0) : int64_t{-1};
-                };
-                const auto rowOf = [&direct, folderId](const std::string &filename)
-                {
-                    SqliteStatement stmt{direct, "SELECT bpm, status FROM Tracks WHERE folder_id = ? AND filename = ?;"};
-                    stmt.addParam(folderId);
-                    stmt.addParam(filename);
-                    if (!stmt.getNextResult())
-                    {
-                        return std::string{"<none>"};
-                    }
-                    return std::format("{}/{}", stmt.isNull(0) ? std::string{"NULL"} : std::to_string(stmt.getInt64(0)), stmt.getText(1));
-                };
-
-                // Each unanalyzed track takes one step; a few more allow for nothing. A track picked twice
-                // would run past this, which is the failure being checked.
-                const auto bound = countWhere("bpm IS NULL AND status != 'bad_format'") + 5;
-                juce::AudioFormatManager formats;
-                formats.registerBasicFormats();
-                int64_t steps{0};
-                while (steps <= bound && background_tasks::analyzeNextTrack(formats))
-                {
-                    ++steps;
-                }
-                report.check(steps <= bound, std::format("#78: the background analyzer finished, in {} steps (at most {})", steps, bound));
-                report.check(rowOf("bg-silent.wav") == "0/ok", std::format("#78: a decodable track with no beat is stored as BPM 0 and ok ({})", rowOf("bg-silent.wav")));
-                report.check(rowOf("bg-garbage.wav") == "NULL/bad_format",
-                    std::format("#78: a track that cannot be decoded is marked bad format ({})", rowOf("bg-garbage.wav")));
-                report.check(rowOf("bg-earlier.wav") == "0/unknown",
-                    std::format("#78: a track already analyzed to BPM 0 is not picked again ({})", rowOf("bg-earlier.wav")));
-                report.check(rowOf("good.wav") == "0/ok",
-                    std::format("#78: nor is one the manual analysis stored as BPM 0, though it is in a mix ({})", rowOf("good.wav")));
-                theTrackLibrary.getMixManager().removeMix(bgMix.mixId);
             }
 
             // --- The v34 rung puts every bad_format mark back to unknown, and nothing else ---

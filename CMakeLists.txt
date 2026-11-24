@@ -451,16 +451,12 @@ target_sources(jucyaudio PRIVATE
     Database/TrackScanner.cpp
     Database/TrackLibrary.h
     Database/TrackScanner.h
-    Database/BackgroundService.cpp
-    Database/BackgroundService.h
     Database/DatabaseBackupManager.cpp
     Database/DatabaseBackupManager.h
     Database/UndoManager.cpp
     Database/UndoManager.h
     
     # Background Tasks
-    Database/BackgroundTasks/BpmAnalysis.cpp
-    Database/BackgroundTasks/BpmAnalysis.h
     Database/BackgroundTasks/BpmAnalysisTask.cpp
     Database/BackgroundTasks/BpmAnalysisTask.h
     Database/BackgroundTasks/Mp3QuickCheck.cpp
@@ -485,7 +481,6 @@ target_sources(jucyaudio PRIVATE
     Database/Includes/DataColumn.h
     Database/Includes/FolderInfo.h
     Database/Includes/IAlbumManager.h
-    Database/Includes/IBackgroundTask.h
     Database/Includes/IEQPresetManager.h
     Database/Includes/IReverbPresetManager.h
     Database/Includes/IFolderDatabase.h

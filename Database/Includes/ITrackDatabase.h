@@ -134,11 +134,6 @@ namespace jucyaudio
             // Update the status of a track (Unknown, Ok, BadFormat)
             virtual DbResult updateTrackStatus(TrackId trackId, TrackStatus status) = 0;
 
-            // Finds one track that has not been analyzed (bpm NULL; 0 means analyzed, no beat) and is
-            // not marked bad format, and returns its info.
-            // Returns std::nullopt if no such tracks are found.
-            virtual std::optional<TrackInfo> getNextTrackForBpmAnalysis() const = 0;
-
             // Performs a targeted update of only the BPM for a given track.
             virtual DbResult updateTrackBpm(TrackId trackId, const AudioMetadata& am) = 0;
 
