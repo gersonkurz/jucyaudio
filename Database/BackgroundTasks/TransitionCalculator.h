@@ -74,13 +74,13 @@ namespace jucyaudio::database::background_tasks
          * @param durationA Total duration of track A
          * @param energyB Energy analysis result for incoming track B
          * @param durationB Total duration of track B
-         * @return TransitionResult with optimal attach points and crossfade duration
+         * @param fallbackCrossfade The crossfade calculateFallback() is given when the energy data cannot place
+         *        the transition: it is missing, or A's outro marker is not inside the track - an analysis that no
+         *        longer describes the file, which a track shortened by a rescan has until it is analysed again.
+         * @return TransitionResult with optimal attach points and crossfade duration, or calculateFallback()'s.
          */
         static TransitionResult calculate(
-            const EnergyAnalysisResult& energyA,
-            Duration_t durationA,
-            const EnergyAnalysisResult& energyB,
-            Duration_t durationB);
+            const EnergyAnalysisResult &energyA, Duration_t durationA, const EnergyAnalysisResult &energyB, Duration_t durationB, Duration_t fallbackCrossfade);
 
         /**
          * @brief Calculate transition using fallback (fixed duration) when energy data unavailable.

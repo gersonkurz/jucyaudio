@@ -491,6 +491,15 @@ namespace jucyaudio
             }
         };
 
+        /// @brief The append step of the Create Mix dialog, which otherwise follows a choice made in its combo box.
+        struct CreateMixDialogTestAccess
+        {
+            static void finishAppendToMix(CreateMixDialogComponent &dialog, const database::MixInfo &targetMix)
+            {
+                dialog.finishAppendToMix(targetMix);
+            }
+        };
+
         /// @brief The toolbar's filter box and its clear button, for the #71 checks.
         struct DynamicToolbarTestAccess
         {
@@ -3940,6 +3949,114 @@ namespace jucyaudio
                             {
                                 return rows.size() == 5 && mixes.removeTracksFromMixAtOrders(mixId, {rows[1]});
                             });
+                    }
+
+                    // #178: A's analysis no longer matches the track - its outro marker lies past the end, as after a
+                    // rescan found the file shorter - and A's saved attachTo (3500 ms) lies past the end of the 2000 ms
+                    // file too. A removal that puts A next to B gives that boundary the fixed fallback, inside both
+                    // files; a new automix gives the pair the fallback with the crossfade it was asked for.
+                    if (analysed)
+                    {
+                        const bool stale = trackDb.updateTrackEnergyData(trackA, Duration_t{500}, Duration_t{86'400'000}, energyJson).isOk();
+                        const auto infoA = trackDb.getTrackById(trackA);
+                        const auto infoB = trackDb.getTrackById(trackB);
+                        const bool staged = stale && infoA && infoB;
+                        using background_tasks::TransitionCalculator;
+                        using background_tasks::TransitionResult;
+
+                        MixInfo staleMix{};
+                        staleMix.name = "SelfTest Stale Analysis Mix";
+                        std::vector<MixTrack> staleRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2)};
+                        staleRows[0].attachTo = Duration_t{3500};
+                        const bool made = staged && mixes.createOrUpdateMix(staleMix, staleRows) && staleMix.mixId > 0;
+                        const bool removed = made && mixes.removeTrackFromMixAtOrder(staleMix.mixId, 1);
+                        const auto after = mixes.getMixTracks(staleMix.mixId);
+                        const auto recalculated =
+                            staged ? TransitionCalculator::calculateFallback(infoA->duration, infoB->duration, Duration_t{5000}) : TransitionResult{};
+                        report.check(removed && after.size() == 2 && after[0].attachTo == recalculated.attachToA && after[0].attachTo < infoA->duration &&
+                                         after[1].attachFrom == recalculated.attachFromB,
+                            std::format("#178: a recalculation gives a boundary the fallback when A's analysis does not match the track ({}; expected A "
+                                        "to {} ms, B from {} ms)",
+                                attachText(after),
+                                recalculated.attachToA.count(),
+                                recalculated.attachFromB.count()));
+                        if (made)
+                        {
+                            mixes.removeMix(staleMix.mixId);
+                        }
+
+                        // 300 ms: below the quarter of a 2000 ms track that the fallback caps a crossfade at, so the
+                        // result shows whose crossfade was used.
+                        MixInfo autoMix{};
+                        autoMix.name = "SelfTest Stale Analysis Automix";
+                        std::vector<MixTrack> autoRows;
+                        const bool autoMade = staged && mixes.createAndSaveAutoMix({*infoA, *infoB}, autoMix, autoRows, WorkingSetId{0}, Duration_t{300});
+                        const auto expected =
+                            staged ? TransitionCalculator::calculateFallback(infoA->duration, infoB->duration, Duration_t{300}) : TransitionResult{};
+                        report.check(autoMade && autoRows.size() == 2 && expected.crossfadeDuration == Duration_t{300} &&
+                                         autoRows[0].attachTo == expected.attachToA && autoRows[1].attachFrom == expected.attachFromB,
+                            std::format("#178: a new automix gives that pair the fallback with its own crossfade ({}; expected A to {} ms, B from {} ms)",
+                                attachText(autoRows),
+                                expected.attachToA.count(),
+                                expected.attachFromB.count()));
+                        if (autoMix.mixId > 0)
+                        {
+                            mixes.removeMix(autoMix.mixId);
+                        }
+                        // The Create Mix dialog appending B to a mix that ends in A: the same fallback, applied to the row
+                        // already in the mix and saved. A's envelope is moved with its attach point and stays in the file.
+                        MixInfo appendMix{};
+                        appendMix.name = "SelfTest Stale Analysis Append";
+                        std::vector<MixTrack> appendRows(1);
+                        appendRows[0].trackId = trackA;
+                        appendRows[0].orderInMix = 0;
+                        appendRows[0].attachFrom = Duration_t{0};
+                        appendRows[0].attachTo = staged ? infoA->duration : Duration_t{0};
+                        appendRows[0].envelopePoints = {{Duration_t{0}, VOLUME_NORMALIZATION}, {appendRows[0].attachTo, VOLUME_NORMALIZATION}};
+                        const bool appendMade = staged && mixes.createOrUpdateMix(appendMix, appendRows) && appendMix.mixId > 0;
+                        int appendCalls = 0;
+                        bool appendSucceeded = false;
+                        if (appendMade)
+                        {
+                            jucyaudio::ui::CreateMixDialogComponent dialog{{*infoB},
+                                WorkingSetId{0},
+                                [&appendCalls, &appendSucceeded](bool success, const MixInfo &)
+                                {
+                                    ++appendCalls;
+                                    appendSucceeded = success;
+                                }};
+                            jucyaudio::ui::CreateMixDialogTestAccess::finishAppendToMix(dialog, appendMix);
+                        }
+                        const auto appended = mixes.getMixTracks(appendMix.mixId);
+                        const bool envelopeInFile = appended.size() == 2 && !appended[0].envelopePoints.empty() &&
+                                                    std::ranges::all_of(appended[0].envelopePoints,
+                                                        [&infoA](const EnvelopePoint &point)
+                                                        {
+                                                            return point.time >= Duration_t{0} && point.time <= infoA->duration;
+                                                        });
+                        std::string envelopeText;
+                        if (appended.size() == 2)
+                        {
+                            for (const auto &point : appended[0].envelopePoints)
+                            {
+                                envelopeText += std::format("{}{}@{}", envelopeText.empty() ? "" : " ", point.volume, point.time.count());
+                            }
+                        }
+                        report.check(appendCalls == 1 && appendSucceeded && appended.size() == 2 && appended[0].attachTo == recalculated.attachToA &&
+                                         appended[1].trackId == trackB && appended[1].attachFrom == recalculated.attachFromB && envelopeInFile,
+                            std::format("#178: the Create Mix dialog appends B with the fallback and saves it ({}; expected A to {} ms, B from {} ms; A's "
+                                        "envelope: {})",
+                                attachText(appended),
+                                recalculated.attachToA.count(),
+                                recalculated.attachFromB.count(),
+                                envelopeText));
+                        if (appendMix.mixId > 0)
+                        {
+                            mixes.removeMix(appendMix.mixId);
+                        }
+
+                        report.check(trackDb.updateTrackEnergyData(trackA, Duration_t{500}, Duration_t{1500}, energyJson).isOk(),
+                            "#178: A's analysis was put back for the checks below");
                     }
 
                     // A recalculated row whose write changes nothing - here a trigger that ignores the update of the
@@ -10766,7 +10883,7 @@ namespace jucyaudio
                     energyB.phraseBoundaries = {Duration_t{4000}};
                     energyB.introEnd = Duration_t{10000};
                     energyB.isValid = true;
-                    const auto transition = TransitionCalculator::calculate(energyA, Duration_t{30000}, energyB, Duration_t{20000});
+                    const auto transition = TransitionCalculator::calculate(energyA, Duration_t{30000}, energyB, Duration_t{20000}, Duration_t{2000});
                     report.check(transition.isValid && transition.attachToA == Duration_t{25000} && transition.attachFromB == Duration_t{4000} &&
                                      transition.score > 0.99f,
                         std::format("#141: the transition joins the two matching phrase points (A at {} ms, B at {} ms, score {:.2f})",
@@ -10774,17 +10891,40 @@ namespace jucyaudio
                             transition.attachFromB.count(),
                             transition.score));
 
-                    // An outro marker at the end of A (a track shortened by a rescan keeps its old marker): no point in A
-                    // to search. The result is what it was before #141 - no pair scored, A attached at its outro marker,
-                    // B at 0 - whether or not that is the right answer, which #178 tracks.
+                    // #178: an outro marker at the end of A (a track shortened by a rescan keeps its old marker) leaves no
+                    // point in A to search. The result is then the fixed fallback with the crossfade the caller gave -
+                    // 2 s here: the end of A over the start of B, score 0.5 - not an unscored pair with score -1.
                     auto endedA = energyA;
                     endedA.outroStart = Duration_t{30000};
-                    const auto noSearch = TransitionCalculator::calculate(endedA, Duration_t{30000}, energyB, Duration_t{20000});
-                    report.check(noSearch.isValid && noSearch.attachToA == Duration_t{30000} && noSearch.attachFromB == Duration_t{0} && noSearch.score < 0.0f,
-                        std::format("#141: with no point in A to search, the result is unchanged (A at {} ms, B at {} ms, score {:.2f})",
+                    const auto noSearch = TransitionCalculator::calculate(endedA, Duration_t{30000}, energyB, Duration_t{20000}, Duration_t{2000});
+                    report.check(noSearch.isValid && noSearch.attachToA == Duration_t{28000} && noSearch.attachFromB == Duration_t{2000} &&
+                                     noSearch.crossfadeDuration == Duration_t{2000} && noSearch.score == 0.5f,
+                        std::format("#178: with no point in A to search, the transition is the fallback with the caller's crossfade (A at {} ms, B at {} "
+                                    "ms, crossfade {} ms, score {:.2f})",
                             noSearch.attachToA.count(),
                             noSearch.attachFromB.count(),
+                            noSearch.crossfadeDuration.count(),
                             noSearch.score));
+
+                    // #178: a track B that starts at full energy has an intro of length 0. Its start is then the one
+                    // candidate: A is attached where its outro matches B's opening energy (25 s, 0.6 against 0.6, both on
+                    // a phrase boundary), not at its outro marker; the score is a real one and the crossfade the short
+                    // one a good match gets (3 s), not the long one the unscored placeholders gave.
+                    auto loudStartB = energyB;
+                    loudStartB.energyContour.assign(20, 0.6f);
+                    loudStartB.phraseBoundaries = {Duration_t{0}};
+                    loudStartB.introEnd = Duration_t{0};
+                    const auto loudStart = TransitionCalculator::calculate(energyA, Duration_t{30000}, loudStartB, Duration_t{20000}, Duration_t{2000});
+                    report.check(loudStart.isValid && loudStart.attachToA == Duration_t{25000} && loudStart.attachFromB == Duration_t{0} &&
+                                     loudStart.score > 0.99f && loudStart.score <= 1.0f && loudStart.energyDifference < 0.01f &&
+                                     loudStart.crossfadeDuration == Duration_t{3000},
+                        std::format("#178: a track that starts at full energy is joined at its start, where A's outro matches it (A at {} ms, B at {} "
+                                    "ms, score {:.2f}, energy difference {:.2f}, crossfade {} ms)",
+                            loudStart.attachToA.count(),
+                            loudStart.attachFromB.count(),
+                            loudStart.score,
+                            loudStart.energyDifference,
+                            loudStart.crossfadeDuration.count()));
                 }
 
                 // #166: a TOML integer that does not fit an int32_t is refused, not narrowed. The target keeps

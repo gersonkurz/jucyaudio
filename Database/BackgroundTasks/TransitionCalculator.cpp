@@ -112,10 +112,7 @@ namespace jucyaudio::database::background_tasks
     }
 
     TransitionResult TransitionCalculator::calculate(
-        const EnergyAnalysisResult& energyA,
-        Duration_t durationA,
-        const EnergyAnalysisResult& energyB,
-        Duration_t durationB)
+        const EnergyAnalysisResult &energyA, Duration_t durationA, const EnergyAnalysisResult &energyB, Duration_t durationB, Duration_t fallbackCrossfade)
     {
         TransitionResult result;
 
@@ -124,7 +121,7 @@ namespace jucyaudio::database::background_tasks
             energyA.energyContour.empty() || energyB.energyContour.empty())
         {
             spdlog::warn("TransitionCalculator: Invalid energy data, using fallback");
-            return calculateFallback(durationA, durationB, Duration_t{5000});
+            return calculateFallback(durationA, durationB, fallbackCrossfade);
         }
 
         // Define search regions
@@ -132,9 +129,20 @@ namespace jucyaudio::database::background_tasks
         const int64_t searchStartA = energyA.outroStart.count();
         const int64_t searchEndA = durationA.count();
 
-        // Track B: search in the intro region (from start to introEnd)
+        // No point in A to search: an outro marker at or past the end of the track, which is what a track shortened
+        // by a rescan is left with until it is analysed again. The analysis no longer describes the file, so nothing
+        // is placed from it: the fixed fallback, rather than an unscored pair reported as a transition (#178).
+        if (searchStartA >= searchEndA)
+        {
+            spdlog::warn("TransitionCalculator: outro marker ({} ms) is not inside track A ({} ms), using fallback", searchStartA, searchEndA);
+            return calculateFallback(durationA, durationB, fallbackCrossfade);
+        }
+
+        // Track B: search in the intro region (from start to introEnd). A track that starts at full energy has an
+        // intro of length 0; its start is then the one candidate, so that the point in A, the crossfade and the
+        // score still come from the two tracks' energy rather than from nothing having been scored (#178).
         const int64_t searchStartB = 0;
-        const int64_t searchEndB = energyB.introEnd.count();
+        const int64_t searchEndB = std::max<int64_t>(energyB.introEnd.count(), searchStartB + 1);
 
         // Search step: 1 second (matching energy contour resolution)
         constexpr int64_t SEARCH_STEP_MS = 1000;
@@ -146,9 +154,7 @@ namespace jucyaudio::database::background_tasks
         float bestAvgEnergy = 0.0f;
 
         // Track B's candidate points do not depend on the point in A, so their energy and phrase proximity are
-        // computed once here rather than once per point in A (#141). Same points, same order. Not at all when A has
-        // no point to pair them with - an outro marker at or past the end of a track shortened by a rescan - since
-        // the old nested loop did no work for B then either.
+        // computed once here rather than once per point in A (#141). Same points, same order.
         struct CandidateB
         {
             int64_t pointMs;
@@ -156,14 +162,11 @@ namespace jucyaudio::database::background_tasks
             bool nearPhrase;
         };
         std::vector<CandidateB> candidatesB;
-        if (searchStartA < searchEndA)
+        for (int64_t pointB = searchStartB; pointB < searchEndB; pointB += SEARCH_STEP_MS)
         {
-            for (int64_t pointB = searchStartB; pointB < searchEndB; pointB += SEARCH_STEP_MS)
-            {
-                const float energy = getEnergyAt(energyB.energyContour, pointB);
-                const bool nearPhrase = isNearPhraseBoundary(energyB.phraseBoundaries, pointB, PHRASE_SNAP_TOLERANCE_MS);
-                candidatesB.push_back({pointB, energy, nearPhrase});
-            }
+            const float energy = getEnergyAt(energyB.energyContour, pointB);
+            const bool nearPhrase = isNearPhraseBoundary(energyB.phraseBoundaries, pointB, PHRASE_SNAP_TOLERANCE_MS);
+            candidatesB.push_back({pointB, energy, nearPhrase});
         }
 
         // Search for best matching points

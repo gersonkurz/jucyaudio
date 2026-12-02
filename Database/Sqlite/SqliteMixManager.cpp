@@ -241,9 +241,10 @@ namespace
                 continue;
             }
 
-            const auto transition = TransitionCalculator::calculate(
-                *energyA, trackAInfoOpt->duration,
-                *energyB, trackBInfoOpt->duration);
+            // An analysis that no longer matches its track gets the fixed fallback, 5 s as a new automix defaults
+            // to (#178). That is not the missing-analysis case above: there the saved points are left alone, here
+            // they may lie past the end of a file that has become shorter.
+            const auto transition = TransitionCalculator::calculate(*energyA, trackAInfoOpt->duration, *energyB, trackBInfoOpt->duration, Duration_t{5000});
 
             const auto oldAttachToA = trackA.attachTo;
             const auto oldAttachFromB = trackB.attachFrom;
@@ -2120,13 +2121,14 @@ WHERE m.export_folder IS NULL
                 TransitionResult transition;
                 if (energyA.isValid && energyB.isValid)
                 {
-                    transition = TransitionCalculator::calculate(
-                        energyA, trackA.duration,
-                        energyB, trackB.duration);
+                    transition = TransitionCalculator::calculate(energyA, trackA.duration, energyB, trackB.duration, defaultCrossfadeDuration);
                     spdlog::info("Smart transition {}->{}: attachTo={}ms, attachFrom={}ms, crossfade={}ms, score={:.2f}",
-                                trackA.trackId, trackB.trackId,
-                                transition.attachToA.count(), transition.attachFromB.count(),
-                                transition.crossfadeDuration.count(), transition.score);
+                        trackA.trackId,
+                        trackB.trackId,
+                        transition.attachToA.count(),
+                        transition.attachFromB.count(),
+                        transition.crossfadeDuration.count(),
+                        transition.score);
                 }
                 else
                 {

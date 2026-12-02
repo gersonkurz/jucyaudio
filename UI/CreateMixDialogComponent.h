@@ -85,6 +85,8 @@ namespace jucyaudio
             // Store available mixes
             std::vector<database::MixInfo> m_availableMixes;
 
+            friend struct CreateMixDialogTestAccess;
+
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(CreateMixDialogComponent)
         };
 
