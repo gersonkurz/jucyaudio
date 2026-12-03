@@ -4160,6 +4160,80 @@ namespace jucyaudio
                         finishedWithOwnerAlive.load()));
             }
 
+            // --- 5e. A dialog whose worker thread cannot be started reports a failed task and leaks nothing (#198) ---
+            //
+            // std::thread throws when the system has no thread to give. That used to leave the dialog's
+            // constructor, which skipped the release of the dialog's reference and the one the caller does
+            // after launch().
+            {
+                struct CountingTask final : ILongRunningTask
+                {
+                    CountingTask(std::atomic<int> &ran, std::atomic<int> &destroyed)
+                        : ILongRunningTask{"SelfTest unstartable task", true},
+                          m_ran{ran},
+                          m_destroyed{destroyed}
+                    {
+                    }
+                    ~CountingTask() override
+                    {
+                        ++m_destroyed;
+                    }
+
+                    void run(ProgressCallback, CompletionCallback completionCb, std::atomic<bool> &) override
+                    {
+                        ++m_ran;
+                        completionCb(true, "done");
+                    }
+
+                    std::atomic<int> &m_ran;
+                    std::atomic<int> &m_destroyed;
+                };
+
+                std::atomic<int> ran{0};
+                std::atomic<int> destroyed{0};
+                int completions{0};
+                bool completedWithSuccess{false};
+                bool launchThrew{false};
+
+                auto *task = new CountingTask{ran, destroyed};
+                ui::TaskDialog::failNextWorkerStartForTesting = true;
+                try
+                {
+                    ui::TaskDialog::launch("SelfTest 198",
+                        task,
+                        ui::TaskDialog::AutoCloseMode::NoAutoClose,
+                        500,
+                        nullptr,
+                        [&completions, &completedWithSuccess](bool success)
+                        {
+                            ++completions;
+                            completedWithSuccess = success;
+                        });
+                }
+                catch (const std::exception &)
+                {
+                    launchThrew = true;
+                }
+                // What every caller does after launch(). An exception out of launch() skips it there.
+                if (!launchThrew)
+                {
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                }
+                ui::TaskDialog::failNextWorkerStartForTesting = false;
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+
+                report.check(!launchThrew && completions == 1 && !completedWithSuccess && ran.load() == 0,
+                    std::format("#198: a dialog without a worker reports one failed completion and throws nothing (threw: {}, {} completion(s), success: {}, "
+                                "task ran {} time(s))",
+                        launchThrew,
+                        completions,
+                        completedWithSuccess,
+                        ran.load()));
+
+                ui::TaskDialog::closeAll();
+                report.check(destroyed.load() == 1, std::format("#198: and its task is destroyed with the dialog ({} destroyed)", destroyed.load()));
+            }
+
             // --- 6. Renaming a genre reaches the vocabulary and every album that uses it. ---
             //
             // Three branches worth separating: a rename to a free name, a rename onto a name that

@@ -122,7 +122,31 @@ namespace jucyaudio
 
             if (m_task)
             {
-                startTask();
+                // std::thread throws when the system cannot give it a thread. Let out of this constructor, that
+                // would skip the destructor and with it the release of the reference taken above, and skip the
+                // release every caller does after launch() (#198). The dialog stays instead and reports a task
+                // that failed, through the same path a worker's own failure takes.
+                try
+                {
+                    if (failNextWorkerStartForTesting.exchange(false))
+                    {
+                        throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again)};
+                    }
+                    startTask();
+                }
+                catch (const std::system_error &e)
+                {
+                    spdlog::error("TaskDialog: no worker thread for task '{}': {}", m_task->m_taskName, e.what());
+                    m_taskIsRunning = false;
+                    juce::MessageManager::callAsync(
+                        [safeThis = juce::Component::SafePointer<TaskDialog>{this}, message = std::format("The task could not be started: {}", e.what())]
+                        {
+                            if (safeThis)
+                            {
+                                safeThis->handleTaskCompleted(false, message);
+                            }
+                        });
+                }
             }
             else
             {

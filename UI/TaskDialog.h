@@ -125,6 +125,10 @@ namespace jucyaudio
              */
             static void closeAll();
 
+            /// Self test only: the next dialog's worker thread fails to start, as std::thread does when the
+            /// system has no thread to give. Cleared by the dialog that takes it.
+            static inline std::atomic<bool> failNextWorkerStartForTesting{false};
+
         private:
             void startTask();
             void handleTaskCompleted(bool success, const std::string &resultMessage);
