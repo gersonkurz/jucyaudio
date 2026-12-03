@@ -197,6 +197,30 @@ namespace jucyaudio
                 return count;
             }
 
+            /// @brief Counts the transactions committed on a connection while `work` runs, autocommits included.
+            template <typename Work> static int commitsRunBy(SqliteDatabase &db, Work &&work)
+            {
+                int count = 0;
+                sqlite3_commit_hook(
+                    db.m_db,
+                    [](void *context) -> int
+                    {
+                        ++*static_cast<int *>(context);
+                        return 0; // let the commit go ahead
+                    },
+                    &count);
+                struct Unhook
+                {
+                    sqlite3 *connection;
+                    ~Unhook()
+                    {
+                        sqlite3_commit_hook(connection, nullptr, nullptr);
+                    }
+                } unhook{db.m_db};
+                work();
+                return count;
+            }
+
             static int openStatements(SqliteDatabase &db)
             {
                 int count = 0;
@@ -6439,6 +6463,215 @@ namespace jucyaudio
                             describe(first),
                             describe(second)));
                 }
+            }
+
+            // --- A scan writes its tracks a batch at a time (#134) ---
+            //
+            // Every track was its own transaction, and a commit waits for the disk. The scanner now collects
+            // what it has read and hands 50 rows at a time to saveScannedTracks, which writes them in one
+            // transaction or not at all; when a batch is refused, its tracks are written one at a time as before.
+            // Counted here by the commits a scan makes, on a scratch library of its own with 450 files.
+            {
+                const auto offlineShownBefore = config::theSettings.uiSettings.showOfflineTracks.get();
+                config::theSettings.uiSettings.showOfflineTracks.set(true);
+
+                const auto batchRoot = selfTestRoot / "scanbatch";
+                std::error_code batchEc;
+                std::filesystem::remove_all(batchRoot, batchEc);
+                std::filesystem::create_directories(batchRoot / "music", batchEc);
+                std::filesystem::create_directories(batchRoot / "cancelled", batchEc);
+                const auto file = [&batchRoot](int n, const char *folder = "music")
+                {
+                    return batchRoot / folder / std::format("t{}.wav", n);
+                };
+                const int fileCount = 450;
+                bool written = true;
+                for (int n = 1; n <= fileCount; ++n)
+                {
+                    written = written && writeSilentWav(file(n), 8);
+                }
+
+                SqliteTrackDatabase batchDb;
+                const bool connected = written && batchDb.connect(batchRoot / "jucyaudio.db").isOk();
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(batchDb);
+                const auto musicRoot = connected ? batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "music") : FolderId{-1};
+                const auto scalar = [&connection](const std::string &sql) -> int64_t
+                {
+                    SqliteStatement stmt{connection, sql};
+                    return stmt.isValid() && stmt.getNextResult() ? stmt.getInt64(0) : int64_t{-1};
+                };
+                std::atomic<bool> neverCancel{false};
+                bool scanSucceeded = false;
+                const auto commitsOfScan =
+                    [&](const std::vector<FolderId> &roots, bool force, ProgressCallback progress = nullptr, std::atomic<bool> *cancel = nullptr)
+                {
+                    return SqliteDatabaseTestAccess::commitsRunBy(connection,
+                        [&]
+                        {
+                            TrackScanner scanner{batchDb};
+                            scanSucceeded = scanner.scan(roots, force, false, progress, nullptr, cancel != nullptr ? cancel : &neverCancel);
+                        });
+                };
+                report.check(connected && musicRoot > 0, std::format("#134: a scratch library with {} files was set up", fileCount));
+
+                if (connected && musicRoot > 0)
+                {
+                    // A first scan: 450 new rows in nine batches. A tenth of one commit per track is far above
+                    // what the batches and the scan's other writes need, and far below what it used to be.
+                    const auto firstCommits = commitsOfScan({musicRoot}, false);
+                    const auto rowsAfterFirst = scalar("SELECT COUNT(*) FROM Tracks");
+                    report.check(scanSucceeded && rowsAfterFirst == fileCount && firstCommits < fileCount / 10,
+                        std::format("#134: a first scan of {} files writes them in batches ({} row(s), {} commit(s), scan said {})",
+                            fileCount,
+                            rowsAfterFirst,
+                            firstCommits,
+                            scanSucceeded));
+
+                    // A forced rescan goes through the same batches, as updates: every row gets its size back,
+                    // and the BPM a scan does not own is left alone.
+                    const bool staged = connection.execute("UPDATE Tracks SET filesize_bytes = 1;") &&
+                                        connection.execute("UPDATE Tracks SET bpm = 123000 WHERE filename = 't7.wav';");
+                    const auto forcedCommits = commitsOfScan({musicRoot}, true);
+                    const auto stillWrongSize = scalar("SELECT COUNT(*) FROM Tracks WHERE filesize_bytes = 1");
+                    const auto keptBpm = scalar("SELECT bpm FROM Tracks WHERE filename = 't7.wav'");
+                    report.check(staged && scanSucceeded && stillWrongSize == 0 && keptBpm == 123000 && scalar("SELECT COUNT(*) FROM Tracks") == fileCount &&
+                                     forcedCommits < fileCount / 10,
+                        std::format("#134: a forced rescan refreshes them in batches ({} row(s) not refreshed, BPM of t7 {}, {} commit(s), scan said {})",
+                            stillWrongSize,
+                            keptBpm,
+                            forcedCommits,
+                            scanSucceeded));
+
+                    // One track the database refuses, among ten new ones. The batch fails as a whole, the ten are
+                    // written one at a time, nine arrive and the scan reports the tenth.
+                    for (int n = fileCount + 1; n <= fileCount + 10; ++n)
+                    {
+                        written = written && writeSilentWav(file(n), 8);
+                    }
+                    const bool refusing = written && connection.execute("CREATE TRIGGER refuse_t455 BEFORE INSERT ON Tracks WHEN NEW.filename = 't455.wav' "
+                                                                        "BEGIN SELECT RAISE(ABORT, 'refused by the self test'); END;");
+                    std::ignore = commitsOfScan({musicRoot}, false);
+                    const auto rowsAfterRefusal = scalar("SELECT COUNT(*) FROM Tracks");
+                    const auto refusedRows = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 't455.wav'");
+                    report.check(refusing && !scanSucceeded && rowsAfterRefusal == fileCount + 9 && refusedRows == 0,
+                        std::format("#134: a batch with one track that cannot be written loses only that track, and the scan says so ({} row(s), wanted {}; "
+                                    "{} row(s) for the refused file; scan said {})",
+                            rowsAfterRefusal,
+                            fileCount + 9,
+                            refusedRows,
+                            scanSucceeded));
+
+                    // saveScannedTracks itself: all of a batch or none of it. An update of t1, a new row, then the
+                    // refused one; afterwards t1 has the size it had and the new row is not there.
+                    {
+                        const auto sizeBefore = scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 't1.wav'");
+                        const auto musicFolder = scalar("SELECT folder_id FROM Tracks WHERE filename = 't1.wav'");
+                        const auto entry = [musicFolder](TrackId id, const char *name)
+                        {
+                            ScannedTrack track{};
+                            track.info.trackId = id;
+                            track.info.folderId = musicFolder;
+                            track.info.filename = name;
+                            track.info.filesize_bytes = 777;
+                            return track;
+                        };
+                        const std::vector<ScannedTrack> refusedBatch{entry(scalar("SELECT track_id FROM Tracks WHERE filename = 't1.wav'"), "t1.wav"),
+                            entry(-1, "new-in-batch.wav"),
+                            entry(-1, "t455.wav")};
+                        const auto refusedResult = batchDb.saveScannedTracks(refusedBatch);
+                        const auto sizeAfter = scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 't1.wav'");
+                        const auto newRows = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'new-in-batch.wav'");
+                        report.check(!refusedResult.isOk() && sizeBefore > 0 && sizeAfter == sizeBefore && newRows == 0,
+                            std::format("#134: a refused batch writes nothing (t1's size {} before and {} after, {} new row(s), said: '{}')",
+                                sizeBefore,
+                                sizeAfter,
+                                newRows,
+                                refusedResult.errorMessage));
+
+                        // And the same two without the refused one are written: the update and the insert both ran.
+                        const std::vector<ScannedTrack> goodBatch{refusedBatch[0], refusedBatch[1]};
+                        const auto goodCommits = SqliteDatabaseTestAccess::commitsRunBy(connection,
+                            [&]
+                            {
+                                std::ignore = batchDb.saveScannedTracks(goodBatch);
+                            });
+                        report.check(goodCommits == 1 && scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 't1.wav'") == 777 &&
+                                         scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 'new-in-batch.wav'") == 777,
+                            std::format("#134: an update and a new row in one batch are one commit ({})", goodCommits));
+
+                        // An id that is neither a track nor -1 is refused, where the single form would update nothing.
+                        const std::vector<ScannedTrack> zeroId{entry(0, "zero-id.wav")};
+                        report.check(!batchDb.saveScannedTracks(zeroId).isOk() && scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'zero-id.wav'") == 0,
+                            "#134: a batch entry whose id is neither a track id nor -1 is refused");
+                    }
+                    std::ignore = connection.execute("DROP TRIGGER refuse_t455;");
+
+                    // A cancelled scan keeps what it had read. The progress callback, which the scanner calls at
+                    // every hundredth file, cancels, and the scanner stops at the next file. The first file it
+                    // visits is in a root of its own and already in the library, so the hundred visited are that
+                    // one and 99 new ones: one full batch written, and 49 that only the flush at the cancellation
+                    // check writes. A hundred new files would be two full batches, with nothing left to flush.
+                    {
+                        bool cancelFilesWritten =
+                            std::filesystem::create_directories(batchRoot / "indexed", batchEc) && writeSilentWav(file(901, "indexed"), 8);
+                        const auto indexedRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "indexed");
+                        std::ignore = commitsOfScan({indexedRoot}, false);
+                        cancelFilesWritten = cancelFilesWritten && scanSucceeded;
+                        for (int n = 1; n <= 150; ++n)
+                        {
+                            cancelFilesWritten = cancelFilesWritten && writeSilentWav(file(n, "cancelled"), 8);
+                        }
+                        const auto cancelRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "cancelled");
+                        const auto rowsBefore = scalar("SELECT COUNT(*) FROM Tracks");
+                        std::atomic<bool> cancel{false};
+                        std::ignore = commitsOfScan(
+                            {indexedRoot, cancelRoot},
+                            false,
+                            [&cancel](int, const std::string &message)
+                            {
+                                if (message.starts_with("Scanned"))
+                                {
+                                    cancel = true;
+                                }
+                            },
+                            &cancel);
+                        const auto keptRows = scalar("SELECT COUNT(*) FROM Tracks") - rowsBefore;
+                        report.check(cancelFilesWritten && indexedRoot > 0 && cancelRoot > 0 && !scanSucceeded && keptRows == 99,
+                            std::format("#134: a scan cancelled after 100 files, 99 of them new, has written those 99 ({} row(s), scan said {})",
+                                keptRows,
+                                scanSucceeded));
+                    }
+
+                    // A scan that stops on a database error keeps what it had read as well. Two roots: five new
+                    // files under the first, and under the second a track flagged missing whose file is there.
+                    // Clearing that flag is refused, which stops the scan; the five are in the database anyway. The flagged file has a name of its own: one
+                    // that matched a new file by name and size would have that file held back as a possible move.
+                    {
+                        bool stopFilesWritten = std::filesystem::create_directories(batchRoot / "kept", batchEc) &&
+                                                std::filesystem::create_directories(batchRoot / "flagged", batchEc) && writeSilentWav(file(900, "flagged"), 8);
+                        for (int n = 1; n <= 5; ++n)
+                        {
+                            stopFilesWritten = stopFilesWritten && writeSilentWav(file(n, "kept"), 8);
+                        }
+                        const auto keptRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "kept");
+                        const auto flaggedRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "flagged");
+                        std::ignore = commitsOfScan({flaggedRoot}, false);
+                        const bool staged = stopFilesWritten && scanSucceeded &&
+                                            connection.execute(std::format("UPDATE Tracks SET is_missing = 1 WHERE folder_id = {};", flaggedRoot)) &&
+                                            connection.execute("CREATE TRIGGER refuse_flag BEFORE UPDATE OF is_missing ON Tracks "
+                                                               "BEGIN SELECT RAISE(ABORT, 'refused by the self test'); END;");
+                        std::ignore = commitsOfScan({keptRoot, flaggedRoot}, false);
+                        const auto keptRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                        report.check(staged && keptRoot > 0 && flaggedRoot > 0 && !scanSucceeded && keptRows == 5,
+                            std::format("#134: a scan stopped by a missing flag it cannot clear has written the 5 files it read before that ({} row(s), "
+                                        "scan said {})",
+                                keptRows,
+                                scanSucceeded));
+                        std::ignore = connection.execute("DROP TRIGGER refuse_flag;");
+                    }
+                }
+
+                config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
             }
 
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
@@ -14035,6 +14268,20 @@ namespace jucyaudio
                     report.check(!scanSucceeded, "#43: the scan refuses");
                     report.check(logged("Scan refused: the folders under root", pathToString(rootB)),
                         "#43: and it is the per-root guard that refused, for the second root, not some other failure");
+
+                    // What the first root's walk read is written before the scan gives up (#134): the scanner
+                    // collects its writes, and a refusal must not drop the ones it holds.
+                    {
+                        SqliteDatabase reader;
+                        int64_t firstRootRows{-1};
+                        if (reader.open(pathToString(guardDbPath)))
+                        {
+                            SqliteStatement stmt{reader, "SELECT COUNT(*) FROM Tracks WHERE filename = 'a.wav'"};
+                            firstRootRows = stmt.isValid() && stmt.getNextResult() ? stmt.getInt64(0) : int64_t{-1};
+                        }
+                        report.check(
+                            firstRootRows == 1, std::format("#134: the first root's track was written before the scan refused ({} row(s))", firstRootRows));
+                    }
                 }
             }
 

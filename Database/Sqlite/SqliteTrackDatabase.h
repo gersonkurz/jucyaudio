@@ -63,6 +63,7 @@ namespace jucyaudio
             // Track CRUD
             DbResult saveTrackInfo(TrackInfo &trackInfo) override;
             DbResult updateScannedTrackData(const TrackInfo &trackInfo, ScannedFields fields) override;
+            DbResult saveScannedTracks(std::span<const ScannedTrack> tracks) override;
             std::optional<TrackInfo> getTrackById(TrackId trackId) const override;
 
             std::vector<TrackInfo> getTracks(const TrackQueryArgs &args) const override;
@@ -146,6 +147,11 @@ namespace jucyaudio
             /// tags rather than as a failure.
             DbResult readAllTagTracks(std::vector<TrackInfo> &tracks) const;
             bool updateTrackTagsFromInsideTransaction(TrackId trackId, const std::vector<TagId>& tagIds);
+            /// @brief What saveTrackInfo writes, for a caller that holds the transaction: the row and its tags.
+            /// @param savedId The id the row has. Hand it on only once the transaction has committed.
+            DbResult writeTrackInsideTransaction(const TrackInfo &trackInfo, TrackId &savedId);
+            /// @brief What updateScannedTrackData writes, for a caller that holds the transaction.
+            DbResult updateScannedTrackDataInsideTransaction(const TrackInfo &trackInfo, ScannedFields fields);
         private:
             mutable database::SqliteDatabase m_db;
             mutable SqliteTagManager m_tagManager;

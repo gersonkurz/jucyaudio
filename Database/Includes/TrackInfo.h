@@ -156,5 +156,14 @@ namespace jucyaudio
             TrackStatus status = TrackStatus::Unknown;
         };
 
+        /// @brief One file as a scan read it, waiting to be written: a new row when info.trackId is -1, otherwise
+        ///        the scan's columns over the row of that id.
+        struct ScannedTrack
+        {
+            TrackInfo info;
+            /// @brief What the scanners established. Read only when the row already exists.
+            ScannedFields fields{ScannedFields::None};
+        };
+
     } // namespace database
 } // namespace jucyaudio

@@ -3973,11 +3973,6 @@ CREATE TABLE MixUndoHistory (
             }
             setLastError({});
 
-            if (trackInfo.filename.empty())
-            {
-                return DbResult::failure(DbResultStatus::ErrorGeneric, "Filename cannot be empty.");
-            }
-
             // One transaction for the row and its tags. Through SqliteTransaction, not a hand-written
             // BEGIN: this runs from the scanner and from the UI at once, and a transaction that does not
             // own the connection is joined by whatever the other thread runs meanwhile.
@@ -3987,10 +3982,33 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
             }
 
-            bool success = false;
             // The id the row has, handed to the caller only once the transaction committed: a new row that is rolled
             // back has no id, and a caller holding one would retry as an UPDATE of nothing (#171).
             TrackId savedId = trackInfo.trackId;
+            if (const auto written = writeTrackInsideTransaction(trackInfo, savedId); !written.isOk())
+            {
+                transaction.rollback();
+                return written;
+            }
+            if (!transaction.commit())
+            {
+                // The transaction is still open and still owns the connection; its destructor rolls back.
+                const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
+            }
+            trackInfo.trackId = savedId;
+            return DbResult::success();
+        }
+
+        DbResult SqliteTrackDatabase::writeTrackInsideTransaction(const TrackInfo &trackInfo, TrackId &savedId)
+        {
+            if (trackInfo.filename.empty())
+            {
+                return DbResult::failure(DbResultStatus::ErrorGeneric, "Filename cannot be empty.");
+            }
+
+            bool success = false;
+            savedId = trackInfo.trackId;
             if (trackInfo.trackId == -1)
             { // INSERT
                 const std::string sql = R"SQL(
@@ -4034,7 +4052,6 @@ CREATE TABLE MixUndoHistory (
             if (!success)
             {
                 const auto failureMessage = setLastError("SaveTrackInfo failed: " + m_db.getLastError()); // Get last error from SqliteDatabase
-                transaction.rollback();
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
@@ -4044,16 +4061,57 @@ CREATE TABLE MixUndoHistory (
             if (!updateTrackTagsFromInsideTransaction(savedId, trackInfo.tag_ids))
             {
                 const auto failureMessage = setLastError("SaveTrackInfo could not write the track's tags: " + m_db.getLastError());
-                transaction.rollback();
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
+            return DbResult::success();
+        }
+
+        DbResult SqliteTrackDatabase::saveScannedTracks(std::span<const ScannedTrack> tracks)
+        {
+            if (!isOpen())
+            {
+                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for saveScannedTracks.");
+            }
+            setLastError({});
+            if (tracks.empty())
+            {
+                return DbResult::success();
+            }
+
+            // One transaction for all of them, and so one wait for the disk. It holds the connection for as long
+            // as it takes to write rows that are already in memory; the caller reads its files before it gets here.
+            SqliteTransaction transaction{m_db};
+            if (!transaction)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+
+            for (const auto &track : tracks)
+            {
+                // -1 is a new row and a track id is an existing one. Anything else is neither, and the single
+                // form would run an UPDATE that matches nothing and call it a success.
+                const auto id = track.info.trackId;
+                if (id <= 0 && id != -1)
+                {
+                    return DbResult::failure(DbResultStatus::ErrorGeneric, std::format("{} is not a track id and not -1 ({})", id, track.info.filename));
+                }
+
+                // Returning leaves the transaction to its destructor, which rolls back everything written so far.
+                TrackId unused{-1};
+                const auto written =
+                    id > 0 ? updateScannedTrackDataInsideTransaction(track.info, track.fields) : writeTrackInsideTransaction(track.info, unused);
+                if (!written.isOk())
+                {
+                    return written;
+                }
+            }
+
             if (!transaction.commit())
             {
                 // The transaction is still open and still owns the connection; its destructor rolls back.
                 const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
-            trackInfo.trackId = savedId;
             return DbResult::success();
         }
 
@@ -4065,6 +4123,31 @@ CREATE TABLE MixUndoHistory (
             }
             setLastError({});
 
+            // One transaction, because the row is read back through getChangesCount below and the tag
+            // insert depends on the update having landed.
+            SqliteTransaction transaction{m_db};
+            if (!transaction)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+
+            // A failure returns with the transaction still open; its destructor rolls back.
+            if (const auto written = updateScannedTrackDataInsideTransaction(trackInfo, fields); !written.isOk())
+            {
+                return written;
+            }
+
+            if (!transaction.commit())
+            {
+                const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
+            }
+
+            return DbResult::success();
+        }
+
+        DbResult SqliteTrackDatabase::updateScannedTrackDataInsideTransaction(const TrackInfo &trackInfo, ScannedFields fields)
+        {
             if (trackInfo.trackId <= 0)
             {
                 return DbResult::failure(DbResultStatus::ErrorGeneric, "updateScannedTrackData needs an existing track id.");
@@ -4075,14 +4158,6 @@ CREATE TABLE MixUndoHistory (
                 // Both are half of the unique index, so writing a default over either would move the row
                 // to a name no file has.
                 return DbResult::failure(DbResultStatus::ErrorGeneric, "updateScannedTrackData needs a folder and a filename.");
-            }
-
-            // One transaction, because the row is read back through getChangesCount below and the tag
-            // insert depends on the update having landed.
-            SqliteTransaction transaction{m_db};
-            if (!transaction)
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
             }
 
             // The columns a scan owns, and no others.
@@ -4163,12 +4238,6 @@ CREATE TABLE MixUndoHistory (
                     const auto failureMessage = setLastError("updateScannedTrackData could not add a genre: " + m_db.getLastError());
                     return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                 }
-            }
-
-            if (!transaction.commit())
-            {
-                const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             return DbResult::success();

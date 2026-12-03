@@ -208,11 +208,80 @@ namespace jucyaudio
             // was the report, and the report was not looking.
             int writeFailures = 0;
 
+            // One file's row, written on its own: a new row, or the scan's columns over the row it already has.
+            const auto writeOne = [this, &writeFailures](ScannedTrack &track)
+            {
+                if (track.info.trackId > 0)
+                {
+                    // A forced rescan of a row that is already there. saveTrackInfo would take the
+                    // INSERT branch, because it decides on the track id and this TrackInfo was built
+                    // from the file rather than read from the database - and the insert then collides
+                    // with UNIQUE(folder_id, filename), which is how a forced rescan came to fail on
+                    // every file it was supposed to refresh. Setting the id instead is not enough
+                    // either: that UPDATE writes every column, and the columns a file cannot answer
+                    // for would go back to defaults.
+                    const auto result{m_db.updateScannedTrackData(track.info, track.fields)};
+                    if (!result.isOk())
+                    {
+                        spdlog::error("Failed to refresh track {} ({}): {}", track.info.trackId, track.info.filename, result.errorMessage);
+                        ++writeFailures;
+                    }
+                    return;
+                }
+
+                if (!m_db.saveTrackInfo(track.info).isOk())
+                {
+                    spdlog::error("Failed to save track info for {}", track.info.filename);
+                    ++writeFailures;
+                }
+            };
+
+            // What the walk has read and not yet written (#134).
+            //
+            // Each write used to be its own transaction, and a commit waits for the disk: about a millisecond a
+            // track, 27 minutes of a first scan of 1.5 million. The rows wait here instead and go to the database
+            // a batch at a time, in one transaction each. The files are read before that, never inside it, so the
+            // connection is held only for as long as writing rows from memory takes.
+            //
+            // A batch is all or nothing. When one fails - one row colliding is enough - its tracks are written
+            // one at a time, as they all used to be, and the track that cannot be written is the one that is
+            // reported and counted.
+            //
+            // Flushed when it is full, when the walk ends, and on every way out of the walk before that - a
+            // cancellation, a root whose folders cannot be determined, a missing flag that cannot be cleared. So
+            // everything that was read is in the database before anything below looks there, and a scan that
+            // stops early has written what it read, as it did when each track was written on the spot.
+            //
+            // Fifty, from two measurements: per track, a commit costs 1.06 ms alone and 0.03 ms shared among
+            // fifty, and little less beyond that; and with the schema's triggers a batch holds the connection
+            // for about 0.17 ms per track with three genres, so fifty keep everyone else waiting about 9 ms.
+            constexpr size_t writeBatchSize{50};
+            std::vector<ScannedTrack> pendingWrites;
+            const auto flushPendingWrites = [this, &pendingWrites, &writeOne]()
+            {
+                if (pendingWrites.empty())
+                {
+                    return;
+                }
+                if (const auto batch{m_db.saveScannedTracks(pendingWrites)}; !batch.isOk())
+                {
+                    spdlog::warn("Could not write {} scanned track(s) together ({}); writing them one at a time.", pendingWrites.size(), batch.errorMessage);
+                    for (auto &track : pendingWrites)
+                    {
+                        writeOne(track);
+                    }
+                }
+                pendingWrites.clear();
+            };
+
             int filesProcessedThisSession = 0;
             for (const auto &rootFolderId : folderIdsToScan)
             {
                 if (m_pShouldCancel && *m_pShouldCancel)
+                {
+                    flushPendingWrites();
                     return false;
+                }
 
                 auto rootFolderPath = m_db.reconstructFullPath(rootFolderId);
                 if (rootFolderPath.empty())
@@ -253,6 +322,7 @@ namespace jucyaudio
                 {
                     spdlog::error(
                         "Scan refused: the folders under root {} could not be determined - {}", pathToString(rootFolderPath), rootResult.errorMessage);
+                    flushPendingWrites();
                     return false;
                 }
                 inspectedFolders.insert(foldersInRoot.begin(), foldersInRoot.end());
@@ -271,7 +341,10 @@ namespace jucyaudio
                 for (const auto &entry : iter)
                 {
                     if (m_pShouldCancel && *m_pShouldCancel)
+                    {
+                        flushPendingWrites();
                         return false;
+                    }
 
                     const juce::File &file = entry.getFile();
                     const auto fullPathStr = file.getFullPathName().toStdString();
@@ -334,6 +407,7 @@ namespace jucyaudio
                                 if (!result.isOk())
                                 {
                                     spdlog::error("Failed to clear missing flag for track {} ({}): {}", existingTrackId, filename, result.errorMessage);
+                                    flushPendingWrites();
                                     return false;
                                 }
                                 spdlog::info("Track {} ({}) is back on disk; cleared its missing flag.", existingTrackId, filename);
@@ -380,42 +454,31 @@ namespace jucyaudio
                         spdlog::warn("Nothing could be read from {}; its stored metadata is left as it is.", pathToString(fullPath));
                     }
 
-                    if (existingTrackId > 0)
-                    {
-                        // A forced rescan of a row that is already there. saveTrackInfo would take the
-                        // INSERT branch, because it decides on the track id and this TrackInfo was built
-                        // from the file rather than read from the database - and the insert then collides
-                        // with UNIQUE(folder_id, filename), which is how a forced rescan came to fail on
-                        // every file it was supposed to refresh. Setting the id instead is not enough
-                        // either: that UPDATE writes every column, and the columns a file cannot answer
-                        // for would go back to defaults.
-                        const auto result{m_db.updateScannedTrackData(currentTrackInfo, readFields)};
-                        if (!result.isOk())
-                        {
-                            spdlog::error("Failed to refresh track {} ({}): {}", existingTrackId, filename, result.errorMessage);
-                            ++writeFailures;
-                        }
-                        continue;
-                    }
-
                     // Nothing under this name in this folder. Before inserting: is this a file that moved
                     // here from somewhere else in scope? Decided after the walk - see possiblyMoved.
-                    auto groupKey{std::format("{}|{}", normalizedFilename, currentTrackInfo.filesize_bytes)};
-                    if (byNameAndSize.contains(groupKey))
+                    if (existingTrackId <= 0)
                     {
-                        // The key is carried along rather than rebuilt later. Two places composing the
-                        // same key is two places to get it wrong.
-                        possiblyMoved.push_back({std::move(currentTrackInfo), std::move(groupKey), readFields});
-                        continue;
+                        auto groupKey{std::format("{}|{}", normalizedFilename, currentTrackInfo.filesize_bytes)};
+                        if (byNameAndSize.contains(groupKey))
+                        {
+                            // The key is carried along rather than rebuilt later. Two places composing the
+                            // same key is two places to get it wrong.
+                            possiblyMoved.push_back({std::move(currentTrackInfo), std::move(groupKey), readFields});
+                            continue;
+                        }
                     }
 
-                    if (!m_db.saveTrackInfo(currentTrackInfo).isOk())
+                    // A new row, or - on a forced rescan - the row this file already has. Written with the batch.
+                    pendingWrites.push_back({std::move(currentTrackInfo), readFields});
+                    if (pendingWrites.size() >= writeBatchSize)
                     {
-                        spdlog::error("Failed to save track info for {}", filename);
-                        ++writeFailures;
+                        flushPendingWrites();
                     }
                 }
             }
+
+            // Before the leftovers are looked at: the phases below read the database and write to it themselves.
+            flushPendingWrites();
 
             // The walk is over, so the leftovers in existingTrackCache are exactly the tracks whose files
             // were not found. A held-back file matching one of those is a file that moved.

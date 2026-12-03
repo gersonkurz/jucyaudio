@@ -32,7 +32,7 @@ namespace jucyaudio
          * The cost: every other database user on this connection waits until this transaction ends,
          * rather than between its statements. Keep transactions short - a bounded loop of prepared
          * statements over data already in memory, with no file I/O and no waiting on another thread
-         * inside. Every transaction in the project is that shape; the scanner commits per track.
+         * inside. Every transaction in the project is that shape; the scanner reads its files first and then writes a batch of rows (#134).
          */
         class SqliteTransaction final
         {

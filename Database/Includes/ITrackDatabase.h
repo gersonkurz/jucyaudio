@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional> // For potential callbacks if needed, though not directly for CRUD
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -81,6 +82,19 @@ namespace jucyaudio
              *         wrong id, which is worth hearing about rather than silently doing nothing.
              */
             virtual DbResult updateScannedTrackData(const TrackInfo &trackInfo, ScannedFields fields) = 0;
+
+            /**
+             * @brief Writes a run of scanned files in one transaction: all of them, or none.
+             *
+             * A commit waits for the disk, about a millisecond, and a scan that commits per track spends most of
+             * its database time doing that (#134). An entry whose info.trackId is -1 is inserted as saveTrackInfo
+             * inserts it; one with a track id is written as updateScannedTrackData writes it, from its fields. No
+             * ids are handed back.
+             *
+             * @return Failure if any entry could not be written, and then none was. The caller writes the entries
+             *         one at a time instead, which is where one bad track is told apart from the rest.
+             */
+            virtual DbResult saveScannedTracks(std::span<const ScannedTrack> tracks) = 0;
 
             // --- Path Reconstruction (NEW) ---
             /**
