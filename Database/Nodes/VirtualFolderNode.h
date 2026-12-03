@@ -48,6 +48,9 @@ namespace jucyaudio
         bool setSearchTerms(const std::vector<std::string> &searchTerms) override;
         std::vector<std::string> getCurrentSearchTerms() const override;
 
+        /// A flush also asks again whether the folder still exists and has a parent.
+        void refreshCache(bool flushCache = false) const override;
+
     protected:
         // Override to handle folder rows
         const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
@@ -57,6 +60,7 @@ namespace jucyaudio
         bool parentHasDifferentType() const;
 
         FolderId m_folderId;
+        mutable bool m_hasParent{false};
         mutable bool m_onlineStatusCached{false};
         mutable bool m_isOnline{true};
 

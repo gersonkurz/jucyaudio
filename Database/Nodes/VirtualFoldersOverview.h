@@ -23,11 +23,7 @@ namespace jucyaudio
             // No actions on the overview node itself
             const DataActions &getNodeActions() const override;
             const DataActions &getRowActions(RowIndex_t /*rowIndex*/) const override;
-            
-            // Find a specific folder node by folder ID
-            // Returns a retained pointer that must be released by the caller
-            INavigationNode* findFolderNode(FolderId folderId);
-            
+
             // Data view methods to show folders as rows
             const std::vector<DataColumn> &getColumns() const override;
             bool getNumberOfRows(int64_t &outCount) const override;
@@ -37,6 +33,10 @@ namespace jucyaudio
             // Override to handle filter changes
             bool setSearchTerms(const std::vector<std::string> &searchTerms) override;
             std::vector<std::string> getCurrentSearchTerms() const override;
+
+            /// A flush asks again which folders hold a match: a scan or an edit changes that under a search
+            /// whose terms stay the same.
+            void refreshCache(bool flushCache = false) const override;
 
         private:
             // Cache for root folders
@@ -48,6 +48,7 @@ namespace jucyaudio
             mutable std::unordered_set<FolderId> m_visibleFolderIds;
 
             void loadRootFolders() const;
+            void loadVisibleFolders() const;
         };
     } // namespace database
 } // namespace jucyaudio

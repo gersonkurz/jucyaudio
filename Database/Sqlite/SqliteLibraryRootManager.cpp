@@ -38,11 +38,11 @@ namespace jucyaudio
 
         std::vector<LibraryRootInfo> SqliteLibraryRootManager::getAllRoots() const
         {
-            spdlog::info("=== getAllRoots called ===");
-            
+            // Nothing logged above debug: a folder node asks for the roots to find out whether it is online, so
+            // this runs once per folder shown in the tree (#131).
             // Don't auto-refresh during initialization - let the caller handle it
             // This avoids circular dependencies during TrackLibrary initialization
-            
+
             std::vector<LibraryRootInfo> roots;
             SqliteStatement stmt{m_db};
             stmt.query(
@@ -63,8 +63,7 @@ namespace jucyaudio
                 if (statusIt != m_onlineStatusCache.end())
                 {
                     root.isOnline = statusIt->second;
-                    spdlog::info("  Root ID {} ({}): isOnline set to {} from cache", 
-                                root.id, root.path, root.isOnline);
+                    spdlog::debug("  Root ID {} ({}): isOnline set to {} from cache", root.id, root.path, root.isOnline);
                 }
                 else
                 {
@@ -73,7 +72,7 @@ namespace jucyaudio
                 }
             }
 
-            spdlog::info("=== getAllRoots returning {} roots ===", roots.size());
+            spdlog::debug("getAllRoots returning {} roots", roots.size());
             return roots;
         }
 
@@ -154,14 +153,7 @@ namespace jucyaudio
             
             // Clear the cache
             m_onlineStatusCache.clear();
-            
-            // Also clear the track online cache since root statuses have changed
-            // But only if the TrackLibrary is initialized
-            if (theTrackLibrary.isInitialised())
-            {
-                theTrackLibrary.clearTrackOnlineCache();
-            }
-            
+
             // Load all roots from database
             SqliteStatement stmt{m_db};
             stmt.query(

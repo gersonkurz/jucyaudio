@@ -216,20 +216,6 @@ namespace jucyaudio
                 return m_builtinDatabase.getTracks(args, results);
             }
 
-            /**
-             * @brief Checks if a track is available (its library root is online).
-             * Uses caching to avoid repeated database lookups.
-             * @param trackId The ID of the track to check.
-             * @return true if the track's library root is online, false otherwise.
-             */
-            bool isTrackOnline(TrackId trackId) const;
-
-            /**
-             * @brief Clears the track-to-root cache. Should be called when
-             * library roots are refreshed.
-             */
-            void clearTrackOnlineCache() const;
-
             // Shared folder filter state for navigation tree graying-out
             void setFolderFilter(const std::vector<std::string> &searchTerms);
             const std::unordered_set<FolderId>& getVisibleFolderIds() const { return m_visibleFolderIds; }
@@ -248,9 +234,6 @@ namespace jucyaudio
             bool m_isInitialised{false};
             std::filesystem::path m_databaseFilePath;
             mutable std::string m_lastErrorMessage; // For getLastError()
-
-            // Cache for track online status (trackId -> isOnline)
-            mutable std::map<TrackId, bool> m_trackOnlineCache;
 
             // Shared folder filter state
             mutable std::vector<std::string> m_currentSearchTerms;

@@ -10,13 +10,13 @@ namespace jucyaudio
     {
         VirtualFolderNode::VirtualFolderNode(INavigationNode *parent, const FolderInfo &folderInfo)
             : LibraryNode{parent, folderInfo.name, "Folder", "Folders"},
-              m_folderId{folderInfo.folderId}
+              m_folderId{folderInfo.folderId},
+              m_hasParent{folderInfo.parentId >= 0}
         {
             // Set the query args to filter tracks by this folder only (not recursive).
             m_queryArgs.folderIds.push_back(m_folderId);
             m_queryArgs.recursive = false;
-            spdlog::info("VirtualFolderNode created for folder '{}' (ID: {}) with recursive={}", 
-                        folderInfo.name, m_folderId, m_queryArgs.recursive);
+            spdlog::debug("VirtualFolderNode created for folder '{}' (ID: {}) with recursive={}", folderInfo.name, m_folderId, m_queryArgs.recursive);
         }
 
         bool VirtualFolderNode::canExpand()
@@ -144,11 +144,21 @@ namespace jucyaudio
 
         bool VirtualFolderNode::hasParent() const
         {
-            auto &folderDb = theTrackLibrary.getFolderDatabase();
-            auto folderInfo = folderDb.getFolderById(m_folderId);
-            bool hasParent = folderInfo && folderInfo->parentId >= 0;
-            //spdlog::debug("VirtualFolderNode::hasParent() for folder ID {} = {}", m_folderId, hasParent);
-            return hasParent;
+            // From the FolderInfo the node was made from, and asked again on a flush. It was looked up in the
+            // folder cache on every call, a lock and a copy of three strings, several times per painted row (#131).
+            return m_hasParent;
+        }
+
+        void VirtualFolderNode::refreshCache(bool flushCache) const
+        {
+            if (flushCache)
+            {
+                // A scan that removes missing files can prune this folder while the node is shown, and the view
+                // is flushed when the scan ends. A folder that is gone has no ".." row, as before (#131).
+                const auto folderInfo = theTrackLibrary.getFolderDatabase().getFolderById(m_folderId);
+                m_hasParent = folderInfo && folderInfo->parentId >= 0;
+            }
+            LibraryNode::refreshCache(flushCache);
         }
 
         int64_t VirtualFolderNode::getChildFolderCount() const

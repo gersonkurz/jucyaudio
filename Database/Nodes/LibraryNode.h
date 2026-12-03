@@ -63,6 +63,9 @@ namespace jucyaudio
             /// @return The state the UI should theme the row with.
             static RenderState renderStateForTrack(const TrackInfo *track);
 
+            /// Protected, not private like the other overrides: VirtualFolderNode adds to a flush and calls this.
+            void refreshCache(bool flushCache = false) const override;
+
         private:
 
             // INavigationNode interface
@@ -75,7 +78,6 @@ namespace jucyaudio
             const DataActions &getNodeActions() const override;
             const DataActions &getRowActions(RowIndex_t rowIndex) const override;
             const TrackQueryArgs *getQueryArgs() const override;
-            void refreshCache(bool flushCache = false) const override;
             std::vector<TrackId> getAllTrackIds() const override;
             bool canExpand() override;
             bool expand(std::vector<INavigationNode *> &outChildren) override;

@@ -42,6 +42,7 @@
 #include <Database/Nodes/LibraryNode.h>
 #include <Database/Nodes/MixNode.h>
 #include <Database/Nodes/VirtualFolderNode.h>
+#include <Database/Nodes/VirtualFoldersOverview.h>
 #include <Database/Nodes/WorkingSetNode.h>
 #include <Database/Scanners/Id3TagScanner.h>
 #include <Database/Sqlite/SqliteDatabase.h>
@@ -6328,6 +6329,146 @@ namespace jucyaudio
                         trackFolderRows,
                         mismatches));
                 report.check(logged == 0, std::format("#142: and rendering them logs nothing ({} lines)", logged));
+
+                // --- The folder tree (#131) ---
+                //
+                // A folder node finds out whether it is online by asking for the library roots, once per folder
+                // shown, and getAllRoots wrote two info lines and one per root each time; making a folder node
+                // wrote another. And the folder overview asked which folders hold a match for the search and
+                // dropped the answer, so it showed every root subdued while a search was active.
+                {
+                    auto ring131 = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                    auto sinks131 = previousLogger->sinks();
+                    sinks131.push_back(ring131);
+                    auto capture131 = std::make_shared<spdlog::logger>("selftest-capture-131", sinks131.begin(), sinks131.end());
+                    capture131->set_level(spdlog::level::info);
+
+                    size_t roots = 0;
+                    bool made = false;
+                    if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                    {
+                        spdlog::set_default_logger(capture131);
+                        INavigationNode *folderNode = new VirtualFolderNode{nullptr, *rootInfo};
+                        EnsureNodeIsReleased releaseFolderNode{folderNode};
+                        std::ignore = folderNode->canExpand(); // asks for the roots, whatever it answers
+                        made = true;
+                        roots = theTrackLibrary.getLibraryRootManager().getAllRoots().size();
+                        spdlog::set_default_logger(previousLogger);
+                    }
+                    spdlog::drop("selftest-capture-131");
+                    const auto lines131 = ring131->last_formatted();
+                    const auto logged131 = std::ranges::count_if(lines131,
+                        [](const std::string &line)
+                        {
+                            return line.find("[info]") != std::string::npos &&
+                                   (line.find("getAllRoots") != std::string::npos || line.find("Root ID") != std::string::npos ||
+                                       line.find("VirtualFolderNode created") != std::string::npos);
+                        });
+                    report.check(roots > 0 && made && logged131 == 0,
+                        std::format(
+                            "#131: asking a folder node whether it can expand, and for the {} root(s), logs nothing at info ({} line(s))", roots, logged131));
+
+                    // The overview's rows are the roots. With a search that matches a track under the root, the
+                    // root is shown as usual; with one that matches nothing, subdued; with none, as usual.
+                    // Through the interface: the overview keeps prepareToShowData to itself.
+                    INavigationNode *overview = new VirtualFoldersOverview{nullptr};
+                    EnsureNodeIsReleased releaseOverview{overview};
+                    int64_t overviewRows = 0;
+                    const bool overviewReady = overview->prepareToShowData() && overview->getNumberOfRows(overviewRows) && overviewRows > 0;
+                    const auto stateWith = [&](const std::vector<std::string> &terms)
+                    {
+                        overview->setSearchTerms(terms);
+                        return overview->getCellRenderInfo(0, 0).state;
+                    };
+                    const auto matching = firstTrack ? std::format("\"{}\"", firstTrack->title) : std::string{};
+                    const auto withMatch = overviewReady && !matching.empty() ? stateWith({matching}) : RenderState::Inactive;
+                    const auto withoutMatch = overviewReady ? stateWith({"zzqqxxnotatitle"}) : RenderState::Inactive;
+                    const auto withoutSearch = overviewReady ? stateWith({}) : RenderState::Inactive;
+                    report.check(
+                        overviewReady && withMatch == RenderState::Accent && withoutMatch == RenderState::Subdued && withoutSearch == RenderState::Accent,
+                        std::format("#131: the folder overview shows a root that holds a match as usual and one that holds none subdued (searching for {}: "
+                                    "{}, for nothing that exists: {}, without a search: {}; {} row(s))",
+                            matching,
+                            static_cast<int>(withMatch),
+                            static_cast<int>(withoutMatch),
+                            static_cast<int>(withoutSearch),
+                            overviewRows));
+
+                    auto &connection131 = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
+
+                    // The search stays, the library changes under it: a track gets a title the search matches, as a
+                    // scan or an edit would give it. The view is flushed then, and the overview has to ask again.
+                    if (overviewReady && firstTrack)
+                    {
+                        const auto retitle = [&](const std::string &title)
+                        {
+                            SqliteStatement statement{connection131, "UPDATE Tracks SET title = ? WHERE track_id = ?"};
+                            statement.addParam(title);
+                            statement.addParam(firstTrack->trackId);
+                            return statement.execute();
+                        };
+                        const auto before = stateWith({"qq131arrives"});
+                        const bool retitled = retitle("qq131arrives");
+                        const auto unflushed = overview->getCellRenderInfo(0, 0).state;
+                        overview->refreshCache(true);
+                        const auto flushed = overview->getCellRenderInfo(0, 0).state;
+                        const bool restored = retitle(firstTrack->title);
+                        overview->setSearchTerms({});
+                        report.check(
+                            retitled && restored && before == RenderState::Subdued && unflushed == RenderState::Subdued && flushed == RenderState::Accent,
+                            std::format("#131: a track that comes to match a search that stays shows its root as usual once the view is flushed (before: {}, "
+                                        "retitled, not flushed: {}, flushed: {})",
+                                static_cast<int>(before),
+                                static_cast<int>(unflushed),
+                                static_cast<int>(flushed)));
+                    }
+
+                    // A folder node that outlives its folder: a scan that removes missing files prunes the folder
+                    // while its view is shown, and flushes the view when it ends. The node then has no ".." row.
+                    if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                    {
+                        auto &folders = theTrackLibrary.getFolderDatabase();
+                        const auto goneId = folders.findOrCreateFolderByPath(std::filesystem::path{rootInfo->path} / "gone131");
+                        const auto goneInfo = folders.getFolderById(goneId);
+                        int64_t rowsWithFolder = -1;
+                        int64_t rowsWithoutFolder = -1;
+                        bool deleted = false;
+                        if (goneInfo)
+                        {
+                            INavigationNode *goneNode = new VirtualFolderNode{nullptr, *goneInfo};
+                            EnsureNodeIsReleased releaseGoneNode{goneNode};
+                            std::ignore = goneNode->getNumberOfRows(rowsWithFolder);
+                            {
+                                SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                                statement.addParam(goneId);
+                                deleted = statement.execute();
+                            }
+                            folders.invalidateCache();
+                            goneNode->refreshCache(true);
+                            std::ignore = goneNode->getNumberOfRows(rowsWithoutFolder);
+                        }
+                        report.check(goneInfo && deleted && rowsWithFolder == 1 && rowsWithoutFolder == 0,
+                            std::format("#131: an empty folder below a root shows its parent row, and none once the folder is gone and the view is flushed "
+                                        "({} row(s), then {})",
+                                rowsWithFolder,
+                                rowsWithoutFolder));
+                    }
+
+                    // What asking for the roots once per folder node costs, now that it logs nothing: 500 nodes
+                    // made and asked whether they can expand, as when a folder with 500 subfolders is opened.
+                    if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                    {
+                        const auto started = std::chrono::steady_clock::now();
+                        for (int i = 0; i < 500; ++i)
+                        {
+                            INavigationNode *timedNode = new VirtualFolderNode{nullptr, *rootInfo};
+                            EnsureNodeIsReleased releaseTimedNode{timedNode};
+                            std::ignore = timedNode->canExpand();
+                        }
+                        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                        report.check(true, std::format("#131: (measurement) 500 folder nodes made and asked whether they can expand: {:.1f} ms", elapsed));
+                    }
+                }
 
                 // The row state is decided from the filename's ending, as before: exactly ".mp3" or ".MP3".
                 struct StateProbe final : LibraryNode

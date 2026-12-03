@@ -153,93 +153,32 @@ namespace jucyaudio
             return result;
         }
 
-        INavigationNode *VirtualFoldersOverview::findFolderNode(FolderId targetFolderId)
-        {
-            spdlog::info("VirtualFoldersOverview::findFolderNode searching for folder ID {}", targetFolderId);
-
-            // First check if we need to expand to get children
-            if (m_children.empty())
-            {
-                spdlog::debug("Children empty, expanding VirtualFoldersOverview");
-                std::vector<INavigationNode *> children;
-                expand(children);
-                for (auto child : children)
-                {
-                    child->release(REFCOUNT_DEBUG_ARGS);
-                }
-            }
-
-            spdlog::debug("Searching through {} root folders", m_children.size());
-
-            // Helper lambda for recursive search
-            std::function<INavigationNode *(INavigationNode *)> searchFolder = [&searchFolder, targetFolderId](INavigationNode *node) -> INavigationNode *
-            {
-                if (auto *folderNode = dynamic_cast<VirtualFolderNode *>(node))
-                {
-                    const auto currentFolderId = folderNode->getFolderId();
-                    spdlog::debug("Checking folder: {} (ID: {})", node->getName(), currentFolderId);
-
-                    if (currentFolderId == targetFolderId)
-                    {
-                        spdlog::info("Found target folder: {} (ID: {})", node->getName(), currentFolderId);
-                        node->retain(REFCOUNT_DEBUG_ARGS);
-                        return node;
-                    }
-
-                    // Recursively search children
-                    if (folderNode->canExpand())
-                    {
-                        std::vector<INavigationNode *> children;
-                        if (folderNode->expand(children))
-                        {
-                            for (auto child : children)
-                            {
-                                if (auto found = searchFolder(child))
-                                {
-                                    // Release the child reference since we're returning the found node
-                                    for (auto remaining : children)
-                                    {
-                                        if (remaining != found)
-                                        {
-                                            remaining->release(REFCOUNT_DEBUG_ARGS);
-                                        }
-                                    }
-                                    return found;
-                                }
-                                child->release(REFCOUNT_DEBUG_ARGS);
-                            }
-                        }
-                    }
-                }
-                return nullptr;
-            };
-
-            // Search through our children
-            for (auto child : m_children)
-            {
-                if (auto found = searchFolder(child))
-                {
-                    return found;
-                }
-            }
-
-            // Not found
-            return nullptr;
-        }
-
         bool VirtualFoldersOverview::setSearchTerms(const std::vector<std::string> &searchTerms)
         {
             m_searchTerms = searchTerms;
 
-            // Update visible folder set
-            m_visibleFolderIds.clear();
-            if (!searchTerms.empty())
-            {
-                // Get visible folders from database
-                theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(searchTerms);
-            }
-
+            // The folders that hold a matching track, their ancestors included: getCellRenderInfo shows the
+            // roots outside that set subdued. The answer has to be kept. It was asked for and dropped, so the set
+            // stayed empty and every root was shown subdued whenever a search was active (#131).
+            loadVisibleFolders();
             return true;
+        }
+
+        void VirtualFoldersOverview::loadVisibleFolders() const
+        {
+            m_visibleFolderIds.clear();
+            if (!m_searchTerms.empty())
+            {
+                m_visibleFolderIds = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(m_searchTerms);
+            }
+        }
+
+        void VirtualFoldersOverview::refreshCache(bool flushCache) const
+        {
+            if (flushCache)
+            {
+                loadVisibleFolders();
+            }
         }
 
         std::vector<std::string> VirtualFoldersOverview::getCurrentSearchTerms() const
