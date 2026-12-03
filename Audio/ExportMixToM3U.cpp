@@ -94,6 +94,13 @@ namespace jucyaudio
                 // Calculate duration in seconds
                 const auto durationSeconds{std::chrono::duration_cast<std::chrono::seconds>(trackInfo->duration).count()};
                 const auto trackPath{trackInfo->reconstructFullPath()};
+                if (trackPath.empty())
+                {
+                    // A track whose folder cannot be resolved has no path (#181). An entry without one
+                    // is a blank line where a player expects a file, so it is left out like a missing track.
+                    spdlog::warn("ExportMixToM3U: Track ID {} has no resolvable path, skipping", mixTrack.trackId);
+                    continue;
+                }
 
                 // Build artist - title string
                 std::string artistTitle;

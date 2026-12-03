@@ -19,6 +19,7 @@
 #include <Tests/SchemaV12Fixture.h>
 #include <Tests/SelfTests.h>
 
+#include <Audio/ExportMixToM3U.h>
 #include <Audio/ExportMixToMp3.h>
 #include <Audio/ExportMixToWav.h>
 #include <Audio/Includes/ActiveExportSettings.h>
@@ -2759,7 +2760,14 @@ namespace jucyaudio
                     kRootEnvVar);
             }
 
-            const auto root = expandPath(configured);
+            /* Absolute from here on: a relative root does not survive the scan, and one check moves the working directory, from where a relative root would
+             * name a different place. */
+            std::error_code absoluteEc;
+            const auto root = std::filesystem::absolute(expandPath(configured), absoluteEc);
+            if (absoluteEc)
+            {
+                return std::format("Could not resolve {}: {}", configured, absoluteEc.message());
+            }
             const auto sentinel = root / kSentinelFile;
 
             // Every filesystem call below gets its own error_code. Sharing one lets a later success
@@ -4503,6 +4511,134 @@ namespace jucyaudio
                 {
                     std::error_code ec;
                     std::filesystem::remove_all(file, ec);
+                }
+            }
+
+            // --- 8a1b. A track whose folder cannot be resolved has no path, and its deletion touches no file (#181). ---
+            //
+            // The row's folder_id is pointed at a folder that does not exist, from a connection without foreign-key
+            // enforcement. A file of the track's name stands in the working directory, which is moved to a scratch
+            // folder for the purpose: a path made of the filename alone would name that file.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                const auto model = ids.empty() ? std::optional<TrackInfo>{} : db.getTrackById(ids.begin()->second);
+                auto orphan = model.value_or(TrackInfo{});
+                orphan.trackId = -1;
+                orphan.filename = "selftest-181-orphan.wav";
+                orphan.tag_ids.clear();
+                const bool saved = model.has_value() && db.saveTrackInfo(orphan).isOk() && orphan.trackId > 0;
+
+                SqliteDatabase side;
+                const bool orphaned = saved && side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                      side.execute(std::format("UPDATE Tracks SET folder_id = 987654321 WHERE track_id = {};", orphan.trackId));
+                const auto stored = orphaned ? db.getTrackById(orphan.trackId) : std::optional<TrackInfo>{};
+                report.check(
+                    stored.has_value() && stored->folderId == 987654321, "#181: a track was saved and its row pointed at a folder that does not exist");
+                if (stored.has_value())
+                {
+                    report.check(db.reconstructFullPath(*stored).empty() && stored->reconstructFullPath().empty(),
+                        std::format("#181: a track whose folder cannot be resolved has no path, by either route ('{}', '{}')",
+                            pathToString(db.reconstructFullPath(*stored)),
+                            pathToString(stored->reconstructFullPath())));
+
+                    // The M3U export leaves such a track out instead of writing an entry with a blank line where
+                    // the file belongs, and the track after it keeps its own metadata and path.
+                    {
+                        MixInfo mix{};
+                        mix.name = "SelfTest #181 mix";
+                        std::vector<MixTrack> mixTracks(2);
+                        mixTracks[0].trackId = orphan.trackId;
+                        mixTracks[0].orderInMix = 0;
+                        mixTracks[1].trackId = model->trackId;
+                        mixTracks[1].orderInMix = 1;
+                        const bool inMix = theTrackLibrary.getMixManager().createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
+                        const auto playlist = selfTestRoot / "export-181.m3u";
+                        const bool exported = inMix && audio::ExportMixToM3U{}.exportMix(mix.mixId, playlist);
+                        std::string text;
+                        {
+                            std::ifstream in{playlist, std::ios::binary};
+                            text.assign(std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{});
+                        }
+                        const auto count = [&text](std::string_view needle)
+                        {
+                            size_t found = 0;
+                            for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size()))
+                            {
+                                ++found;
+                            }
+                            return found;
+                        };
+                        const auto modelPath = model->reconstructFullPath();
+                        const auto modelEntry = std::format("#EXTREM:{}\n{}\n\n", pathToString(modelPath.filename()), pathToString(modelPath));
+                        report.check(exported && !modelPath.empty() && count("#EXTINF:") == 1 && count("#EXTREM:") == 1 && text.ends_with(modelEntry) &&
+                                         count(orphan.filename) == 0,
+                            std::format("#181: the M3U export leaves out a track without a path and writes the next one whole (exported: {}, "
+                                        "#EXTINF lines: {}, #EXTREM lines: {}, ends with the resolvable track's entry: {}, names the orphan: {})",
+                                exported,
+                                count("#EXTINF:"),
+                                count("#EXTREM:"),
+                                text.ends_with(modelEntry),
+                                count(orphan.filename)));
+                        if (inMix)
+                        {
+                            theTrackLibrary.getMixManager().removeMix(mix.mixId);
+                        }
+                    }
+
+                    // The deletion runs with file deletion on, so it only runs once the working directory is known
+                    // to be the scratch folder and the bystander is known to stand in it. Nothing below returns or
+                    // throws between the move and the restore; a failed restore is a failed check.
+                    std::error_code ec;
+                    const auto before = std::filesystem::current_path(ec);
+                    const bool knewBefore = !ec;
+                    // Absolute before the move: a relative self-test root would otherwise be resolved from inside the scratch folder.
+                    const auto scratch = std::filesystem::absolute(selfTestRoot / "cwd-181", ec);
+                    std::filesystem::create_directories(scratch, ec);
+                    bool moved = false;
+                    if (knewBefore)
+                    {
+                        std::filesystem::current_path(scratch, ec);
+                        moved = !ec;
+                    }
+                    bool staged = false;
+                    if (moved)
+                    {
+                        {
+                            std::ofstream bystander{scratch / orphan.filename, std::ios::binary | std::ios::trunc};
+                            bystander << "not the library's file";
+                        }
+                        const auto now = std::filesystem::current_path(ec);
+                        staged = !ec && std::filesystem::equivalent(now, scratch, ec) && !ec && std::filesystem::exists(orphan.filename, ec);
+                    }
+                    bool deleted = false;
+                    bool bystanderLeft = false;
+                    size_t notDeleted = 99;
+                    if (staged)
+                    {
+                        INavigationNode *library = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                        deleted = library->deleteTracksFromLibrary({orphan.trackId}, true, notDeleted);
+                        library->release(REFCOUNT_DEBUG_ARGS);
+                        bystanderLeft = std::filesystem::exists(scratch / orphan.filename, ec);
+                    }
+                    bool restored = true;
+                    if (moved)
+                    {
+                        std::filesystem::current_path(before, ec);
+                        restored = !ec;
+                    }
+                    report.check(restored, "#181: the working directory was put back after the deletion check");
+                    report.check(staged && deleted && !db.getTrackById(orphan.trackId).has_value() && notDeleted == 1 && bystanderLeft,
+                        std::format("#181: deleting it with its file removes the row, counts the file as not deleted and leaves the file of that name "
+                                    "in the working directory alone (staged: {}, deleted: {}, not deleted: {}, file left: {})",
+                            staged,
+                            deleted,
+                            notDeleted,
+                            bystanderLeft));
+                }
+                if (orphaned)
+                {
+                    // Only does anything when the deletion check above did not run.
+                    std::ignore = side.execute("DELETE FROM Tracks WHERE filename = 'selftest-181-orphan.wav';");
                 }
             }
 

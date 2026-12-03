@@ -1314,9 +1314,10 @@ namespace jucyaudio
 
         std::filesystem::path SqliteTrackDatabase::reconstructFullPath(const TrackInfo &trackInfo) const
         {
-            if (trackInfo.folderId == -1)
-                return {};
-            return reconstructFullPath(trackInfo.folderId) / trackInfo.filename;
+            // One definition of a track's path, and it answers nothing when the folder cannot be resolved. This
+            // one used to append the filename to the empty path it got back, which names a file of that name in
+            // the working directory - and deleting a track with its file deleted that file (#181).
+            return trackInfo.reconstructFullPath(*this);
         }
 
         int SqliteTrackDatabase::getDBSchemaVersion() const
