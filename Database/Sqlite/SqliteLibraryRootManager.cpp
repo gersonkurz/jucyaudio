@@ -76,6 +76,26 @@ namespace jucyaudio
             return roots;
         }
 
+        DbResult SqliteLibraryRootManager::getRootPaths(std::vector<std::string> &paths) const
+        {
+            paths.clear();
+            std::vector<std::string> read;
+            SqliteStatement stmt{m_db};
+            const bool complete = stmt.query(
+                [&read, &stmt]() -> bool
+                {
+                    read.emplace_back(stmt.getText(0));
+                    return true;
+                },
+                "SELECT path FROM LibraryRoots ORDER BY path;");
+            if (!complete)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "The library roots could not be read: " + m_db.getLastError());
+            }
+            paths = std::move(read);
+            return DbResult::success();
+        }
+
         std::optional<LibraryRootInfo> SqliteLibraryRootManager::addRoot(std::string_view path)
         {
             // First, check if a root with this path already exists to avoid UNIQUE constraint errors.

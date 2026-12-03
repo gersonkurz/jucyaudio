@@ -4856,12 +4856,19 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::success();
             }
 
-            // Through the builder every other track query uses, so the scope and the filters are the same ones;
-            // only the columns differ. Not recursive: the folders are the ones to read.
+            // Through the builder every other track query uses, so the scope is the same one; only the columns
+            // differ. Not recursive: the folders are the ones to read.
+            //
+            // Without the offline filter of the views (#184). Which folders are offline is found out at startup and
+            // when the user asks for it. A root plugged back in since then is still listed as offline, the scan
+            // walks it all the same, and with its tracks filtered out here every file in it looked new: read in
+            // full, inserted, and refused by the unique index. It also made a scan depend on a display setting.
+            // A root that really is not there is not walked, and the scan leaves its tracks alone (#42).
             TrackQueryArgs args{};
             args.folderIds = folderIds;
             args.recursive = false;
             args.usePaging = false;
+            args.includeOffline = true;
             args.columns = {"track_id", "folder_id", "filename", "filesize_bytes", "is_missing"};
 
             SqliteStatement stmt{m_db};

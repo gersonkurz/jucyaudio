@@ -88,7 +88,7 @@ namespace jucyaudio
             // so we don't add them to the WHERE clause here
             
             // Add offline filtering if enabled in settings
-            if (!config::theSettings.uiSettings.showOfflineTracks)
+            if (!args.includeOffline && !config::theSettings.uiSettings.showOfflineTracks)
             {
                 // Filter out tracks from offline folders
                 addCondition("folder_id NOT IN (SELECT folder_id FROM temp.OfflineFolders)");

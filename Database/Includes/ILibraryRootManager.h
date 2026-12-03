@@ -1,5 +1,6 @@
 #pragma once
 
+#include <Database/Includes/Constants.h>
 #include <Database/Includes/LibraryRootInfo.h>
 #include <chrono>
 #include <optional>
@@ -23,6 +24,17 @@ namespace jucyaudio
              * @return A vector of LibraryRootInfo objects.
              */
             virtual std::vector<LibraryRootInfo> getAllRoots() const = 0;
+
+            /**
+             * @brief The paths of all configured library roots, as stored.
+             *
+             * From the database alone. getAllRoots also reads the online statuses, which belong to the thread that
+             * refreshes them; this is for a scan, which runs on a task thread and wants the paths only.
+             *
+             * @return Failure when the roots could not be read, or not all of them; `paths` is empty then. A scan
+             * decides what it may remove from this list, so a short answer must not pass for a complete one.
+             */
+            virtual DbResult getRootPaths(std::vector<std::string> &paths) const = 0;
 
             /**
              * @brief Adds a new library root path to the database.

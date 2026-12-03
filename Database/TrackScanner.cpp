@@ -283,6 +283,15 @@ namespace jucyaudio
                 pendingWrites.clear();
             };
 
+            // Every library root, to find the ones that lie below a root this scan walks. Refused without the
+            // whole list: a root that is not in it is not protected below.
+            std::vector<std::string> libraryRootPaths;
+            if (const auto rootsRead = m_db.getLibraryRootManager().getRootPaths(libraryRootPaths); !rootsRead.isOk())
+            {
+                spdlog::error("Scan refused: {}", rootsRead.errorMessage);
+                return false;
+            }
+
             int filesProcessedThisSession = 0;
             for (const auto &rootFolderId : folderIdsToScan)
             {
@@ -333,6 +342,48 @@ namespace jucyaudio
                         "Scan refused: the folders under root {} could not be determined - {}", pathToString(rootFolderPath), rootResult.errorMessage);
                     flushPendingWrites();
                     return false;
+                }
+
+                // A library root of its own below this one that is not there or cannot be listed: a second drive
+                // mounted inside the first and now unplugged. The walk of this root yields nothing for it, as it
+                // does for a folder that was deleted, and the difference is that the user said this folder is a
+                // root: its absence is a drive that is away, and what is under it has not been looked at. Without
+                // this its tracks reach the leftovers and are marked missing, or removed from the library and
+                // from every mix (#184). The same probe as for the root above.
+                for (const auto &libraryRootPath : libraryRootPaths)
+                {
+                    // Two paths from one string. For the folder row, the string as a path the way
+                    // rebuildOfflineFoldersTable, the library-folders dialog and the walk below make one, so that
+                    // this finds the folder they file the root's tracks under. For the disk, the string as the
+                    // UTF-8 it is, which is the directory the user registered. The two are the same path unless the
+                    // process's narrow code page is not UTF-8.
+                    const auto nestedId = m_db.getFolderDatabase().findOrCreateFolderByPath(std::filesystem::path{libraryRootPath});
+                    if (nestedId <= 0 || nestedId == rootFolderId || !foldersInRoot.contains(nestedId))
+                    {
+                        continue;
+                    }
+                    std::error_code nestedEc;
+                    const std::filesystem::directory_iterator nestedProbe{pathFromString(libraryRootPath), nestedEc};
+                    if (!nestedEc)
+                    {
+                        continue;
+                    }
+                    std::unordered_set<FolderId> foldersInNested;
+                    if (const auto nestedResult = folderDatabase.getAllChildFolders({nestedId}, foldersInNested); !nestedResult.isOk())
+                    {
+                        spdlog::error("Scan refused: the folders under root {} could not be determined - {}", libraryRootPath, nestedResult.errorMessage);
+                        flushPendingWrites();
+                        return false;
+                    }
+                    spdlog::warn("Root {}, which is below {}, is not there or cannot be listed ({}); nothing under it counts as looked at.",
+                        libraryRootPath,
+                        pathToString(rootFolderPath),
+                        nestedEc.message());
+                    foldersInRoot.erase(nestedId);
+                    for (const auto folderId : foldersInNested)
+                    {
+                        foldersInRoot.erase(folderId);
+                    }
                 }
                 inspectedFolders.insert(foldersInRoot.begin(), foldersInRoot.end());
 

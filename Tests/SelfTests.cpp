@@ -277,6 +277,15 @@ namespace jucyaudio
             {
                 return m_roots;
             }
+            DbResult getRootPaths(std::vector<std::string> &paths) const override
+            {
+                paths.clear();
+                for (const auto &root : m_roots)
+                {
+                    paths.push_back(root.path);
+                }
+                return DbResult::success();
+            }
             std::optional<LibraryRootInfo> addRoot(std::string_view) override
             {
                 return std::nullopt;
@@ -7296,6 +7305,66 @@ namespace jucyaudio
                                 topOnly.size(),
                                 none.size()));
 
+                        // The scan's read is not a view (#184). "kept" is listed as offline, as a root is that was
+                        // unplugged when the app started and has been plugged back in since, and offline tracks are
+                        // hidden. The views show none of its tracks; the scan still has to know them, or every file
+                        // in the folder looks new.
+                        {
+                            LibraryRootInfo staleRoot{};
+                            staleRoot.id = 1;
+                            staleRoot.path = pathToString(batchRoot / "kept");
+                            staleRoot.isOnline = false;
+                            FixedRootManager staleRoots{{staleRoot}};
+                            FixedRootManager noRoots{{}};
+                            auto &folders184 = dynamic_cast<SqliteFolderDatabase &>(batchDb.getFolderDatabase());
+                            folders184.rebuildOfflineFoldersTable(staleRoots);
+                            config::theSettings.uiSettings.showOfflineTracks.set(false);
+
+                            TrackQueryArgs viewArgs{};
+                            viewArgs.folderIds = {keptRoot};
+                            const auto shownInView = batchDb.getTotalTrackCount(viewArgs);
+                            std::vector<ScanIndexEntry> knownToScan;
+                            const bool scanRead = batchDb.getTracksForScan({keptRoot, flaggedRoot}, knownToScan).isOk();
+
+                            const auto rowsBefore = scalar("SELECT COUNT(*) FROM Tracks");
+                            const auto newestBefore = scalar("SELECT MAX(track_id) FROM Tracks");
+                            std::vector<std::string> statements184;
+                            {
+                                TrackScanner scanner{batchDb};
+                                statements184 = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                                    [&]
+                                    {
+                                        scanSucceeded = scanner.scan({keptRoot}, false, false, nullptr, nullptr, &neverCancel);
+                                    });
+                            }
+                            const auto inserts184 = std::ranges::count_if(statements184,
+                                [](const std::string &sql)
+                                {
+                                    return sql.find("INSERT INTO Tracks") != std::string::npos;
+                                });
+                            const auto rowsAfter = scalar("SELECT COUNT(*) FROM Tracks");
+                            const auto newestAfter = scalar("SELECT MAX(track_id) FROM Tracks");
+
+                            config::theSettings.uiSettings.showOfflineTracks.set(true);
+                            folders184.rebuildOfflineFoldersTable(noRoots);
+                            const auto offlineLeft = scalar("SELECT COUNT(*) FROM temp.OfflineFolders");
+
+                            report.check(shownInView == 0 && scanRead && knownToScan.size() == 6,
+                                std::format("#184: a scan knows the tracks of a folder that is listed as offline and hidden from the views ({} shown in a "
+                                            "view, {} known to the scan)",
+                                    shownInView,
+                                    knownToScan.size()));
+                            report.check(scanSucceeded && inserts184 == 0 && rowsAfter == rowsBefore && newestAfter == newestBefore && offlineLeft == 0,
+                                std::format("#184: and scanning that folder inserts nothing ({} insert(s) into Tracks, {} row(s) then {}, newest id {} then "
+                                            "{}, scan said {})",
+                                    inserts184,
+                                    rowsBefore,
+                                    rowsAfter,
+                                    newestBefore,
+                                    newestAfter,
+                                    scanSucceeded));
+                        }
+
                         // A scan that finds nothing new reads no whole track row and no tag.
                         std::vector<std::string> statements;
                         {
@@ -7326,20 +7395,25 @@ namespace jucyaudio
                                 scanSucceeded));
 
                         // A scope that cannot be read stops the scan before it treats known tracks as new files.
-                        // With offline tracks hidden, the statement names a temp table this scratch library does not
-                        // have, so the read fails. A sixth file is waiting under "kept": a scan that went on would
-                        // insert it, and try to insert the five it could not see.
+                        // Tracks is renamed aside, so the read fails when it is prepared. (It used to be made to fail
+                        // by hiding offline tracks, which named a temp table this library did not have; the scan's
+                        // read no longer has that filter, #184.) A sixth file is waiting under "kept": a scan that
+                        // went on would insert it, and try to insert the five it could not see. The folder cache is
+                        // built first, for the reason given at the next check.
                         const bool sixthWritten = writeSilentWav(file(6, "kept"), 8);
-                        config::theSettings.uiSettings.showOfflineTracks.set(false);
+                        const bool asideCacheWarm = batchDb.getFolderDatabase().initialize().isOk();
+                        const bool aside = asideCacheWarm && connection.execute("PRAGMA legacy_alter_table=ON;") &&
+                                           connection.execute("ALTER TABLE Tracks RENAME TO Tracks_aside;");
                         std::vector<ScanIndexEntry> unreadable{ScanIndexEntry{}};
                         const auto failedRead = batchDb.getTracksForScan({keptRoot}, unreadable);
                         std::ignore = commitsOfScan({keptRoot}, false);
-                        const bool refused = !scanSucceeded;
-                        config::theSettings.uiSettings.showOfflineTracks.set(true);
+                        const bool refused = aside && !scanSucceeded;
+                        const bool putBack =
+                            aside && connection.execute("ALTER TABLE Tracks_aside RENAME TO Tracks;") && connection.execute("PRAGMA legacy_alter_table=OFF;");
                         const auto rowsWhileRefused = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
                         std::ignore = commitsOfScan({keptRoot}, false);
                         const auto rowsAfterwards = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
-                        report.check(sixthWritten && !failedRead.isOk() && unreadable.empty() && refused && rowsWhileRefused == 5 && scanSucceeded &&
+                        report.check(sixthWritten && putBack && !failedRead.isOk() && unreadable.empty() && refused && rowsWhileRefused == 5 && scanSucceeded &&
                                          rowsAfterwards == 6,
                             std::format("#136: a scan whose scope cannot be read is refused and writes nothing; the next one adds the new file (read said: "
                                         "'{}'; {} row(s) while refused, {} afterwards)",
@@ -7433,6 +7507,169 @@ namespace jucyaudio
                         std::ignore = commitsOfScan({keptRoot}, false);
                         report.check(mended && scanSucceeded && scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot)) == 6,
                             "#136: with Tracks put back the same scan runs and the folder still holds its six tracks");
+
+                        // A library root below the one that is scanned, and not there (#184): a drive mounted inside
+                        // another and unplugged. The scan knows its tracks now, whatever the views show, and the
+                        // walk of the root above finds none of its files. With "remove missing files" that must not
+                        // take its tracks out of the library and out of a mix; a file of the scanned root that
+                        // really is gone still goes.
+                        {
+                            // Its name is not ASCII: the scanner has to find this root's folder under the name the
+                            // offline table finds it under.
+                            const auto nestedDir = batchRoot / "kept" / pathFromString("n\xC3\xA4sted");
+                            std::filesystem::create_directories(nestedDir, batchEc);
+                            const bool nestedWritten = writeSilentWav(nestedDir / "n1.wav", 8);
+                            const auto nestedRoot = batchDb.getLibraryRootManager().addRoot(pathToString(nestedDir));
+                            std::ignore = commitsOfScan({keptRoot}, false);
+                            const auto nestedTrack = scalar("SELECT track_id FROM Tracks WHERE filename = 'n1.wav'");
+                            const bool inMix =
+                                nestedTrack > 0 && connection.execute("INSERT INTO Mixes (mix_id, name) VALUES (184, 'Nested 184');") &&
+                                connection.execute(
+                                    std::format("INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) VALUES (184, {}, 0, '{{}}');", nestedTrack));
+
+                            std::error_code unplugEc;
+                            std::filesystem::rename(nestedDir, batchRoot / "nested-unplugged", unplugEc);
+                            const bool goneDeleted = std::filesystem::remove(file(6, "kept"), batchEc);
+                            const auto scanAndRemove = [&]
+                            {
+                                TrackScanner scanner{batchDb};
+                                return scanner.scan({keptRoot}, false, true, nullptr, nullptr, &neverCancel);
+                            };
+                            const auto nestedRows = [&]
+                            {
+                                return scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND is_missing = 0");
+                            };
+                            const auto mixRows = [&]
+                            {
+                                return scalar("SELECT COUNT(*) FROM MixTracks WHERE mix_id = 184");
+                            };
+
+                            // What the views' filter protected before: the offline table as the app builds it, from
+                            // the root manager's own statuses, lists the folder the track is in.
+                            auto &roots184 = batchDb.getLibraryRootManager();
+                            auto &offlineFolders184 = dynamic_cast<SqliteFolderDatabase &>(batchDb.getFolderDatabase());
+                            roots184.refreshRootStatuses();
+                            offlineFolders184.rebuildOfflineFoldersTable(roots184);
+                            const auto coveredByOfflineTable =
+                                scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND folder_id IN (SELECT folder_id FROM temp.OfflineFolders)");
+
+                            // Without the list of library roots the scan cannot tell which folders are roots, and
+                            // is refused before it removes anything.
+                            const bool listAside = connection.execute("PRAGMA legacy_alter_table=ON;") &&
+                                                   connection.execute("ALTER TABLE LibraryRoots RENAME TO LibraryRoots_aside;");
+                            const bool scanWithoutList = scanAndRemove();
+                            const bool listBack = listAside && connection.execute("ALTER TABLE LibraryRoots_aside RENAME TO LibraryRoots;") &&
+                                                  connection.execute("PRAGMA legacy_alter_table=OFF;");
+                            const auto nestedWithoutList = nestedRows();
+                            const auto mixWithoutList = mixRows();
+                            const auto goneWithoutList =
+                                scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename = 't6.wav'", keptRoot));
+                            report.check(listBack && !scanWithoutList && nestedWithoutList == 1 && mixWithoutList == 1 && goneWithoutList == 1,
+                                std::format("#184: a scan that cannot read the list of library roots is refused and removes nothing (scan said {}; {} track(s) "
+                                            "of the nested root, {} mix row(s), {} row(s) for the deleted file)",
+                                    scanWithoutList,
+                                    nestedWithoutList,
+                                    mixWithoutList,
+                                    goneWithoutList));
+                            const bool firstScan = scanAndRemove();
+                            const auto nestedKept = nestedRows();
+                            const auto mixKept = mixRows();
+                            const auto goneRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename = 't6.wav'", keptRoot));
+                            const auto keptRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                            report.check(nestedWritten && nestedRoot && inMix && !unplugEc && goneDeleted && coveredByOfflineTable == 1 && firstScan &&
+                                             nestedKept == 1 && mixKept == 1 && goneRows == 0 && keptRows == 5,
+                                std::format("#184: scanning a root with removal keeps the track of a library root below it that is not there, and its place "
+                                            "in a mix, and removes a file that is gone (the offline table lists the folder of {} of its track(s); {} track(s) "
+                                            "of the nested root, not missing; {} mix row(s); {} row(s) for the deleted file; {} left in the scanned folder; "
+                                            "scan said {})",
+                                    coveredByOfflineTable,
+                                    nestedKept,
+                                    mixKept,
+                                    goneRows,
+                                    keptRows,
+                                    firstScan));
+
+                            // The other half: the same folder when it is no longer a root is a folder that was
+                            // deleted, and its track goes, as it always did.
+                            const bool unregistered = nestedRoot && roots184.removeRoot(nestedRoot->id);
+                            roots184.refreshRootStatuses();
+                            offlineFolders184.rebuildOfflineFoldersTable(roots184);
+                            const bool secondScan = scanAndRemove();
+                            const auto nestedAfter = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav'");
+                            const auto mixAfter = mixRows();
+                            report.check(unregistered && secondScan && nestedAfter == 0 && mixAfter == 0,
+                                std::format("#184: and once that folder is no longer a library root it is a deleted folder, and its track is removed ({} "
+                                            "track(s), {} mix row(s), scan said {})",
+                                    nestedAfter,
+                                    mixAfter,
+                                    secondScan));
+                        }
+
+                        // The same nested root in a process whose narrow code page is not UTF-8, which the app is
+                        // when it could not set its locale. A std::string made into a path is then read in the ANSI
+                        // code page: the folder rows are filed under that reading, by the walk and by the offline
+                        // table alike, and it names another directory than the one the user registered. Here that
+                        // other directory exists. The scan has to ask the disk about the registered one.
+                        {
+                            const std::string localeBefore = std::setlocale(LC_ALL, nullptr);
+                            std::setlocale(LC_ALL, "C");
+
+                            const auto registered = pathToString(batchRoot / "kept" / pathFromString("n\xC3\xA4sted"));
+                            const auto registeredDir = pathFromString(registered);
+                            const std::filesystem::path narrowDir{registered};
+                            const bool pathsDiffer = registeredDir != narrowDir;
+
+                            std::error_code ansiEc;
+                            std::filesystem::create_directories(registeredDir, ansiEc);
+                            const bool written = !ansiEc && writeSilentWav(registeredDir / "n1.wav", 8);
+                            auto &rootsAnsi = batchDb.getLibraryRootManager();
+                            auto &offlineFoldersAnsi = dynamic_cast<SqliteFolderDatabase &>(batchDb.getFolderDatabase());
+                            const auto ansiRoot = rootsAnsi.addRoot(registered);
+                            std::ignore = commitsOfScan({keptRoot}, false);
+                            const auto ansiTrack = scalar("SELECT track_id FROM Tracks WHERE filename = 'n1.wav'");
+                            const bool inMix = ansiTrack > 0 && connection.execute("INSERT INTO Mixes (mix_id, name) VALUES (185, 'Nested 184 ANSI');") &&
+                                               connection.execute(std::format(
+                                                   "INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) VALUES (185, {}, 0, '{{}}');", ansiTrack));
+
+                            // Unplugged, and the directory of the other reading is there.
+                            std::filesystem::rename(registeredDir, batchRoot / "nested-unplugged-ansi", ansiEc);
+                            const bool unplugged = !ansiEc;
+                            if (pathsDiffer)
+                            {
+                                std::filesystem::create_directories(narrowDir, ansiEc);
+                            }
+                            const bool goneDeleted = std::filesystem::remove(file(5, "kept"), ansiEc);
+                            rootsAnsi.refreshRootStatuses();
+                            offlineFoldersAnsi.rebuildOfflineFoldersTable(rootsAnsi);
+                            const auto covered =
+                                scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND folder_id IN (SELECT folder_id FROM temp.OfflineFolders)");
+                            bool scanned = false;
+                            {
+                                TrackScanner scanner{batchDb};
+                                scanned = scanner.scan({keptRoot}, false, true, nullptr, nullptr, &neverCancel);
+                            }
+                            const auto nestedKept = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND is_missing = 0");
+                            const auto mixKept = scalar("SELECT COUNT(*) FROM MixTracks WHERE mix_id = 185");
+                            const auto goneRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename = 't5.wav'", keptRoot));
+
+                            const bool unregistered = ansiRoot && rootsAnsi.removeRoot(ansiRoot->id);
+                            rootsAnsi.refreshRootStatuses();
+                            offlineFoldersAnsi.rebuildOfflineFoldersTable(rootsAnsi);
+                            std::setlocale(LC_ALL, localeBefore.c_str());
+
+                            report.check(written && ansiRoot && inMix && unplugged && goneDeleted && unregistered && covered == 1 && scanned &&
+                                             nestedKept == 1 && mixKept == 1 && goneRows == 0,
+                                std::format(
+                                    "#184: with a narrow code page that is not UTF-8 the scan asks the disk about the registered directory, not the one "
+                                    "its path reads as (the two differ here: {}; the offline table lists the folder of {} of its track(s); {} track(s) "
+                                    "of the nested root, not missing; {} mix row(s); {} row(s) for the deleted file; scan said {})",
+                                    pathsDiffer,
+                                    covered,
+                                    nestedKept,
+                                    mixKept,
+                                    goneRows,
+                                    scanned));
+                        }
                     }
                 }
 
@@ -14666,14 +14903,11 @@ namespace jucyaudio
                             // halves differ only in whether the cache behind them could be built.
                             const auto healthyFolder = healthy.getFolderDatabase().findOrCreateFolderByPath(healthyDbPath.parent_path() / "one");
                             report.check(healthyFolder > 0, std::format("a folder could be created in it (id {})", healthyFolder));
-                            // Offline tracks shown while it runs, as in the other scratch libraries of this file: the offline
-                            // filter reads a temp table that only the library-root machinery builds, and a scan whose
-                            // scope read fails on that is refused (#136). It used to go on with an empty scope.
-                            const auto offlineShownBefore = config::theSettings.uiSettings.showOfflineTracks.get();
-                            config::theSettings.uiSettings.showOfflineTracks.set(true);
+                            // With the setting as it is, offline tracks hidden or not: a scan does not read through
+                            // the views' offline filter (#184), so it does not need the temp table that filter names,
+                            // which this library does not have.
                             report.check(runScan(healthy, {healthyFolder}),
                                 "and the same scan runs against it, so the refusal is the broken cache and not scanning as such");
-                            config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
                         }
                     }
                 }
@@ -15019,11 +15253,7 @@ namespace jucyaudio
 
                     std::atomic<bool> neverCancel{false};
                     TrackScanner scanner{scanning};
-                    // Offline tracks shown while it runs, for the reason given at the healthy scan above (#136).
-                    const auto offlineShownBefore = config::theSettings.uiSettings.showOfflineTracks.get();
-                    config::theSettings.uiSettings.showOfflineTracks.set(true);
                     const bool scanSucceeded = scanner.scan({rootAId, rootBId}, false, true, nullptr, nullptr, &neverCancel);
-                    config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
 
                     spdlog::set_default_logger(previousLogger);
                     spdlog::drop("selftest-capture");

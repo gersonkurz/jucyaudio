@@ -15,6 +15,7 @@ namespace jucyaudio
             ~SqliteLibraryRootManager() override = default;
 
             std::vector<LibraryRootInfo> getAllRoots() const override;
+            DbResult getRootPaths(std::vector<std::string> &paths) const override;
             std::optional<LibraryRootInfo> addRoot(std::string_view path) override;
             bool updateRootPath(LibraryRootId rootId, std::string_view newPath) override;
             bool removeRoot(LibraryRootId rootId) override;
