@@ -6469,6 +6469,128 @@ namespace jucyaudio
                         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
                         report.check(true, std::format("#131: (measurement) 500 folder nodes made and asked whether they can expand: {:.1f} ms", elapsed));
                     }
+
+                    // Which root a folder belongs to (#185). Two roots, the name of one the beginning of the
+                    // other's: 'Music' is not on disk and so offline, 'Music2' is there. A folder node took the
+                    // status of the first root whose path its own began with, and the roots come sorted by path.
+                    // 'Music3' is there too and is stored with a separator at its end.
+                    {
+                        auto &folders = theTrackLibrary.getFolderDatabase();
+                        auto &rootManager = theTrackLibrary.getLibraryRootManager();
+                        const auto countOf = [&](const char *sql)
+                        {
+                            SqliteStatement statement{connection131, sql};
+                            return statement.getNextResult() ? statement.getInt64(0) : int64_t{-1};
+                        };
+                        const auto tracksBefore = countOf("SELECT COUNT(*) FROM Tracks");
+                        const auto foldersBefore = countOf("SELECT COUNT(*) FROM Folders");
+
+                        const auto base185 = selfTestRoot / "roots185";
+                        std::error_code made185;
+                        std::filesystem::create_directories(base185 / "Music2" / "Sub", made185);
+                        std::filesystem::create_directories(base185 / "Music3" / "Sub", made185);
+                        const auto offlineRoot = rootManager.addRoot(pathToString(base185 / "Music"));
+                        const auto onlineRoot = rootManager.addRoot(pathToString(base185 / "Music2"));
+                        const auto trailingRoot =
+                            rootManager.addRoot(pathToString(base185 / "Music3") + static_cast<char>(std::filesystem::path::preferred_separator));
+                        rootManager.refreshRootStatuses();
+
+                        // Every folder made here, so that exactly these are removed again.
+                        std::vector<FolderId> made;
+                        const auto folderFor = [&](const std::filesystem::path &path)
+                        {
+                            const auto id = folders.findOrCreateFolderByPath(path);
+                            if (id > 0 && std::ranges::find(made, id) == made.end())
+                            {
+                                made.push_back(id);
+                            }
+                            return id;
+                        };
+                        const auto onlineOf = [&](FolderId id)
+                        {
+                            const auto info = folders.getFolderById(id);
+                            if (!info)
+                            {
+                                return -1;
+                            }
+                            INavigationNode *node = new VirtualFolderNode{nullptr, *info};
+                            EnsureNodeIsReleased releaseNode{node};
+                            return node->isOnline() ? 1 : 0;
+                        };
+                        // Parents first: a folder made on the way to another is not in the list otherwise.
+                        const int aboveBoth = onlineOf(folderFor(base185));
+                        const int offlineItself = onlineOf(folderFor(base185 / "Music"));
+                        const int underOffline = onlineOf(folderFor(base185 / "Music" / "Sub"));
+                        const int onlineItself = onlineOf(folderFor(base185 / "Music2"));
+                        const int underOnline = onlineOf(folderFor(base185 / "Music2" / "Sub"));
+                        const int trailingItself = onlineOf(folderFor(base185 / "Music3"));
+                        const int underTrailing = onlineOf(folderFor(base185 / "Music3" / "Sub"));
+                        report.check(!made185 && offlineRoot && onlineRoot && underOffline == 0 && offlineItself == 0 && underOnline == 1 &&
+                                         onlineItself == 1 && aboveBoth == 0,
+                            std::format("#185: a folder takes the online status of the root it is below, not of one whose name its root's begins with "
+                                        "(below the offline 'Music': {}, 'Music' itself: {}, below the online 'Music2': {}, 'Music2' itself: {}, above "
+                                        "both: {}; 1 online, 0 offline)",
+                                underOffline,
+                                offlineItself,
+                                underOnline,
+                                onlineItself,
+                                aboveBoth));
+                        report.check(trailingRoot && trailingItself == 1 && underTrailing == 1,
+                            std::format("#185: a root stored with a separator at its end has its folders (stored as '{}'; the folder itself: {}, a folder "
+                                        "below it: {})",
+                                trailingRoot ? trailingRoot->path : std::string{},
+                                trailingItself,
+                                underTrailing));
+
+                        // Two folders of a damaged database that name each other as parent, below no root. The
+                        // walk has to end.
+                        const auto loopOuter = folderFor(base185 / "Loop");
+                        const auto loopInner = folderFor(base185 / "Loop" / "Inner");
+                        const auto outerBefore = folders.getFolderById(loopOuter);
+                        const auto reparent = [&](FolderId folder, FolderId parent)
+                        {
+                            SqliteStatement statement{connection131, "UPDATE Folders SET parent_id = ? WHERE folder_id = ?"};
+                            statement.addParam(parent);
+                            statement.addParam(folder);
+                            const bool done = statement.execute();
+                            folders.invalidateCache();
+                            return done;
+                        };
+                        const bool looped = outerBefore && reparent(loopOuter, loopInner);
+                        const auto innerInLoop = looped ? folders.getFolderById(loopInner) : std::nullopt;
+                        const bool parentsLoop = innerInLoop && innerInLoop->parentId == loopOuter;
+                        const int inLoop = looped ? onlineOf(loopInner) : -1;
+                        const bool unlooped = looped && reparent(loopOuter, outerBefore->parentId);
+                        report.check(looped && unlooped && parentsLoop && inLoop == 0,
+                            std::format("#185: two folders that name each other as parent are offline, and asking ends (the folder cache hands out the "
+                                        "looping row: {}, answer: {})",
+                                parentsLoop,
+                                inLoop));
+
+                        // Away again: the roots, and the folders made here and no others.
+                        const bool removed = offlineRoot && onlineRoot && trailingRoot && rootManager.removeRoot(offlineRoot->id) &&
+                                             rootManager.removeRoot(onlineRoot->id) && rootManager.removeRoot(trailingRoot->id);
+                        rootManager.refreshRootStatuses();
+                        bool cleared = true;
+                        for (const auto id : made | std::views::reverse)
+                        {
+                            SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                            statement.addParam(id);
+                            cleared = statement.execute() && cleared;
+                        }
+                        folders.invalidateCache();
+                        const auto tracksAfter = countOf("SELECT COUNT(*) FROM Tracks");
+                        const auto foldersAfter = countOf("SELECT COUNT(*) FROM Folders");
+                        report.check(removed && cleared && made.size() == 9 && tracksAfter == tracksBefore && foldersAfter == foldersBefore &&
+                                         folders.getFolderById(rootFolderId).has_value(),
+                            std::format("#185: the check leaves the library as it found it ({} folder(s) made and removed; tracks {} then {}, folders {} then "
+                                        "{})",
+                                made.size(),
+                                tracksBefore,
+                                tracksAfter,
+                                foldersBefore,
+                                foldersAfter));
+                    }
                 }
 
                 // --- The file check writes its changes in batches, and progress reports do not queue up (#140) ---

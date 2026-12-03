@@ -1,8 +1,9 @@
 #include <Database/Nodes/VirtualFolderNode.h>
 #include <Database/TrackLibrary.h>
+#include <Utils/AssortedUtils.h>
 #include <spdlog/spdlog.h>
-#include <algorithm>
-#include <cctype>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace jucyaudio
 {
@@ -81,64 +82,50 @@ namespace jucyaudio
 
         bool VirtualFolderNode::isOnline() const
         {
-            // Use cached value if available
             if (m_onlineStatusCached)
             {
-                //spdlog::debug("VirtualFolderNode::isOnline for '{}' (ID {}): returning cached value {}", 
-                 //            getName(), m_folderId, m_isOnline);
                 return m_isOnline;
             }
+            m_onlineStatusCached = true;
+            m_isOnline = false;
 
-            //spdlog::info("VirtualFolderNode::isOnline checking folder '{}' (ID {})", getName(), m_folderId);
+            // A folder belongs to the nearest folder at or above it that is a library root, which is how
+            // rebuildOfflineFoldersTable decides it for the tracks: by the hierarchy, with the root's folder found
+            // under the same key findOrCreateFolderByPath files it under. It was the first root whose path the
+            // folder's path began with, so a folder under 'C:\Music2' took the status of 'C:\Music' (#185).
+            std::unordered_map<std::string, bool> onlineFromRootPath;
+            for (const auto &root : theTrackLibrary.getLibraryRootManager().getAllRoots())
+            {
+                // A root stored with a separator at its end ('C:\Music\') is the folder without it: that is the
+                // parent the folders below it have. A drive's root keeps its separator, being its own parent.
+                auto rootPath = pathFromString(root.path);
+                if (!rootPath.has_filename() && rootPath.parent_path() != rootPath)
+                {
+                    rootPath = rootPath.parent_path();
+                }
+                onlineFromRootPath.emplace(normalizeForCache(pathToString(rootPath)), root.isOnline);
+            }
 
-            // Get the folder's full path
-            auto &folderDb = theTrackLibrary.getFolderDatabase();
+            const auto &folderDb = theTrackLibrary.getFolderDatabase();
             auto folderInfo = folderDb.getFolderById(m_folderId);
             if (!folderInfo)
             {
-                spdlog::warn("  Folder ID {} not found in database", m_folderId);
-                m_isOnline = false;
-                m_onlineStatusCached = true;
+                spdlog::warn("VirtualFolderNode::isOnline: folder ID {} not found in database", m_folderId);
                 return false;
             }
-
-            const std::string folderPath = folderInfo->path;
-            //spdlog::info("  Folder path: '{}'", folderPath);
-
-            // Check which library root this folder belongs to
-            auto &rootManager = theTrackLibrary.getLibraryRootManager();
-            const auto roots = rootManager.getAllRoots();
-            
-            //spdlog::info("  Checking against {} library roots", roots.size());
-            
-            for (const auto &root : roots)
+            // Each folder once: nothing in the schema keeps two rows of a damaged database from naming each other
+            // as parent, and this runs on the message thread.
+            std::unordered_set<FolderId> visited;
+            for (; folderInfo && visited.insert(folderInfo->folderId).second; folderInfo = folderDb.getFolderById(folderInfo->parentId))
             {
-                //spdlog::debug("    Comparing folder '{}' with root '{}' (online: {})", 
-                //             folderPath, root.path, root.isOnline);
-                
-                // Case-insensitive comparison for macOS/Windows
-                // Convert both to lowercase for comparison
-                std::string folderLower = folderPath;
-                std::string rootLower = root.path;
-                std::transform(folderLower.begin(), folderLower.end(), folderLower.begin(), ::tolower);
-                std::transform(rootLower.begin(), rootLower.end(), rootLower.begin(), ::tolower);
-                
-                // Check if the folder path starts with this root path
-                if (folderLower.find(rootLower) == 0)
+                if (const auto root = onlineFromRootPath.find(folderInfo->path); root != onlineFromRootPath.end())
                 {
-                    // This folder belongs to this root - check if root is online
-                    m_isOnline = root.isOnline;
-                    m_onlineStatusCached = true;
-                    //spdlog::info("  -> Folder belongs to root '{}', isOnline = {}", 
-                    //            root.path, m_isOnline);
+                    m_isOnline = root->second;
                     return m_isOnline;
                 }
             }
 
-            // Folder doesn't belong to any root - consider it offline
-            spdlog::warn("  -> Folder doesn't belong to any root, marking as OFFLINE");
-            m_isOnline = false;
-            m_onlineStatusCached = true;
+            spdlog::warn("VirtualFolderNode::isOnline: folder ID {} is below no library root, treated as offline", m_folderId);
             return false;
         }
 
