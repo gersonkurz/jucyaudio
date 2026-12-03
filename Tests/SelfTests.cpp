@@ -6108,6 +6108,116 @@ namespace jucyaudio
                 report.check(logged == 0, std::format("#90: and neither logs anything about its SQL at info level ({} lines)", logged));
             }
 
+            // --- Rendering a cell logs nothing and gives the text the node gives for it (#142) ---
+            //
+            // getCellRenderInfo runs for every cell of every painted row. LibraryNode logged one info line per
+            // row and VirtualFolderNode up to three, and LibraryNode looked the row's track up twice.
+            {
+                const auto previousLogger = spdlog::default_logger();
+                auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                auto captureSinks = previousLogger->sinks();
+                captureSinks.push_back(ring);
+                auto capture = std::make_shared<spdlog::logger>("selftest-capture-142", captureSinks.begin(), captureSinks.end());
+                capture->set_level(spdlog::level::info);
+
+                int cells{0};
+                int texts{0};
+                int mismatches{0};
+                int titles{0};
+                const auto renderRows = [&](INavigationNode &node)
+                {
+                    int64_t rows = 0;
+                    if (!node.prepareToShowData() || !node.getNumberOfRows(rows))
+                    {
+                        return int64_t{-1};
+                    }
+                    const auto columns = static_cast<ColumnIndex_t>(node.getColumns().size());
+                    spdlog::set_default_logger(capture);
+                    for (RowIndex_t row = 0; row < std::min<int64_t>(rows, 8); ++row)
+                    {
+                        for (ColumnIndex_t column = 0; column < columns; ++column)
+                        {
+                            const auto info = node.getCellRenderInfo(row, column);
+                            ++cells;
+                            texts += info.text.empty() ? 0 : 1;
+                            if (const auto trackId = node.getTrackIdForRow(row); column == 0 && trackId > 0)
+                            {
+                                // Column 0 is the title, which the database can confirm independently of the node.
+                                const auto stored = theTrackLibrary.getTrackDatabase().getTrackById(trackId);
+                                ++titles;
+                                mismatches += stored.has_value() && stored->title == info.text ? 0 : 1;
+                            }
+                        }
+                    }
+                    spdlog::set_default_logger(previousLogger);
+                    return rows;
+                };
+
+                INavigationNode *libraryNode = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseLibraryNode{libraryNode};
+                const auto libraryRows = renderRows(*libraryNode);
+                int64_t folderRows = -1;
+                if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                {
+                    INavigationNode *folderNode = new VirtualFolderNode{nullptr, *rootInfo};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    folderRows = renderRows(*folderNode);
+                }
+                // The folder of the library's first track, so that a folder view's track rows are rendered too.
+                const int titlesBeforeTrackFolder = titles;
+                int64_t trackFolderRows = -1;
+                const auto firstTrack = theTrackLibrary.getTrackDatabase().getTrackById(libraryNode->getTrackIdForRow(0));
+                if (const auto trackFolder = firstTrack ? theTrackLibrary.getFolderDatabase().getFolderById(firstTrack->folderId) : std::nullopt)
+                {
+                    INavigationNode *folderNode = new VirtualFolderNode{nullptr, *trackFolder};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    trackFolderRows = renderRows(*folderNode);
+                }
+                const int folderTitles = titles - titlesBeforeTrackFolder;
+                spdlog::drop("selftest-capture-142");
+
+                const auto lines = ring->last_formatted();
+                const auto logged = std::ranges::count_if(lines,
+                    [](const std::string &line)
+                    {
+                        return line.find("getCellRenderInfo") != std::string::npos;
+                    });
+                report.check(
+                    libraryRows > 0 && folderRows > 0 && trackFolderRows > 0 && texts > 0 && titles > folderTitles && folderTitles > 0 && mismatches == 0,
+                    std::format(
+                        "#142: the cells of a library view and a folder view render, and a track row's title is the stored one ({} and {} rows, {} cells, "
+                        "{} with text, {} titles compared, {} of them in a folder view of {} rows, {} that differ)",
+                        libraryRows,
+                        folderRows,
+                        cells,
+                        texts,
+                        titles,
+                        folderTitles,
+                        trackFolderRows,
+                        mismatches));
+                report.check(logged == 0, std::format("#142: and rendering them logs nothing ({} lines)", logged));
+
+                // The row state is decided from the filename's ending, as before: exactly ".mp3" or ".MP3".
+                struct StateProbe final : LibraryNode
+                {
+                    using LibraryNode::renderStateForTrack;
+                };
+                const auto stateOf = [](std::string filename, int bitrate, bool missing = false)
+                {
+                    TrackInfo track{};
+                    track.filename = std::move(filename);
+                    track.bitrate = bitrate;
+                    track.is_missing = missing;
+                    return StateProbe::renderStateForTrack(&track);
+                };
+                report.check(stateOf("a.mp3", 128) == RenderState::Subdued && stateOf("A.MP3", 192) == RenderState::Subdued &&
+                                 stateOf("a.mp3", 320) == RenderState::Normal && stateOf("a.Mp3", 128) == RenderState::Normal &&
+                                 stateOf("mp3", 128) == RenderState::Normal && stateOf("aMP3", 128) == RenderState::Normal &&
+                                 stateOf("", 128) == RenderState::Normal && stateOf("a.wav", 128) == RenderState::Normal &&
+                                 stateOf("a.mp3", 128, true) == RenderState::Accent && StateProbe::renderStateForTrack(nullptr) == RenderState::Normal,
+                    "#142: a row is subdued for an .mp3 or .MP3 below 320 kbps, accented when missing, and normal otherwise");
+            }
+
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
             spdlog::info("[SelfTest] Finished with {} failure(s). Results: {}", report.failures(), pathToString(resultsPath));
             return report.failures() == 0 ? 0 : 1;

@@ -315,18 +315,11 @@ namespace jucyaudio
 
         CellRenderInfo LibraryNode::getCellRenderInfo(RowIndex_t rowIndex, ColumnIndex_t columnIndex) const
         {
+            // Called for every cell of every painted row: one lookup of the row's track serves the text
+            // and the state, and nothing is logged (#142).
             const auto track = getTrackInfoForRow(rowIndex);
 
-            if (columnIndex == 0)
-            {
-                spdlog::info("LibraryNode::getCellRenderInfo rowIndex={}, track={}, trackId={}",
-                            rowIndex, (void*)track, track ? track->trackId : -1);
-            }
-
-            return {
-                .text = getCellText(rowIndex, columnIndex),
-                .state = renderStateForTrack(track)
-            };
+            return {.text = getCellTextForTrack(track, columnIndex), .state = renderStateForTrack(track)};
         }
 
         RenderState LibraryNode::renderStateForTrack(const TrackInfo *track)
@@ -349,9 +342,7 @@ namespace jucyaudio
             // Check if this is an MP3 track by looking at the filename extension
             // TODO: codec_name field is empty in database - should be populated during scanning
             const auto& filename = track->filename;
-            const bool isMp3 = (filename.size() >= 4 &&
-                               (filename.substr(filename.size() - 4) == ".mp3" ||
-                                filename.substr(filename.size() - 4) == ".MP3"));
+            const bool isMp3 = filename.ends_with(".mp3") || filename.ends_with(".MP3");
 
             // MP3 tracks below 320 kbps are shown in subdued (gray) color to make high-quality tracks stand out
             if (isMp3 && track->bitrate < 320)

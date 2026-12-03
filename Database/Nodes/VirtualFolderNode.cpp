@@ -265,14 +265,6 @@ namespace jucyaudio
             else if (columnIndex == 2) columnName = "album_title";
             // For all other columns, we'll return empty text for folder rows
             RowType rowType = getRowType(rowIndex);
-
-            if (columnIndex == 0)  // Only log for title column to reduce noise
-            {
-                const char* rowTypeStr = (rowType == RowType::ParentFolder) ? "ParentFolder" :
-                                         (rowType == RowType::ChildFolder) ? "ChildFolder" : "Track";
-                spdlog::info("VirtualFolderNode::getCellRenderInfo row={}, column={}, rowType={}, hasParent={}, childFolders={}",
-                             rowIndex, columnIndex, rowTypeStr, hasParent(), m_childFolders.size());
-            }
             
             if (rowType == RowType::ParentFolder)
             {
@@ -304,9 +296,9 @@ namespace jucyaudio
                     {
                         info.text = "📁 " + childFolder.name;
 
-                        // Check if folder should be grayed out due to filter
-                        const auto currentSearchTerms = getCurrentSearchTerms();
-                        if (!currentSearchTerms.empty() && m_visibleFolderIds.find(childFolder.folderId) == m_visibleFolderIds.end())
+                        // Check if folder should be grayed out due to filter. The terms are read in
+                        // place: getCurrentSearchTerms() returns a copy, and this runs per painted cell (#142).
+                        if (!m_queryArgs.searchTerms.empty() && m_visibleFolderIds.find(childFolder.folderId) == m_visibleFolderIds.end())
                         {
                             info.state = RenderState::Subdued;
                         }
@@ -334,29 +326,13 @@ namespace jucyaudio
                 trackOffset += getChildFolderCount();
                 int64_t adjustedIndex = rowIndex - trackOffset;
 
-                if (columnIndex == 0)
-                {
-                    spdlog::info("VirtualFolderNode::getCellRenderInfo - row {} -> adjustedIndex={}, trackOffset={}",
-                                rowIndex, adjustedIndex, trackOffset);
-                }
-
                 // Call base class getTrackInfoForRow directly (not via virtual dispatch)
                 const auto track = LibraryNode::getTrackInfoForRow(adjustedIndex);
 
                 // Both of these avoid virtual dispatch, for the same reason the row index had to be
                 // adjusted by hand above. renderStateForTrack is static and shared with LibraryNode, so
                 // the two cannot drift apart - this used to be a second copy of the same rules.
-                CellRenderInfo result = {
-                    .text = LibraryNode::getCellTextForTrack(track, columnIndex),
-                    .state = LibraryNode::renderStateForTrack(track)
-                };
-
-                if (columnIndex == 0)
-                {
-                    spdlog::info("VirtualFolderNode::getCellRenderInfo - row {} returned text='{}'", rowIndex, result.text);
-                }
-
-                return result;
+                return {.text = LibraryNode::getCellTextForTrack(track, columnIndex), .state = LibraryNode::renderStateForTrack(track)};
             }
             
             return info;
