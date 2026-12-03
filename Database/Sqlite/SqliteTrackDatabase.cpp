@@ -17,6 +17,7 @@
 #include <cstring>  // For std::memcmp/std::memcpy
 #include <format>   // For the per-column album merge statements in the v31 migration
 #include <ranges>
+#include <span>
 #include <spdlog/spdlog.h>
 #include <unordered_map>
 
@@ -4597,6 +4598,10 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
+            if (args.usePaging)
+            {
+                results.reserve(QUERY_PAGE_SIZE);
+            }
             while (stmt.getNextResult())
             {
                 results.emplace_back(trackInfoFromStatement(stmt));

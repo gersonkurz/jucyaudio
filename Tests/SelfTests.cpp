@@ -15384,6 +15384,168 @@ namespace jucyaudio
                 }
             }
 
+            // --- #127: a library view holds two pages, so rows on both sides of a page boundary load each page once ---
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb));
+                const std::vector<SortOrderInfo> byYear{SortOrderInfo{"year", false}};
+                const auto idsOf = [&](const std::vector<SortOrderInfo> &sort, const std::vector<RowIndex_t> &rowsWanted)
+                {
+                    // A node of its own for each row, so nothing it answers comes from a page held for another row.
+                    std::vector<TrackId> ids;
+                    for (const auto row : rowsWanted)
+                    {
+                        INavigationNode *fresh = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                        EnsureNodeIsReleased releaseFresh{fresh};
+                        ids.push_back(fresh->prepareToShowData() && fresh->setSortOrder(sort) ? fresh->getTrackIdForRow(row) : -1);
+                    }
+                    return ids;
+                };
+                INavigationNode *node = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseNode{node};
+                int64_t rows = 0;
+                const bool shown = node->prepareToShowData() && node->setSortOrder(byYear) && node->getNumberOfRows(rows) &&
+                                   static_cast<size_t>(rows) > 2 * QUERY_PAGE_SIZE + 10;
+                const RowIndex_t lastOfFirst{QUERY_PAGE_SIZE - 1};
+                const RowIndex_t firstOfSecond{QUERY_PAGE_SIZE};
+                const RowIndex_t onThird{2 * QUERY_PAGE_SIZE + 5};
+                const auto statementsFor = [&](RowIndex_t row, TrackId &shownThere)
+                {
+                    return SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            shownThere = node->getTrackIdForRow(row);
+                        });
+                };
+
+                // Twenty paints of a viewport across the boundary: each page and its tags are read once.
+                const auto expected = idsOf(byYear, {lastOfFirst, firstOfSecond, onThird});
+                int acrossBoundary{0};
+                bool rightRows{shown};
+                for (int paint = 0; shown && paint < 20; ++paint)
+                {
+                    TrackId above{-1};
+                    TrackId below{-1};
+                    acrossBoundary += statementsFor(lastOfFirst, above);
+                    acrossBoundary += statementsFor(firstOfSecond, below);
+                    rightRows = rightRows && above == expected[0] && below == expected[1];
+                }
+                report.check(shown && rightRows && acrossBoundary == 4,
+                    std::format("#127: twenty paints of the rows on both sides of a page boundary read each page once ({} statement(s), rows {})",
+                        acrossBoundary,
+                        rightRows ? "right" : "wrong"));
+
+                // Two pages, not more: a third page takes the place of the one used longest ago.
+                TrackId third{-1};
+                TrackId second{-1};
+                TrackId first{-1};
+                const auto forThird = shown ? statementsFor(onThird, third) : -1;
+                const auto forSecondAgain = shown ? statementsFor(firstOfSecond, second) : -1;
+                const auto forFirstAgain = shown ? statementsFor(lastOfFirst, first) : -1;
+                report.check(shown && forThird == 2 && forSecondAgain == 0 && forFirstAgain == 2 && third == expected[2] && second == expected[1] &&
+                                 first == expected[0],
+                    std::format("#127: a third page is loaded, the page left for it is still held and the one before that is not ({}, {} and {} "
+                                "statement(s))",
+                        forThird,
+                        forSecondAgain,
+                        forFirstAgain));
+
+                // A page whose read failed is not kept. Held now: the first page, with the second as the other one.
+                // The offline-folder table every track statement names is moved aside, so the read of the third
+                // page fails; then it is put back, the view goes to the first page and returns to the third. That
+                // has to read the third page again, where keeping the failed page would show its nothing.
+                {
+                    const bool broken = shown && connection.execute("ALTER TABLE temp.OfflineFolders RENAME TO OfflineFoldersAside;");
+                    TrackId duringFailure{-1};
+                    if (broken)
+                    {
+                        std::ignore = statementsFor(onThird, duringFailure);
+                    }
+                    const bool mended = broken && connection.execute("ALTER TABLE temp.OfflineFoldersAside RENAME TO OfflineFolders;");
+                    TrackId back{-1};
+                    TrackId retried{-1};
+                    const auto forBack = mended ? statementsFor(lastOfFirst, back) : -1;
+                    const auto forRetry = mended ? statementsFor(onThird, retried) : -1;
+                    report.check(broken && mended && duringFailure != expected[2] && back == expected[0] && retried == expected[2] && forRetry == 2,
+                        std::format("#127: a page whose read failed is read again when the view returns to it (showed track {} while it failed, "
+                                    "{} afterwards, wanted {}; {} statement(s) to go back to the first page, {} to return)",
+                            duringFailure,
+                            retried,
+                            expected[2],
+                            forBack,
+                            forRetry));
+
+                    // And refreshCache(true): its page is no more reusable than any other when its read failed.
+                    const bool brokenAgain = mended && connection.execute("ALTER TABLE temp.OfflineFolders RENAME TO OfflineFoldersAside;");
+                    if (brokenAgain)
+                    {
+                        node->refreshCache(true); // reads the third page, and fails
+                    }
+                    const bool mendedAgain = brokenAgain && connection.execute("ALTER TABLE temp.OfflineFoldersAside RENAME TO OfflineFolders;");
+                    TrackId backAgain{-1};
+                    TrackId retriedAgain{-1};
+                    const auto forBackAgain = mendedAgain ? statementsFor(lastOfFirst, backAgain) : -1;
+                    const auto forRetryAgain = mendedAgain ? statementsFor(onThird, retriedAgain) : -1;
+                    report.check(
+                        brokenAgain && mendedAgain && backAgain == expected[0] && forBackAgain == 2 && retriedAgain == expected[2] && forRetryAgain == 2,
+                        std::format("#127: and so is a page that refreshCache(true) failed to read (track {} afterwards, wanted {}; {} and {} "
+                                    "statement(s))",
+                            retriedAgain,
+                            expected[2],
+                            forBackAgain,
+                            forRetryAgain));
+
+                    // Back to the first page held and the second as the other one, for what follows.
+                    std::ignore = node->getTrackIdForRow(firstOfSecond);
+                    std::ignore = node->getTrackIdForRow(lastOfFirst);
+                }
+
+                // A new sort order drops both pages. Held now: the first page, and the second as the other one.
+                const std::vector<SortOrderInfo> byYearDescending{SortOrderInfo{"year", true}};
+                const auto expectedDescending = idsOf(byYearDescending, {lastOfFirst, firstOfSecond});
+                const bool resorted = shown && node->setSortOrder(byYearDescending);
+                TrackId aboveResorted{-1};
+                TrackId belowResorted{-1};
+                // The first page first: the stale page a missing drop would leave behind is the second one, and it is only served when asked for after another
+                // page was loaded.
+                const auto forFirstResorted = resorted ? statementsFor(lastOfFirst, aboveResorted) : -1;
+                const auto forSecondResorted = resorted ? statementsFor(firstOfSecond, belowResorted) : -1;
+                const auto afterSort = forFirstResorted + forSecondResorted;
+                report.check(resorted && afterSort == 4 && aboveResorted == expectedDescending[0] && belowResorted == expectedDescending[1] &&
+                                 expectedDescending[0] != expected[0] && expectedDescending[1] != expected[1],
+                    std::format("#127: a new sort order drops both pages; the rows across the boundary are read again and are the new ones ({} "
+                                "statement(s))",
+                        afterSort));
+
+                // refreshCache(true) drops the other page too. The track on the third page is given the highest
+                // year behind the node's back, which makes it row 0 of this descending view; the node holds the
+                // second page (held, asked for last) and the first (other). refreshCache reads the held page again,
+                // so row 0 is only right if the other page was dropped: it has to be read again and show that track.
+                {
+                    const bool pagesHeld = resorted && node->getTrackIdForRow(lastOfFirst) == expectedDescending[0] &&
+                                           node->getTrackIdForRow(firstOfSecond) == expectedDescending[1];
+                    const TrackId moved = pagesHeld ? idsOf(byYearDescending, {onThird})[0] : -1;
+                    int originalYear{-1};
+                    {
+                        SqliteStatement readYear{direct, std::format("SELECT year FROM Tracks WHERE track_id = {};", moved)};
+                        if (readYear.isValid() && readYear.getNextResult())
+                        {
+                            originalYear = readYear.getInt32(0);
+                        }
+                    }
+                    const bool changed =
+                        moved > 0 && originalYear > 0 && direct.execute(std::format("UPDATE Tracks SET year = 9999 WHERE track_id = {};", moved));
+                    if (changed)
+                    {
+                        node->refreshCache(true);
+                    }
+                    const TrackId nowFirst = changed ? node->getTrackIdForRow(0) : -1;
+                    const bool restored = !changed || direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", originalYear, moved));
+                    report.check(changed && nowFirst == moved && restored,
+                        std::format(
+                            "#127: refreshCache(true) drops the other page as well (row 0 shows track {}, the track moved there is {})", nowFirst, moved));
+                }
+            }
+
             // --- T5a: rows without a position are repaired where they are shown, not by the saved sort ---
             {
                 // Saved sort title ascending; half the rows lose their position. track_id order and title

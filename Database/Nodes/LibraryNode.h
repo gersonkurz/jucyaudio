@@ -82,7 +82,17 @@ namespace jucyaudio
             bool deleteTracksFromLibrary(const std::vector<TrackId> &trackIds, bool deleteFiles, size_t &filesNotDeleted) override;
 
         private:
+            /// The page of the view that was asked for last, at m_queryArgs.offset.
             mutable std::vector<TrackInfo> m_tracks;
+            /// The page held before that one, so that rows on both sides of a page boundary can be shown
+            /// without loading either page again. Valid while m_otherPageOffset has a value.
+            mutable std::vector<TrackInfo> m_otherPage;
+            mutable std::optional<RowIndex_t> m_otherPageOffset;
+            /// Whether the read that filled m_tracks succeeded. A page that it did not is not kept as the
+            /// other page, so it is read again when it is next asked for.
+            mutable bool m_heldPageRead{false};
+            void loadHeldPage() const;
+            void dropOtherPage() const;
 
         protected:
             mutable bool m_bCacheInitialized{false};

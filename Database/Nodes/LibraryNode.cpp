@@ -459,42 +459,73 @@ namespace jucyaudio
 
         const TrackInfo *LibraryNode::getTrackInfoForRow(RowIndex_t rowIndex) const
         {
-            //const auto start{std::chrono::high_resolution_clock::now()};
-
-            // if the cache is invalid, or the rowIndex is out of bounds, we need to retrieve the rows
-            const auto refreshCache = !m_bCacheInitialized || (rowIndex < m_queryArgs.offset) || (rowIndex >= m_queryArgs.offset + QUERY_PAGE_SIZE);
-            if (refreshCache)
+            // Whatever invalidated the held page - a new sort, a new search, a lookup that wants a fresh
+            // read - made the other page as old.
+            if (!m_bCacheInitialized)
             {
-                //const auto startGetTracks{std::chrono::high_resolution_clock::now()};
-                volatile auto temp = rowIndex / QUERY_PAGE_SIZE;
-                m_queryArgs.offset = temp * QUERY_PAGE_SIZE;
-                //spdlog::debug("LibraryNode::getTrackInfoForRow - refreshing cache for rowIndex {}, setting offset to {}", 
-                //             rowIndex, m_queryArgs.offset);
-                // we should maybe switch the limit from a variable to a constant: this is an implementation detail
-                // callers of our library shouldn't need to know about this
-                m_tracks = theTrackLibrary.getTracks(m_queryArgs);
-                //spdlog::info("LibraryNode::getTrackInfoForRow - loaded {} tracks for offset {}", m_tracks.size(), m_queryArgs.offset);
-                m_bCacheInitialized = true;
-                //const auto endGetTracks{std::chrono::high_resolution_clock::now()};
-                //const auto durationGetTracks{std::chrono::duration_cast<std::chrono::milliseconds>(endGetTracks - startGetTracks)};
-                //spdlog::info("LibraryNode::getTrackInfoForRow cache refresh took {} ms", durationGetTracks.count());
+                dropOtherPage();
             }
+
+            const auto wantedOffset = (rowIndex / QUERY_PAGE_SIZE) * QUERY_PAGE_SIZE;
+            if (!m_bCacheInitialized || wantedOffset != m_queryArgs.offset)
+            {
+                // The page being left is kept as the other page. Rows on both sides of a page boundary are
+                // on screen together for as long as the view is scrolled across it, and with one page held
+                // every paint loaded both pages again, one evicting the other (#127). Two pages are enough
+                // for that: a viewport is far shorter than a page, so it never shows three.
+                //
+                // Only a page whose read succeeded is kept. One that failed - empty, cut short, or without
+                // its tags - is shown for as long as it is the held page, as it always was, and read again
+                // the next time it is asked for.
+                const bool otherIsWanted = m_bCacheInitialized && m_otherPageOffset == wantedOffset;
+                if (m_bCacheInitialized)
+                {
+                    std::swap(m_tracks, m_otherPage);
+                    if (m_heldPageRead)
+                    {
+                        m_otherPageOffset = m_queryArgs.offset;
+                    }
+                    else
+                    {
+                        dropOtherPage();
+                    }
+                }
+                m_queryArgs.offset = wantedOffset;
+                if (otherIsWanted)
+                {
+                    m_heldPageRead = true; // or it would not have been kept
+                }
+                else
+                {
+                    loadHeldPage();
+                }
+                m_bCacheInitialized = true;
+            }
+
             const auto targetIndex = rowIndex - m_queryArgs.offset;
-
-            //spdlog::info("LibraryNode::getTrackInfoForRow - rowIndex={}, offset={}, targetIndex={}, cache.size()={}",
-            //            rowIndex, m_queryArgs.offset, targetIndex, m_tracks.size());
-
             if (targetIndex >= m_tracks.size())
             {
                 spdlog::warn("Target index {} is out of bounds for the current track cache size {} (rowIndex={}, offset={})",
-                            targetIndex, m_tracks.size(), rowIndex, m_queryArgs.offset);
+                    targetIndex,
+                    m_tracks.size(),
+                    rowIndex,
+                    m_queryArgs.offset);
                 return nullptr;
             }
-            //const auto end{std::chrono::high_resolution_clock::now()};
-            //const auto duration{std::chrono::duration_cast<std::chrono::microseconds>(end - start)};
-            //if (duration.count() > 100)
-                // spdlog::info("LibraryNode::getTrackInfoForRow for row {} took {} us", rowIndex, duration.count());
             return &m_tracks[targetIndex];
+        }
+
+        void LibraryNode::loadHeldPage() const
+        {
+            // The form of getTracks that says whether the read worked. What a failed read did return
+            // stays in m_tracks and is shown.
+            m_heldPageRead = theTrackLibrary.getTracks(m_queryArgs, m_tracks).isOk();
+        }
+
+        void LibraryNode::dropOtherPage() const
+        {
+            m_otherPage.clear();
+            m_otherPageOffset.reset();
         }
 
         std::optional<RowIndex_t> LibraryNode::getRowForTrackId(TrackId trackId) const
@@ -596,7 +627,8 @@ namespace jucyaudio
             const auto refreshCache = !m_bCacheInitialized || flushCache;
             if (refreshCache)
             {
-                m_tracks = theTrackLibrary.getTracks(m_queryArgs);
+                dropOtherPage();
+                loadHeldPage();
                 m_bCacheInitialized = true;
                 if (flushCache)
                 {

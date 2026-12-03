@@ -337,6 +337,15 @@ namespace jucyaudio
             // Track change callback for playlist mode - update UI when track changes
             m_playbackController.onCurrentTrackChanged = [this](TrackId trackId, [[maybe_unused]] size_t index)
             {
+                // The controller has just written the track's last_played. Read the view's rows again before the
+                // highlight looks the track up, as playing a single row does; the node holds two pages and
+                // scrolling between them reads neither again (#127).
+                if (m_currentNode)
+                {
+                    m_currentNode->refreshCache(true);
+                    m_dataViewComponent.refreshView();
+                }
+
                 // Update track highlight in DataView
                 m_dataViewComponent.setPlayingTrackId(trackId);
 
@@ -644,7 +653,7 @@ namespace jucyaudio
                         {
                             if (m_currentMainView == MainViewType::DataView)
                             {
-                                m_dataViewComponent.refreshView();
+                                m_dataViewComponent.refreshView(true); // with the node's rows read again, which is what is being asked for
                             }
                             else if (m_currentMainView == MainViewType::MixEditor)
                             {
@@ -1950,10 +1959,15 @@ namespace jucyaudio
             auto *task = new background_tasks::BpmAnalysisTask{std::move(trackResult.trackInfos)};
             TaskDialog::launch("BPM Analysis",
                 task,
-                TaskDialog::AutoCloseMode::NoAutoClose, 500, this,
+                TaskDialog::AutoCloseMode::NoAutoClose,
+                500,
+                this,
                 [this, task, workingSetId, workingSetName](bool /*success*/)
                 {
-                    m_dataViewComponent.refreshView();
+                    // With the node's rows read again: the analysis wrote BPM values, and in a view sorted
+                    // or filtered by BPM that moves rows. The node holds two pages, and neither is read
+                    // again by scrolling between them (#127).
+                    m_dataViewComponent.refreshView(true);
                     if (!task->getSkippedTracks().empty())
                     {
                         showSkippedTracksReport(task->getSkippedTracks(), workingSetId, workingSetName);
@@ -2040,10 +2054,12 @@ namespace jucyaudio
             auto *task = new RemoveDuplicatesFromWorkingSet{workingSetId};
             TaskDialog::launch("Removing Duplicates",
                 task,
-                TaskDialog::AutoCloseMode::NoAutoClose, 500, this,
+                TaskDialog::AutoCloseMode::NoAutoClose,
+                500,
+                this,
                 [this](bool /*success*/)
                 {
-                    m_dataViewComponent.refreshView();
+                    m_dataViewComponent.refreshView(true); // rows were removed; the node's pages are read again
                 });
             task->release(REFCOUNT_DEBUG_ARGS);
         }
@@ -2221,11 +2237,14 @@ namespace jucyaudio
             TaskDialog::launch("BPM Analysis",
                 task,
                 TaskDialog::AutoCloseMode::WithDelay,
-                500,  // Show success briefly
+                500, // Show success briefly
                 this,
                 [this, task, workingSetId, workingSetName](bool /*success*/)
                 {
-                    m_dataViewComponent.refreshView();
+                    // With the node's rows read again: the analysis wrote BPM values, and in a view sorted
+                    // or filtered by BPM that moves rows. The node holds two pages, and neither is read
+                    // again by scrolling between them (#127).
+                    m_dataViewComponent.refreshView(true);
                     if (!task->getSkippedTracks().empty())
                     {
                         showSkippedTracksReport(task->getSkippedTracks(), workingSetId, workingSetName);
