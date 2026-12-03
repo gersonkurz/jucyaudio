@@ -18,6 +18,7 @@
 #include <Audio/Plugins/MasterPluginChainPersistence.h>
 #include <UI/Plugins/PluginWindow.h>
 #include <UI/SingletonDialog.h>
+#include <UI/TaskDialog.h>
 #include <Tests/MixDurationRepair.h>
 #include <Tests/MixRecoveryBackfill.h>
 #include <Tests/SelfTests.h>
@@ -85,6 +86,9 @@ namespace jucyaudio
                     config::theSettings.save(backend);
                 }
 
+                // Before the main window: a task still running in its dialog borrows from components the
+                // main window owns, and this is what waits for its worker (#196).
+                TaskDialog::closeAll();
                 SingletonComponentDialog::closeDialog("MasterEffects");
                 PluginWindow::closeAllWindows();
                 audio::theMasterPluginChain.clear();

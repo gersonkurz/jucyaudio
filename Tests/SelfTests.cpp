@@ -3968,6 +3968,101 @@ namespace jucyaudio
                 }
             }
 
+            // --- 5d. Task dialogs are closed, and their workers finished, before the main window goes (#196) ---
+            //
+            // A task dialog is a desktop window of its own. Quitting destroyed the main window and left a
+            // running dialog where it was, with its worker still using what the task had borrowed from the
+            // main window's components. TaskDialog::closeAll is what shutdown now calls first.
+            {
+                // Runs until it is cancelled, then looks at what it borrowed. "owner" stands for the
+                // component a real task takes a reference from.
+                struct BorrowingTask final : ILongRunningTask
+                {
+                    BorrowingTask(const std::atomic<bool> &ownerAlive, std::atomic<int> &finishedWithOwnerAlive, std::atomic<int> &finishedWithOwnerGone)
+                        : ILongRunningTask{"SelfTest borrowing task", true},
+                          m_ownerAlive{ownerAlive},
+                          m_finishedWithOwnerAlive{finishedWithOwnerAlive},
+                          m_finishedWithOwnerGone{finishedWithOwnerGone}
+                    {
+                    }
+
+                    void run(ProgressCallback, CompletionCallback completionCb, std::atomic<bool> &shouldCancel) override
+                    {
+                        while (!shouldCancel.load())
+                        {
+                            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                        }
+                        // What a worker does after a cancel: one more use of what it was given.
+                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                        ++(m_ownerAlive.load() ? m_finishedWithOwnerAlive : m_finishedWithOwnerGone);
+                        completionCb(false, "cancelled");
+                    }
+
+                    const std::atomic<bool> &m_ownerAlive;
+                    std::atomic<int> &m_finishedWithOwnerAlive;
+                    std::atomic<int> &m_finishedWithOwnerGone;
+                };
+                const auto windowsNamed = [](const juce::String &prefix)
+                {
+                    int count = 0;
+                    for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                    {
+                        if (auto *window = juce::TopLevelWindow::getTopLevelWindow(i); window != nullptr && window->getName().startsWith(prefix))
+                        {
+                            ++count;
+                        }
+                    }
+                    return count;
+                };
+
+                std::atomic<bool> ownerAlive{true};
+                std::atomic<int> finishedWithOwnerAlive{0};
+                std::atomic<int> finishedWithOwnerGone{0};
+                for (const auto *title : {"SelfTest 196 a", "SelfTest 196 b"})
+                {
+                    auto *task = new BorrowingTask{ownerAlive, finishedWithOwnerAlive, finishedWithOwnerGone};
+                    ui::TaskDialog::launch(title, task);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                }
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+                const auto openBefore = windowsNamed("SelfTest 196");
+                report.check(openBefore == 2 && finishedWithOwnerAlive.load() + finishedWithOwnerGone.load() == 0,
+                    std::format("#196: two task dialogs are open and their tasks are running ({} window(s), {} task(s) finished)",
+                        openBefore,
+                        finishedWithOwnerAlive.load() + finishedWithOwnerGone.load()));
+
+                // Shutdown's order: the dialogs first, then what their tasks borrowed from.
+                ui::TaskDialog::closeAll();
+                const auto finishedAtReturn = finishedWithOwnerAlive.load() + finishedWithOwnerGone.load();
+                const auto openAtReturn = windowsNamed("SelfTest 196");
+                ownerAlive = false;
+
+                report.check(openAtReturn == 0 && finishedAtReturn == 2,
+                    std::format("#196: closeAll returns with every dialog gone and every worker finished ({} window(s) left, {} of 2 task(s) finished)",
+                        openAtReturn,
+                        finishedAtReturn));
+
+                // Had a dialog been left, its worker would still be running here, after the owner. Close what
+                // is left the ordinary way, so that the count is final and nothing outlives this block.
+                for (int i = juce::TopLevelWindow::getNumTopLevelWindows(); --i >= 0;)
+                {
+                    if (auto *window = dynamic_cast<juce::DocumentWindow *>(juce::TopLevelWindow::getTopLevelWindow(i));
+                        window != nullptr && window->getName().startsWith("SelfTest 196"))
+                    {
+                        window->closeButtonPressed();
+                    }
+                }
+                for (int waited = 0; waited < 100 && finishedWithOwnerAlive.load() + finishedWithOwnerGone.load() < 2; ++waited)
+                {
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                }
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                report.check(finishedWithOwnerGone.load() == 0 && finishedWithOwnerAlive.load() == 2,
+                    std::format("#196: so no task used what it borrowed after its owner was gone ({} did, {} did not)",
+                        finishedWithOwnerGone.load(),
+                        finishedWithOwnerAlive.load()));
+            }
+
             // --- 6. Renaming a genre reaches the vocabulary and every album that uses it. ---
             //
             // Three branches worth separating: a rename to a free name, a rename onto a name that

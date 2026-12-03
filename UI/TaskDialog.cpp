@@ -2,6 +2,8 @@
 #include "ILongRunningTask.h"
 #include <UI/MainComponent.h>
 #include <spdlog/spdlog.h> // For logging, if using spdlog
+#include <algorithm>
+#include <vector>
 
 using namespace jucyaudio::database; // For easier access to database types
 
@@ -16,6 +18,52 @@ namespace jucyaudio
             const int DEFAULT_DIALOG_WIDTH = 900;
             const int DEFAULT_DIALOG_HEIGHT = 180;
         } // namespace
+
+        namespace
+        {
+            /// Every TaskDialog that exists, for closeAll(). Touched on the message thread only: dialogs are
+            /// created, and destroyed, there.
+            std::vector<TaskDialog *> &openTaskDialogs()
+            {
+                static std::vector<TaskDialog *> dialogs;
+                return dialogs;
+            }
+        } // namespace
+
+        TaskDialog::Registration::Registration(TaskDialog &dialog)
+            : m_dialog{dialog}
+        {
+            openTaskDialogs().push_back(&m_dialog);
+        }
+
+        TaskDialog::Registration::~Registration()
+        {
+            std::erase(openTaskDialogs(), &m_dialog);
+        }
+
+        void TaskDialog::closeAll()
+        {
+            // A copy: every dialog destroyed here takes itself off the list.
+            const auto dialogs = openTaskDialogs();
+            for (auto *dialog : dialogs)
+            {
+                if (std::ranges::find(openTaskDialogs(), dialog) == openTaskDialogs().end())
+                {
+                    continue;
+                }
+                // launch() hands the dialog to a DialogWindow that owns it, so the window is what is
+                // deleted. A dialog without one was not made by launch(), and is somebody else's to delete.
+                if (auto *window = dialog->findParentComponentOfClass<juce::DialogWindow>())
+                {
+                    spdlog::info("TaskDialog::closeAll: closing the dialog of task '{}'", dialog->m_task ? dialog->m_task->m_taskName : "none");
+                    delete window;
+                }
+                else
+                {
+                    spdlog::warn("TaskDialog::closeAll: a task dialog without a window is left alone");
+                }
+            }
+        }
 
         // New constructor with AutoCloseMode for clearer API
         TaskDialog::TaskDialog(ILongRunningTask *task,

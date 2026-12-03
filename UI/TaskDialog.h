@@ -112,6 +112,19 @@ namespace jucyaudio
                 juce::Component *parentToCenterOn = nullptr,
                 std::function<void(bool success)> onCompletion = nullptr);
 
+            /**
+             * @brief Destroys every task dialog that is open, with its window. Message thread only.
+             *
+             * For shutdown, before the main window goes. A task dialog is a desktop window of its own:
+             * nothing destroys it when the main window is destroyed, and its worker thread goes on running
+             * the task. Tasks borrow from the components that launched them - the waveform task reads the
+             * mix editor's AudioFormatManager - so the worker has to be finished before those are destroyed
+             * (#196). Destroying the dialog does that: its destructor cancels the task and joins the worker.
+             *
+             * No completion callback runs for a dialog closed here, as for one closed by its title bar.
+             */
+            static void closeAll();
+
         private:
             void startTask();
             void handleTaskCompleted(bool success, const std::string &resultMessage);
@@ -142,6 +155,22 @@ namespace jucyaudio
 
             // Threading
             std::thread m_taskThread;
+
+            /// Puts the dialog on the list closeAll() reads, and takes it off again. A member and not two
+            /// lines in the constructor and destructor, because a constructor that throws - std::thread
+            /// can - never runs the destructor, and the list would keep a pointer to a dialog that is gone.
+            class Registration final
+            {
+            public:
+                explicit Registration(TaskDialog &dialog);
+                ~Registration();
+                Registration(const Registration &) = delete;
+                Registration &operator=(const Registration &) = delete;
+
+            private:
+                TaskDialog &m_dialog;
+            };
+            Registration m_registration{*this};
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TaskDialog)
         };
