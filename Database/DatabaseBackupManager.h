@@ -47,6 +47,16 @@ namespace jucyaudio
             std::string warningMessage;
         };
 
+        /// @brief Copies the SQLite database at @p from over the one at @p to, through SQLite's backup API:
+        /// consistent even while @p from is in use, WAL content included, and written as one transaction, so a
+        /// failed copy leaves @p to as it was. @p to is created if it does not exist.
+        /// @param patience How long to keep retrying while either database is locked by another connection.
+        /// @return false with @p error set when the copy did not complete.
+        bool copySqliteDatabase(const std::filesystem::path &from,
+            const std::filesystem::path &to,
+            std::string &error,
+            std::chrono::milliseconds patience = std::chrono::seconds{30});
+
         class DatabaseBackupManager final
         {
         public:

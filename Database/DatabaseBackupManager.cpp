@@ -16,6 +16,93 @@ namespace jucyaudio
 {
     namespace database
     {
+        bool copySqliteDatabase(const std::filesystem::path &from, const std::filesystem::path &to, std::string &error, std::chrono::milliseconds patience)
+        {
+            sqlite3 *source = nullptr;
+            if (sqlite3_open_v2(pathToString(from).c_str(), &source, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+            {
+                error = std::format("Could not open {}: {}", pathToString(from), source ? sqlite3_errmsg(source) : "unknown error");
+                sqlite3_close(source);
+                return false;
+            }
+
+            sqlite3 *destination = nullptr;
+            if (sqlite3_open_v2(pathToString(to).c_str(), &destination, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK)
+            {
+                error = std::format("Could not open {}: {}", pathToString(to), destination ? sqlite3_errmsg(destination) : "unknown error");
+                sqlite3_close(destination);
+                sqlite3_close(source);
+                return false;
+            }
+
+            // A short wait inside SQLite before it reports a lock as busy, so brief contention from
+            // another instance is absorbed here rather than surfacing as a retry above.
+            const auto busyTimeoutMs = static_cast<int>(std::min<std::chrono::milliseconds::rep>(5000, patience.count()));
+            sqlite3_busy_timeout(source, busyTimeoutMs);
+            sqlite3_busy_timeout(destination, busyTimeoutMs);
+
+            auto *backup = sqlite3_backup_init(destination, "main", source, "main");
+            if (backup == nullptr)
+            {
+                error = std::format("Could not start the copy: {}", sqlite3_errmsg(destination));
+                sqlite3_close(destination);
+                sqlite3_close(source);
+                return false;
+            }
+
+            // -1 copies everything in one call, as one write transaction on the destination: a copy that
+            // fails part way leaves the destination as it was.
+            //
+            // Retried on SQLITE_BUSY and SQLITE_LOCKED, which the backup API defines as retryable rather
+            // than fatal: another instance writing to the source can hold it off, and losing the whole
+            // backup cycle over a moment's contention is the wrong trade when multiple instances are a
+            // deliberate part of how this application runs.
+            //
+            // Bounded by one wall-clock deadline rather than a retry count. A count would multiply
+            // against the busy timeout above - each step can itself block for that long before reporting
+            // busy - so "forty retries" would have meant minutes, not the seconds it reads like. The
+            // deadline is what was actually intended, and it says so directly.
+            constexpr int kBusyRetryPauseMs = 250;
+            const auto giveUpAt = std::chrono::steady_clock::now() + patience;
+
+            int stepResult = SQLITE_OK;
+            int attempts = 0;
+            while (true)
+            {
+                ++attempts;
+                stepResult = sqlite3_backup_step(backup, -1);
+                if (stepResult != SQLITE_BUSY && stepResult != SQLITE_LOCKED)
+                {
+                    break;
+                }
+
+                // Checked before sleeping, so the last thing this loop does is an attempt rather than a
+                // pointless wait after one.
+                if (std::chrono::steady_clock::now() >= giveUpAt)
+                {
+                    spdlog::warn("[Backup Manager] Source database still busy after {} attempts; giving up.", attempts);
+                    break;
+                }
+
+                spdlog::warn("[Backup Manager] Source database is busy, retrying (attempt {}).", attempts);
+                sqlite3_sleep(kBusyRetryPauseMs);
+            }
+
+            const int finishResult = sqlite3_backup_finish(backup);
+            const std::string destinationError = sqlite3_errmsg(destination);
+            sqlite3_close(destination);
+            sqlite3_close(source);
+
+            // Both must agree. step says the copy ran to the end, finish says it was committed and
+            // closed cleanly; trusting either alone would treat an incomplete copy as a complete one.
+            if (stepResult != SQLITE_DONE || finishResult != SQLITE_OK)
+            {
+                error = std::format("The copy did not complete (step {}, finish {}): {}", stepResult, finishResult, destinationError);
+                return false;
+            }
+            return true;
+        }
+
         BackupOutcome DatabaseBackupManager::performBackupCheck(const config::RootSettings& appSettings, const std::filesystem::path& databaseFile, bool dryRunCreation, bool dryRunPruning, bool forceCreation)
         {
             spdlog::info("[Backup Manager] Starting backup check. Creation Dry Run: {}, Pruning Dry Run: {}, Force Creation: {}", dryRunCreation, dryRunPruning, forceCreation);
@@ -203,87 +290,9 @@ namespace jucyaudio
             // success, and restores torn. Multiple instances are permitted too, so a plain copy can be
             // taken while another one is mid-write. The backup API reads a consistent snapshot of a live
             // database, WAL content included, without stopping anyone.
-            sqlite3 *source = nullptr;
-            if (sqlite3_open_v2(pathToString(sourceDbFile).c_str(), &source, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK)
+            if (std::string why; !copySqliteDatabase(sourceDbFile, tempFile, why))
             {
-                const std::string why = std::format("Could not open the database to back it up: {}", source ? sqlite3_errmsg(source) : "unknown error");
-                sqlite3_close(source);
                 return fail(why);
-            }
-
-            sqlite3 *destination = nullptr;
-            if (sqlite3_open_v2(pathToString(tempFile).c_str(), &destination, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr) != SQLITE_OK)
-            {
-                const std::string why = std::format("Could not create the backup file: {}", destination ? sqlite3_errmsg(destination) : "unknown error");
-                sqlite3_close(destination);
-                sqlite3_close(source);
-                return fail(why);
-            }
-
-            // A short wait inside SQLite before it reports a lock as busy, so brief contention from
-            // another instance is absorbed here rather than surfacing as a retry above.
-            constexpr int kBusyTimeoutMs = 5000;
-            sqlite3_busy_timeout(source, kBusyTimeoutMs);
-            sqlite3_busy_timeout(destination, kBusyTimeoutMs);
-
-            auto *backup = sqlite3_backup_init(destination, "main", source, "main");
-            if (backup == nullptr)
-            {
-                const std::string why = std::format("Could not start the backup: {}", sqlite3_errmsg(destination));
-                sqlite3_close(destination);
-                sqlite3_close(source);
-                return fail(why);
-            }
-
-            // -1 copies everything in one call. This runs before the UI exists, so there is nobody to
-            // keep responsive and nothing gained by stepping in pages.
-            //
-            // Retried on SQLITE_BUSY and SQLITE_LOCKED, which the backup API defines as retryable rather
-            // than fatal: another instance writing to the source can hold it off, and losing the whole
-            // backup cycle over a moment's contention is the wrong trade when multiple instances are a
-            // deliberate part of how this application runs.
-            //
-            // Bounded by one wall-clock deadline rather than a retry count. A count would multiply
-            // against the busy timeout above - each step can itself block for that long before reporting
-            // busy - so "forty retries" would have meant minutes, not the seconds it reads like. The
-            // deadline is what was actually intended, and it says so directly.
-            constexpr auto kBusyDeadline = std::chrono::seconds{30};
-            constexpr int kBusyRetryPauseMs = 250;
-            const auto giveUpAt = std::chrono::steady_clock::now() + kBusyDeadline;
-
-            int stepResult = SQLITE_OK;
-            int attempts = 0;
-            while (true)
-            {
-                ++attempts;
-                stepResult = sqlite3_backup_step(backup, -1);
-                if (stepResult != SQLITE_BUSY && stepResult != SQLITE_LOCKED)
-                {
-                    break;
-                }
-
-                // Checked before sleeping, so the last thing this loop does is an attempt rather than a
-                // pointless wait after one.
-                if (std::chrono::steady_clock::now() >= giveUpAt)
-                {
-                    spdlog::warn("[Backup Manager] Source database still busy after {} attempts; giving up on this backup.", attempts);
-                    break;
-                }
-
-                spdlog::warn("[Backup Manager] Source database is busy, retrying (attempt {}).", attempts);
-                sqlite3_sleep(kBusyRetryPauseMs);
-            }
-
-            const int finishResult = sqlite3_backup_finish(backup);
-            const std::string destinationError = sqlite3_errmsg(destination);
-            sqlite3_close(destination);
-            sqlite3_close(source);
-
-            // Both must agree. step says the copy ran to the end, finish says it was committed and
-            // closed cleanly; publishing on either alone would put an incomplete file in place.
-            if (stepResult != SQLITE_DONE || finishResult != SQLITE_OK)
-            {
-                return fail(std::format("The backup did not complete (step {}, finish {}): {}", stepResult, finishResult, destinationError));
             }
 
             // Claim a free final name rather than replacing whatever is there, so two instances finishing

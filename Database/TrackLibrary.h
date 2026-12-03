@@ -1,23 +1,23 @@
 #pragma once
 
+#include <Database/Includes/IAlbumManager.h>
 #include <Database/Includes/ILongRunningTask.h>
+#include <Database/Includes/IMarkerManager.h>
 #include <Database/Includes/IMixManager.h>
 #include <Database/Includes/INavigationNode.h>
 #include <Database/Includes/ITrackDatabase.h>
 #include <Database/Includes/IWorkingSetManager.h>
-#include <Database/Includes/IMarkerManager.h>
-#include <Database/Includes/IAlbumManager.h>
 #include <Database/Includes/TrackInfo.h>
 #include <Database/Includes/TrackQueryArgs.h>
-#include <Database/TrackScanner.h>
 #include <Database/Sqlite/SqliteTrackDatabase.h>
+#include <Database/TrackScanner.h>
+#include <chrono>
 #include <filesystem> // For std::filesystem::path
-#include <memory>     // For std::unique_ptr
+#include <map>
+#include <memory> // For std::unique_ptr
 #include <spdlog/spdlog.h>
 #include <string>
 #include <vector>
-#include <map>
-
 
 // Forward declare Juce types if we use them for callbacks to UI,
 // but the core engine functions won't take/return them directly.
@@ -46,6 +46,27 @@ namespace jucyaudio
             // Returns true on success, false on failure.
             bool initialise(const std::filesystem::path &databaseFilePath);
             void shutdown(); // Closes DB, cleans up resources
+
+            /// @brief Writes a copy of @p backup into the open database. The first half of a restore, and the half
+            /// that may run on a worker thread: it uses connections of its own and leaves this object alone, which
+            /// is why it is const. The backup is checked on a copy before the database is touched - it opens as a
+            /// library, and after migration holds every table, column, index and trigger a new library has - and
+            /// is then written as one SQLite transaction; the database file is never renamed or deleted.
+            /// reopenAfterRestore() must follow on success: until then the caches describe the old content.
+            /// @param patience How long to wait for another connection's lock on the database.
+            /// @return false with @p error set when it did not; the database is then unchanged (#113).
+            bool writeBackupIntoLibrary(
+                const std::filesystem::path &backup, std::string &error, std::chrono::milliseconds patience = std::chrono::seconds{30}) const;
+
+            /// @brief Closes and reopens the library on its database, rebuilding the caches. The second half of a
+            /// restore. On the thread that owns the library - the message thread in the application - because
+            /// everything else that uses the library there must not see it closed (#158).
+            bool reopenAfterRestore(std::string &error);
+
+            /// @brief Both halves, for a caller that owns the library on the calling thread.
+            /// @return false with @p error set; the library is then open on the database it had before, unless
+            ///         @p error says it could not be reopened.
+            bool restoreFromBackup(const std::filesystem::path &backup, std::string &error, std::chrono::milliseconds patience = std::chrono::seconds{30});
             bool isInitialised() const
             {
                 return m_isInitialised;

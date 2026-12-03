@@ -61,6 +61,7 @@
 #include <Audio/Reverb.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
+#include <UI/DatabaseRestoreTask.h>
 #include <UI/DynamicColumnManager.h>
 #include <UI/DynamicToolbarComponent.h>
 #include <UI/EditMixMetaDataDialog.h>
@@ -71,6 +72,7 @@
 #include <UI/PlaybackController.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
+#include <UI/TaskDialog.h>
 #include <UI/TimelineComponent.h>
 #include <UI/ViewTotals.h>
 #include <UI/Visualizer/ProjectMComponent.h>
@@ -8054,6 +8056,12 @@ namespace jucyaudio
                         return;
                     }
 
+                    // The same version-12 file, kept as it is, to be restored as a backup below.
+                    auto asBackup = agedPath;
+                    asBackup += ".as-backup";
+                    std::error_code backupEc;
+                    std::filesystem::copy_file(agedPath, asBackup, std::filesystem::copy_options::overwrite_existing, backupEc);
+
                     {
                         SqliteTrackDatabase aged;
                         const auto climbed = aged.connect(agedPath);
@@ -8139,6 +8147,28 @@ namespace jucyaudio
                                 }
                             }
                         }
+                    }
+
+                    // And as a backup (#113): a restore migrates a copy of it and compares what that holds, by name
+                    // and with the indexes SQLite makes for constraints, against a new library. Twenty-four rungs of
+                    // ALTER TABLE and rebuilt tables must not make an honest old backup look incomplete.
+                    {
+                        auto targetPath = agedPath;
+                        targetPath += ".restore-target";
+                        TrackLibrary target;
+                        std::string error;
+                        const bool restored = !backupEc && target.initialise(targetPath) && target.restoreFromBackup(asBackup, error);
+                        std::vector<MixInfo> mixes;
+                        if (restored)
+                        {
+                            target.getMixManager().getAllMixes(mixes);
+                        }
+                        report.check(restored && mixes.size() == 1 && mixes[0].name == "Aged Mix",
+                            std::format("#113: the {} database is accepted as a backup and restored into a new library ({} mix(es), said '{}')",
+                                label,
+                                mixes.size(),
+                                error));
+                        target.shutdown();
                     }
                 };
 
@@ -8299,6 +8329,376 @@ namespace jucyaudio
                         report.check(false, "the backup file could be opened as a database");
                     }
                 }
+            }
+
+            // #113: restoring from a backup. A restore that fails leaves the library open on the database it had;
+            // one that succeeds opens the backup. Which database is open is told by the mixes it holds.
+            {
+                TrackLibrary library;
+                const auto libraryPath = workRoot / "restore-library.db";
+                const auto mixNames = [&library]()
+                {
+                    std::vector<MixInfo> mixes;
+                    library.getMixManager().getAllMixes(mixes);
+                    std::vector<std::string> names;
+                    for (const auto &mix : mixes)
+                    {
+                        names.push_back(mix.name);
+                    }
+                    std::ranges::sort(names);
+                    return names;
+                };
+                const auto addMix = [](const TrackLibrary &into, const std::string &name)
+                {
+                    MixInfo mix{};
+                    mix.name = name;
+                    std::vector<MixTrack> none;
+                    return into.getMixManager().createOrUpdateMix(mix, none);
+                };
+                // Staging copies are named per attempt; any one left over is a leak - on Windows, typically a
+                // connection to it that was never closed.
+                const auto leftovers = [&workRoot]()
+                {
+                    size_t found = 0;
+                    std::error_code ignored;
+                    for (const auto &entry : std::filesystem::directory_iterator{workRoot, ignored})
+                    {
+                        found += pathToString(entry.path().filename()).find(".restoring") != std::string::npos ? 1 : 0;
+                    }
+                    return found;
+                };
+
+                const bool opened = library.initialise(libraryPath) && addMix(library, "before");
+                config::RootSettings settings;
+                DatabaseBackupManager manager;
+                const auto backup = opened ? manager.performBackupCheck(settings, libraryPath, false, true, true) : BackupOutcome{};
+                const bool prepared = opened && backup.succeeded && addMix(library, "after");
+                report.check(prepared, "#113: a scratch library with mix 'before', backed up, then given mix 'after'");
+                if (prepared)
+                {
+                    const std::vector<std::string> current{"after", "before"};
+                    const auto refused = [&](const std::filesystem::path &from, const std::string &what)
+                    {
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(from, error, std::chrono::milliseconds{300});
+                        const auto left = leftovers();
+                        report.check(!restored && !error.empty() && library.isInitialised() && mixNames() == current && left == 0,
+                            std::format("#113: {} is refused, and the library is open on its own database, with nothing left beside it ({}; {} left)",
+                                what,
+                                error,
+                                left));
+                    };
+
+                    refused(workRoot / "no-such-backup.db", "a missing backup");
+
+                    const auto garbage = workRoot / "not-a-database.db";
+                    {
+                        std::ofstream out{garbage, std::ios::binary};
+                        out << std::string(8192, 'x');
+                    }
+                    refused(garbage, "a backup that is not a database");
+
+                    // Opens as an empty database; connect() would have made a new, empty library of it.
+                    const auto empty = workRoot / "empty.db";
+                    {
+                        std::ofstream out{empty, std::ios::binary};
+                    }
+                    refused(empty, "an empty backup file");
+
+                    // Real SQLite files that say they are a library and are not: SchemaInfo and nothing else. At an
+                    // old version, migrating it fails, and connect() must close its connection doing so. At today's
+                    // version nothing is created or migrated and connect() accepts it; the schema check refuses it.
+                    std::string currentVersion;
+                    {
+                        SqliteDatabase live;
+                        if (live.open(pathToString(libraryPath)))
+                        {
+                            SqliteStatement version{live, "SELECT value FROM SchemaInfo WHERE key = 'schema_version';"};
+                            currentVersion = version.getNextResult() ? version.getText(0) : std::string{};
+                        }
+                    }
+                    for (const auto &version : {std::string{"20"}, currentVersion})
+                    {
+                        const auto broken = workRoot / std::format("schema-info-only-v{}.db", version);
+                        {
+                            SqliteDatabase seed;
+                            const bool seeded = !version.empty() && seed.open(pathToString(broken)) &&
+                                                seed.execute("CREATE TABLE SchemaInfo (key TEXT PRIMARY KEY, value TEXT);") &&
+                                                seed.execute(std::format("INSERT INTO SchemaInfo (key, value) VALUES ('schema_version', '{}');", version));
+                            report.check(seeded, std::format("#113: a SQLite file holding only SchemaInfo, at version '{}', was made", version));
+                        }
+                        refused(broken, std::format("a file holding only SchemaInfo at version {}", version));
+                    }
+
+                    // The good backup, altered. Stamped at today's version, nothing creates or migrates it, so what
+                    // it lacks it goes on lacking: one column, one index or one trigger short of a new library is
+                    // refused, each named in the message. A table more than a new library has is not a reason.
+                    const auto altered = [&](const std::string &name, const std::vector<std::string> &statements)
+                    {
+                        const auto file = workRoot / name;
+                        std::error_code copyEc;
+                        std::filesystem::copy_file(backup.backupFile, file, std::filesystem::copy_options::overwrite_existing, copyEc);
+                        SqliteDatabase alter;
+                        bool made = !copyEc && alter.open(pathToString(file));
+                        for (const auto &statement : statements)
+                        {
+                            made = made && alter.execute(statement);
+                        }
+                        report.check(made, std::format("#113: the backup was copied to {} and altered ({})", name, alter.getLastError()));
+                        return file;
+                    };
+                    const auto refusedNaming = [&](const std::filesystem::path &from, const std::string &what, const std::string &named)
+                    {
+                        // Whatever the library holds by now: earlier restores in this section have replaced it.
+                        const auto before = mixNames();
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(from, error, std::chrono::milliseconds{300});
+                        report.check(!restored && error.find(named) != std::string::npos && library.isInitialised() && mixNames() == before && leftovers() == 0,
+                            std::format("#113: {} is refused, naming '{}', and the library is open on its own database ({})", what, named, error));
+                    };
+                    refusedNaming(altered("no-column.db", {"ALTER TABLE MixRecovery DROP COLUMN restored_at;"}),
+                        "a backup at today's version without MixRecovery.restored_at",
+                        "column MixRecovery.restored_at");
+                    refusedNaming(
+                        altered("no-index.db", {"DROP INDEX idx_tracks_bpm;"}), "a backup at today's version without idx_tracks_bpm", "index idx_tracks_bpm");
+                    refusedNaming(altered("no-trigger.db", {"DROP TRIGGER tracks_search_insert;"}),
+                        "a backup at today's version without the tracks_search_insert trigger",
+                        "trigger tracks_search_insert");
+
+                    // Another connection holds the library's write lock for longer than the restore waits: the write
+                    // fails, and the library - never closed while it waited - is unchanged.
+                    {
+                        SqliteDatabase holder;
+                        const bool locked = holder.open(pathToString(libraryPath)) && holder.execute("BEGIN IMMEDIATE;");
+                        report.check(locked, "#113: a second connection holds the library's write lock");
+                        refused(backup.backupFile, "a restore while another connection holds the write lock");
+                        holder.execute("ROLLBACK;");
+                    }
+
+                    // A good library with a different page size: SQLite will not copy into a WAL database with other
+                    // pages, so the copy is converted first, and the restore succeeds.
+                    const auto otherPageSize = workRoot / "page-size-8192.db";
+                    {
+                        SqliteDatabase seed;
+                        const bool sized = seed.open(pathToString(otherPageSize)) && seed.execute("PRAGMA page_size=8192;") && seed.execute("VACUUM;");
+                        seed.close();
+                        TrackLibrary other;
+                        const bool made = sized && other.initialise(otherPageSize) && addMix(other, "other");
+                        other.shutdown();
+                        report.check(made, "#113: a library with 8192-byte pages was made");
+                    }
+                    {
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(otherPageSize, error);
+                        report.check(restored && library.isInitialised() && mixNames() == std::vector<std::string>{"other"} && leftovers() == 0,
+                            std::format("#113: a library with 8192-byte pages is restored into this one, and nothing is left beside it ({})", error));
+                    }
+
+                    // A table rebuilt without its constraints: every column is there, and the index SQLite keeps for
+                    // UNIQUE(name) is not, so two presets could share a name.
+                    refusedNaming(altered("no-unique.db",
+                                      {"CREATE TABLE EQPresetsRebuilt AS SELECT * FROM EQPresets;",
+                                          "DROP TABLE EQPresets;",
+                                          "ALTER TABLE EQPresetsRebuilt RENAME TO EQPresets;"}),
+                        "a backup whose EQPresets lost its UNIQUE constraint",
+                        "index sqlite_autoindex_EQPresets_1");
+
+                    // The schema whole and the content not: the first page of Mixes overwritten. It opens, answers
+                    // for its version, and compares equal to a new library; the backup API would copy it as it is.
+                    {
+                        const auto damagedFile = altered("damaged-page.db", {});
+                        int64_t rootPage = 0;
+                        int64_t pageBytes = 0;
+                        {
+                            SqliteDatabase look;
+                            if (look.open(pathToString(damagedFile)))
+                            {
+                                SqliteStatement stmt{
+                                    look, "SELECT (SELECT rootpage FROM sqlite_master WHERE name = 'Mixes'), (SELECT page_size FROM pragma_page_size);"};
+                                if (stmt.getNextResult())
+                                {
+                                    rootPage = stmt.getInt64(0);
+                                    pageBytes = stmt.getInt64(1);
+                                }
+                            }
+                        }
+                        bool overwritten = false;
+                        if (rootPage > 1 && pageBytes > 0)
+                        {
+                            std::fstream file{damagedFile, std::ios::in | std::ios::out | std::ios::binary};
+                            file.seekp((rootPage - 1) * pageBytes);
+                            const std::string garbage(static_cast<size_t>(pageBytes), '\xff');
+                            file.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+                            overwritten = file.good();
+                        }
+                        report.check(overwritten, std::format("#113: page {} of a copy of the backup, where Mixes starts, was overwritten", rootPage));
+                        refusedNaming(damagedFile, "a backup with a damaged data page", "is damaged");
+                    }
+
+                    // An older backup: at 35 and without the indexes v36 adds. The copy is migrated before it is
+                    // compared, so it is complete, and it is restored. With a table of its own, which is allowed.
+                    {
+                        const auto older = altered("older-with-extra.db",
+                            {"DROP INDEX idx_workingsettracks_track;",
+                                "DROP INDEX idx_albums_folder;",
+                                "DROP INDEX idx_tracks_stats;",
+                                "UPDATE SchemaInfo SET value = '35' WHERE key = 'schema_version';",
+                                "CREATE TABLE SomethingOfItsOwn (x INTEGER);",
+                                "INSERT INTO Mixes (name) VALUES ('older');"});
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(older, error);
+                        std::string version;
+                        std::string indexes;
+                        {
+                            SqliteDatabase after;
+                            if (after.open(pathToString(libraryPath)))
+                            {
+                                SqliteStatement stmt{after,
+                                    "SELECT (SELECT value FROM SchemaInfo WHERE key = 'schema_version'), (SELECT COUNT(*) FROM sqlite_master WHERE name IN "
+                                    "('idx_workingsettracks_track', 'idx_albums_folder', 'idx_tracks_stats', 'SomethingOfItsOwn'));"};
+                                if (stmt.getNextResult())
+                                {
+                                    version = stmt.getText(0);
+                                    indexes = stmt.getText(1);
+                                }
+                            }
+                        }
+                        report.check(restored && library.isInitialised() && mixNames() == std::vector<std::string>{"before", "older"} &&
+                                         version == currentVersion && indexes == "4" && leftovers() == 0,
+                            std::format("#113: a version-35 backup with a table of its own is migrated and restored (version {}, {} of 4 objects, said '{}')",
+                                version,
+                                indexes,
+                                error));
+                    }
+
+                    // The two halves, as the application runs them (#158): the write, which leaves the library
+                    // object alone - it is const - and after which the library is still open; then the reopen.
+                    // A folder the backup does not hold tells them apart: the write leaves it in the folder cache,
+                    // which still describes the database that was there, and the reopen rebuilds the cache.
+                    const auto onlyNow = library.getFolderDatabase().findOrCreateFolderByPath(workRoot / "a-folder-the-backup-does-not-hold");
+                    const auto cached = [&library, onlyNow]()
+                    {
+                        // By name: the id may be given to another folder later.
+                        const auto folder = library.getFolderDatabase().getFolderById(onlyNow);
+                        return folder.has_value() && folder->name == "a-folder-the-backup-does-not-hold";
+                    };
+                    const auto folderRows = [&libraryPath]()
+                    {
+                        SqliteDatabase file;
+                        if (!file.open(pathToString(libraryPath)))
+                        {
+                            return std::string{"?"};
+                        }
+                        SqliteStatement stmt{file, "SELECT COUNT(*) FROM Folders WHERE name = 'a-folder-the-backup-does-not-hold';"};
+                        return stmt.isValid() && stmt.getNextResult() ? stmt.getText(0) : std::string{"?"};
+                    };
+                    const bool cachedBefore = onlyNow > 0 && cached();
+                    std::string error;
+                    const TrackLibrary &asWorker = library;
+                    const bool written = asWorker.writeBackupIntoLibrary(backup.backupFile, error);
+                    report.check(cachedBefore && written && library.isInitialised() && cached() && leftovers() == 0,
+                        std::format("#158: writing a good backup into the library leaves it open and its caches as they were, with nothing left beside it "
+                                    "(folder cached before: {}, after the write: {}; said '{}')",
+                            cachedBefore,
+                            cached(),
+                            error));
+                    const bool reopened = written && library.reopenAfterRestore(error);
+                    report.check(reopened && library.isInitialised() && !cached() && mixNames() == std::vector<std::string>{"before"},
+                        std::format("#158: and reopened, the library is the backup and its caches are rebuilt (folder still cached: {}, rows in the "
+                                    "file: {}; said '{}')",
+                            cached(),
+                            folderRows(),
+                            error));
+
+                    // The restore as the application runs it, in a TaskDialog, and the dialog closed by its title bar
+                    // while the write is still waiting for another connection's lock. The dialog's own completion
+                    // callback dies with it; the write commits all the same, and the reopen has to follow.
+                    {
+                        const bool changed = addMix(library, "during");
+                        const auto another = library.getFolderDatabase().findOrCreateFolderByPath(workRoot / "another-folder-the-backup-does-not-hold");
+                        const auto anotherCached = [&library, another]()
+                        {
+                            const auto folder = library.getFolderDatabase().getFolderById(another);
+                            return folder.has_value() && folder->name == "another-folder-the-backup-does-not-hold";
+                        };
+                        const auto windowNamed = [](const juce::String &name)
+                        {
+                            for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                            {
+                                if (auto *window = juce::TopLevelWindow::getTopLevelWindow(i); window != nullptr && window->getName() == name)
+                                {
+                                    return window;
+                                }
+                            }
+                            return static_cast<juce::TopLevelWindow *>(nullptr);
+                        };
+
+                        SqliteDatabase holder;
+                        const bool locked = holder.open(pathToString(libraryPath)) && holder.execute("BEGIN IMMEDIATE;");
+
+                        // What the posted call does, and whether this block is still there for it to do it to.
+                        struct AfterWrite
+                        {
+                            bool alive{true};
+                            int calls{0};
+                            bool reopened{false};
+                            std::string error;
+                        };
+                        const auto afterWrite = std::make_shared<AfterWrite>();
+                        auto *task = new jucyaudio::ui::DatabaseRestoreTask{library,
+                            backup.backupFile,
+                            [afterWrite, &library]()
+                            {
+                                if (afterWrite->alive)
+                                {
+                                    ++afterWrite->calls;
+                                    afterWrite->reopened = library.reopenAfterRestore(afterWrite->error);
+                                }
+                            }};
+                        const juce::String dialogTitle{"SelfTest Restore"};
+                        jucyaudio::ui::TaskDialog::launch(dialogTitle, task);
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(300);
+
+                        auto *dialog = dynamic_cast<juce::DocumentWindow *>(windowNamed(dialogTitle));
+                        const bool stillWaiting = changed && locked && another > 0 && anotherCached() && dialog != nullptr && afterWrite->calls == 0 &&
+                                                  mixNames() == std::vector<std::string>{"before", "during"};
+                        report.check(stillWaiting,
+                            std::format("#113: a restore runs in its dialog and waits for a lock another connection holds (dialog: {}, posted calls: {})",
+                                dialog != nullptr,
+                                afterWrite->calls));
+
+                        // The lock goes shortly after the close: the dialog's destructor is by then waiting for the
+                        // worker, which is waiting for the lock.
+                        std::thread releaser{[&holder]()
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{500});
+                                holder.execute("ROLLBACK;");
+                            }};
+                        if (dialog != nullptr)
+                        {
+                            dialog->closeButtonPressed();
+                        }
+                        for (int waited = 0; waited < 300 && afterWrite->calls == 0; ++waited)
+                        {
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                        }
+                        releaser.join();
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+
+                        report.check(afterWrite->calls == 1 && afterWrite->reopened && windowNamed(dialogTitle) == nullptr && library.isInitialised() &&
+                                         !anotherCached() && mixNames() == std::vector<std::string>{"before"} && leftovers() == 0,
+                            std::format("#113: closed by its title bar while it waited, the restore still commits and the library is reopened on it "
+                                        "(posted calls: {}, reopened: {}, dialog gone: {}, folder still cached: {}, said '{}')",
+                                afterWrite->calls,
+                                afterWrite->reopened,
+                                windowNamed(dialogTitle) == nullptr,
+                                anotherCached(),
+                                afterWrite->error));
+                        afterWrite->alive = false;
+                    }
+                }
+                library.shutdown();
             }
 
             writeResultsFile(resultsPath, "jucyaudio backup self test", report);

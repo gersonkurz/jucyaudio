@@ -995,6 +995,9 @@ namespace jucyaudio
             m_db.close();
             // The tag cache describes the database just closed; the next connect may open another (#133).
             m_tagManager.invalidateCache();
+            // So does the folder cache, and it stays valid until told otherwise: a library reopened on a
+            // restored backup went on answering with the folders of the database it replaced (#113).
+            m_folderDatabase.invalidateCache();
             m_databaseFilePath.clear(); // Clear path only if close was
                                         // intentional by this class
         }
@@ -1044,15 +1047,18 @@ namespace jucyaudio
                 m_db.close(); // Close on critical pragma failure
                 return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
-            
-            // Check auto_vacuum setting
-            SqliteStatement checkVacuum{m_db, "PRAGMA auto_vacuum;"};
-            if (checkVacuum.getNextResult())
+
+            // Check auto_vacuum setting. In its own scope: a statement still alive when a failure below closes
+            // the connection makes sqlite3_close fail, which leaves the file open (#113).
             {
-                const auto mode = checkVacuum.getInt32(0);
-                if (mode == 0) // NONE - database will bloat
+                SqliteStatement checkVacuum{m_db, "PRAGMA auto_vacuum;"};
+                if (checkVacuum.getNextResult())
                 {
-                    spdlog::warn("Database has auto_vacuum=NONE. Consider running VACUUM to enable incremental vacuum.");
+                    const auto mode = checkVacuum.getInt32(0);
+                    if (mode == 0) // NONE - database will bloat
+                    {
+                        spdlog::warn("Database has auto_vacuum=NONE. Consider running VACUUM to enable incremental vacuum.");
+                    }
                 }
             }
             

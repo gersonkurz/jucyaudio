@@ -1,5 +1,7 @@
 #include <Config/toml_backend.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
+#include <Database/BackgroundTasks/MissingFileCheckTask.h>
+#include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/MixInfo.h>
 #include <Database/Nodes/AlbumsNode.h>
 #include <Database/Nodes/MixNode.h>
@@ -13,33 +15,32 @@
 #include <Database/Sqlite/SqliteTrackDatabase.h>
 #include <Database/UndoManager.h>
 #include <UI/AboutDialog.h>
+#include <UI/BatchExportDialog.h>
+#include <UI/BatchExportProgressDialog.h>
 #include <UI/CheckboxLookAndFeel.h>
-#include <UI/ThemeBrowserDialog.h>
-#include <UI/DatabaseMaintenanceDialog.h>
-#include <UI/TrackDetailsDialog.h>
-#include <Database/DatabaseBackupManager.h>
 #include <UI/ColumnConfiguratorDialog.h>
-#include <Database/BackgroundTasks/MissingFileCheckTask.h>
 #include <UI/CreateMixDialogComponent.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
+#include <UI/DatabaseMaintenanceDialog.h>
+#include <UI/DatabaseRestoreTask.h>
 #include <UI/EditMixMetaDataDialog.h>
 #include <UI/EditWorkingSetMetaDataDialog.h>
 #include <UI/EqualizerDialog.h>
-#include <UI/BatchExportDialog.h>
-#include <UI/BatchExportProgressDialog.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/ILongRunningTask.h>
 #include <UI/LibraryRootsComponent.h>
 #include <UI/MainComponent.h>
 #include <UI/MarkerEditDialog.h>
-#include <UI/Plugins/PluginScanDialog.h>
 #include <UI/Plugins/PluginChainEditor.h>
+#include <UI/Plugins/PluginScanDialog.h>
 #include <UI/ReverbDialog.h>
 #include <UI/Settings.h>
 #include <UI/SettingsDialog.h>
 #include <UI/SingletonDialog.h>
 #include <UI/SkippedTracksDialog.h>
 #include <UI/TaskDialog.h>
+#include <UI/ThemeBrowserDialog.h>
+#include <UI/TrackDetailsDialog.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
 #include <algorithm>
@@ -4252,89 +4253,34 @@ namespace jucyaudio
 
         void MainComponent::performDatabaseRestore(const std::filesystem::path& backupPath)
         {
-            class DatabaseRestoreTask final : public ILongRunningTask
-            {
-            public:
-                DatabaseRestoreTask(const std::filesystem::path& backup)
-                    : ILongRunningTask{"Restoring Database from Backup", false}
-                    , m_backupPath{backup}
-                {
-                }
+            // Nothing may resolve a next track through the library while it is being replaced and reopened: the
+            // transport's end-of-track callback would, on this thread, between the worker's write and the reopen
+            // (#158). With playback stopped and no playlist there is nothing for it to advance to.
+            m_playbackController.stop();
+            m_playbackController.clearPlaylist();
 
-                void run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool>& /*shouldCancel*/) override
-                {
-                    progressCb(10, "Closing database...");
-                    spdlog::info("Restoring database from backup: {}", m_backupPath.string());
-
-                    // Get current database path
-                    auto dbPath = expandPath(config::theSettings.database.filename.get());
-
-                    progressCb(30, "Copying backup file...");
-
-                    try
-                    {
-                        // Close the database first
-                        theTrackLibrary.shutdown();
-
-                        // Copy backup over current database
-                        std::filesystem::copy_file(m_backupPath, dbPath,
-                            std::filesystem::copy_options::overwrite_existing);
-
-                        progressCb(70, "Reopening database...");
-
-                        // Reopen the database
-                        if (theTrackLibrary.initialise(dbPath))
-                        {
-                            progressCb(100, "Restore complete.");
-                            completionCb(true, "Database restored successfully.");
-                        }
-                        else
-                        {
-                            completionCb(false, "Failed to reopen database after restore.");
-                        }
-                    }
-                    catch (const std::exception& e)
-                    {
-                        spdlog::error("Database restore failed: {}", e.what());
-                        completionCb(false, std::string("Restore failed: ") + e.what());
-                    }
-                }
-
-            private:
-                std::filesystem::path m_backupPath;
-            };
-
-            auto* task = new DatabaseRestoreTask{backupPath};
+            // The reopen and the UI reinitialization follow the write whether or not the dialog is still there.
             juce::Component::SafePointer<MainComponent> safeThis = this;
-            TaskDialog::launch("Database Restore", task, TaskDialog::AutoCloseMode::NoAutoClose, 400, this,
-                [safeThis](bool success)
+            auto *task = new DatabaseRestoreTask{theTrackLibrary,
+                backupPath,
+                [safeThis]()
                 {
-                    if (!success)
-                        return;
-                    // Schedule UI reinitialization on the message thread
-                    // This is called after dialog closes (on success or close button)
-                    juce::MessageManager::callAsync([safeThis]()
+                    if (safeThis)
                     {
-                        if (safeThis)
-                            safeThis->reinitializeAfterRestore();
-                    });
-                });
+                        safeThis->reinitializeAfterRestore();
+                    }
+                }};
+            TaskDialog::launch("Database Restore", task, TaskDialog::AutoCloseMode::NoAutoClose, 400, this);
             task->release(REFCOUNT_DEBUG_ARGS);
         }
 
         void MainComponent::reinitializeAfterRestore()
         {
-            // Only reinitialize if the database was successfully restored
-            if (!theTrackLibrary.isInitialised())
-            {
-                spdlog::warn("Database not initialized after restore - UI not reinitialized");
-                return;
-            }
-
-            spdlog::info("Reinitializing UI after database restore...");
+            spdlog::info("Reopening the library and reinitializing the UI after database restore...");
 
             // 1. Stop any playback
             m_playbackController.stop();
+            m_playbackController.clearPlaylist();
 
             // 2. Clear the current node reference
             if (m_currentNode)
@@ -4346,7 +4292,15 @@ namespace jucyaudio
             // 3. Clear the DataViewComponent's current node
             m_dataViewComponent.setCurrentNode(nullptr);
 
-            // 4. Reinitialize the navigation tree (this releases old root and creates new one)
+            // 4. Reopen the library, whose caches still describe the database it had. Here, on the message
+            // thread and after the UI has let go of its nodes, not on the restore's worker thread (#158).
+            if (std::string error; !theTrackLibrary.reopenAfterRestore(error))
+            {
+                m_statusPanel.getStatusBar().postMessage(error + " Please restart.", true);
+                return;
+            }
+
+            // 5. Reinitialize the navigation tree (this releases old root and creates new one)
             if (!m_navigationTree.initialize())
             {
                 spdlog::error("Failed to reinitialize navigation tree after restore");
@@ -4354,10 +4308,10 @@ namespace jucyaudio
                 return;
             }
 
-            // 5. Update track count status
+            // 6. Update track count status
             updateTrackCountStatus();
 
-            // 6. Post success message
+            // 7. Post success message
             m_statusPanel.getStatusBar().postMessage("Database restored successfully", false);
             spdlog::info("UI reinitialized after database restore");
         }
