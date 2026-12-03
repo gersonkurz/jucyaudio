@@ -156,6 +156,16 @@ namespace jucyaudio
             TrackStatus status = TrackStatus::Unknown;
         };
 
+        /// @brief What a scan needs to know about a track the library already has, and nothing else.
+        struct ScanIndexEntry
+        {
+            TrackId trackId{-1};
+            FolderId folderId{-1};
+            std::string filename;
+            std::uintmax_t filesize_bytes{0};
+            bool is_missing{false};
+        };
+
         /// @brief One file as a scan read it, waiting to be written: a new row when info.trackId is -1, otherwise
         ///        the scan's columns over the row of that id.
         struct ScannedTrack

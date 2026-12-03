@@ -134,6 +134,19 @@ namespace jucyaudio
             ///        read stopped early, so a caller that wants to show what it got still can.
             virtual DbResult getTracks(const TrackQueryArgs &args, std::vector<TrackInfo> &results) const = 0;
             virtual std::vector<TrackId> getTrackIds(const TrackQueryArgs &args) const = 0;
+
+            /**
+             * @brief The tracks in exactly these folders, as a scan needs them: five columns and no tags.
+             *
+             * A scan used to read its scope through getTracks: every column of every track, the beat analysis
+             * included, and then every tag - 844 MB of text and 7 seconds on a library of 1.5 million tracks, to
+             * use five fields (#136). The folders are taken as given; the caller has already expanded them.
+             * Subject to the same filters as any other track query, the offline one included.
+             *
+             * @return Failure if the read did not complete, and then @p entries is empty. A scan must not go on
+             *         from a partial answer: every track it does not know about looks like a new file.
+             */
+            virtual DbResult getTracksForScan(const std::vector<FolderId> &folderIds, std::vector<ScanIndexEntry> &entries) const = 0;
             virtual int getTotalTrackCount(const TrackQueryArgs &baseFilters) const = 0;
 
             // Get aggregate statistics for tracks matching the given query

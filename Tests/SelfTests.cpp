@@ -197,6 +197,36 @@ namespace jucyaudio
                 return count;
             }
 
+            /// @brief The text of every statement run on a connection while `work` runs, nested ones left out as
+            ///        statementsRunBy leaves them out.
+            template <typename Work> static std::vector<std::string> sqlRunBy(SqliteDatabase &db, Work &&work)
+            {
+                std::vector<std::string> statements;
+                sqlite3_trace_v2(
+                    db.m_db,
+                    SQLITE_TRACE_STMT,
+                    [](unsigned, void *context, void *, void *sql) -> int
+                    {
+                        const auto *text = static_cast<const char *>(sql);
+                        if (text != nullptr && !(text[0] == '-' && text[1] == '-'))
+                        {
+                            static_cast<std::vector<std::string> *>(context)->emplace_back(text);
+                        }
+                        return 0;
+                    },
+                    &statements);
+                struct Untrace
+                {
+                    sqlite3 *connection;
+                    ~Untrace()
+                    {
+                        sqlite3_trace_v2(connection, 0, nullptr, nullptr);
+                    }
+                } untrace{db.m_db};
+                work();
+                return statements;
+            }
+
             /// @brief Counts the transactions committed on a connection while `work` runs, autocommits included.
             template <typename Work> static int commitsRunBy(SqliteDatabase &db, Work &&work)
             {
@@ -6668,6 +6698,193 @@ namespace jucyaudio
                                 keptRows,
                                 scanSucceeded));
                         std::ignore = connection.execute("DROP TRIGGER refuse_flag;");
+                    }
+
+                    // --- What a scan reads about the tracks it already has (#136) ---
+                    //
+                    // It read them through getTracks: whole rows, beat analysis included, and then every tag, to
+                    // use five fields. getTracksForScan reads those five, from exactly the folders it is given. The
+                    // library here has five tracks under "kept" and one under "flagged", still marked missing.
+                    {
+                        const auto keptRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "kept");
+                        const auto flaggedRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "flagged");
+                        const auto wholeTree = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot);
+
+                        std::vector<ScanIndexEntry> entries;
+                        const auto read = batchDb.getTracksForScan({keptRoot, flaggedRoot}, entries);
+                        int keptRight = 0;
+                        int flaggedRight = 0;
+                        for (const auto &entry : entries)
+                        {
+                            const auto onDisk =
+                                std::filesystem::file_size(batchRoot / (entry.folderId == keptRoot ? "kept" : "flagged") / entry.filename, batchEc);
+                            const bool rowMatches =
+                                scalar(std::format(
+                                    "SELECT COUNT(*) FROM Tracks WHERE track_id = {} AND folder_id = {} AND filename = '{}' AND filesize_bytes = {}",
+                                    entry.trackId,
+                                    entry.folderId,
+                                    entry.filename,
+                                    entry.filesize_bytes)) == 1;
+                            const bool sizeRight = !batchEc && entry.filesize_bytes == onDisk;
+                            keptRight += (entry.folderId == keptRoot && rowMatches && sizeRight && !entry.is_missing) ? 1 : 0;
+                            flaggedRight +=
+                                (entry.folderId == flaggedRoot && rowMatches && sizeRight && entry.is_missing && entry.filename == "t900.wav") ? 1 : 0;
+                        }
+                        report.check(read.isOk() && entries.size() == 6 && keptRight == 5 && flaggedRight == 1,
+                            std::format("#136: the scan read lists the tracks of the folders it is given, with their id, folder, name, size and missing flag "
+                                        "({} entr(ies); {} of 5 and {} of 1 right)",
+                                entries.size(),
+                                keptRight,
+                                flaggedRight));
+
+                        // The folders as given, not what lies below them: the fixture's top folder holds no track
+                        // itself. And no folders is no tracks, where the statement builder would read every track.
+                        std::vector<ScanIndexEntry> topOnly;
+                        std::vector<ScanIndexEntry> none;
+                        const bool topRead = batchDb.getTracksForScan({wholeTree}, topOnly).isOk();
+                        const bool noneRead = batchDb.getTracksForScan({}, none).isOk();
+                        report.check(wholeTree > 0 && topRead && topOnly.empty() && noneRead && none.empty(),
+                            std::format("#136: it does not descend into subfolders, and an empty folder list is no tracks ({} and {} entr(ies))",
+                                topOnly.size(),
+                                none.size()));
+
+                        // A scan that finds nothing new reads no whole track row and no tag.
+                        std::vector<std::string> statements;
+                        {
+                            TrackScanner scanner{batchDb};
+                            statements = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                                [&]
+                                {
+                                    scanSucceeded = scanner.scan({keptRoot}, false, false, nullptr, nullptr, &neverCancel);
+                                });
+                        }
+                        int wholeRowReads = 0;
+                        int tagReads = 0;
+                        int scopeReads = 0;
+                        for (const auto &sql : statements)
+                        {
+                            const bool isSelect = sql.find("SELECT") != std::string::npos && sql.find("INSERT") == std::string::npos;
+                            wholeRowReads += (isSelect && sql.find("beat_locations_json") != std::string::npos) ? 1 : 0;
+                            tagReads += (isSelect && sql.find("FROM TrackTags") != std::string::npos) ? 1 : 0;
+                            scopeReads += (isSelect && sql.find("filesize_bytes, is_missing FROM Tracks") != std::string::npos) ? 1 : 0;
+                        }
+                        report.check(scanSucceeded && scopeReads == 1 && wholeRowReads == 0 && tagReads == 0,
+                            std::format("#136: a scan with nothing new reads its scope once, and no whole row or tag ({} scope read(s), {} whole-row read(s), "
+                                        "{} tag read(s), {} statement(s) in all, scan said {})",
+                                scopeReads,
+                                wholeRowReads,
+                                tagReads,
+                                statements.size(),
+                                scanSucceeded));
+
+                        // A scope that cannot be read stops the scan before it treats known tracks as new files.
+                        // With offline tracks hidden, the statement names a temp table this scratch library does not
+                        // have, so the read fails. A sixth file is waiting under "kept": a scan that went on would
+                        // insert it, and try to insert the five it could not see.
+                        const bool sixthWritten = writeSilentWav(file(6, "kept"), 8);
+                        config::theSettings.uiSettings.showOfflineTracks.set(false);
+                        std::vector<ScanIndexEntry> unreadable{ScanIndexEntry{}};
+                        const auto failedRead = batchDb.getTracksForScan({keptRoot}, unreadable);
+                        std::ignore = commitsOfScan({keptRoot}, false);
+                        const bool refused = !scanSucceeded;
+                        config::theSettings.uiSettings.showOfflineTracks.set(true);
+                        const auto rowsWhileRefused = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                        std::ignore = commitsOfScan({keptRoot}, false);
+                        const auto rowsAfterwards = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                        report.check(sixthWritten && !failedRead.isOk() && unreadable.empty() && refused && rowsWhileRefused == 5 && scanSucceeded &&
+                                         rowsAfterwards == 6,
+                            std::format("#136: a scan whose scope cannot be read is refused and writes nothing; the next one adds the new file (read said: "
+                                        "'{}'; {} row(s) while refused, {} afterwards)",
+                                failedRead.errorMessage,
+                                rowsWhileRefused,
+                                rowsAfterwards));
+
+                        // The same for a read that fails after it has yielded rows, which is the dangerous one: a
+                        // list that is short looks complete. Tracks becomes a view that hands over the rows of
+                        // t1 to t3 and raises on the next - abs() of the most negative integer is a runtime
+                        // error, and its argument depends on the row, so it is not met before the fourth. The read
+                        // is ordered by folder and filename and walks the index, so nothing is sorted first.
+                        //
+                        // The folder cache is built first. The scan before this one invalidated it, and a rebuild
+                        // reads Tracks: with the view in place that fails too, and the scan would be refused for
+                        // its folders before it ever read its tracks.
+                        const bool cacheWarm = batchDb.getFolderDatabase().initialize().isOk();
+                        const bool broken = cacheWarm && connection.execute("PRAGMA legacy_alter_table=ON;") &&
+                                            connection.execute("ALTER TABLE Tracks RENAME TO Tracks_real;") &&
+                                            connection.execute("CREATE VIEW Tracks AS SELECT * FROM Tracks_real WHERE "
+                                                               "CASE WHEN filename < 't4' THEN 1 ELSE abs(track_id - track_id - 9223372036854775807 - 1) END;");
+                        std::vector<ScanIndexEntry> partial{ScanIndexEntry{}};
+                        DbResult partialRead{DbResult::success()};
+                        const auto scopeStatements = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                            [&]
+                            {
+                                partialRead = batchDb.getTracksForScan({keptRoot}, partial);
+                            });
+                        // How far SQLite got, asked of the statement the read ran: the scope table it names is still
+                        // filled, so the same text runs again as it is.
+                        int rowsBeforeFailure = -1;
+                        bool endedInError = false;
+                        for (const auto &sql : scopeStatements)
+                        {
+                            if (sql.find("is_missing FROM Tracks") != std::string::npos)
+                            {
+                                SqliteStatement again{connection, sql};
+                                rowsBeforeFailure = 0;
+                                while (again.isValid() && again.getNextResult())
+                                {
+                                    ++rowsBeforeFailure;
+                                }
+                                endedInError = again.hasError();
+                            }
+                        }
+                        // The scan itself: it has to get as far as that read, and stop there. Told from the
+                        // statements it runs: the five-column read is the last of them, and nothing before it writes
+                        // except the builder filling its temp scope table. A scan that went on would run more - and
+                        // its inserts would not show, because an insert into a view fails when it is prepared.
+                        const auto realRowsBefore = scalar("SELECT COUNT(*) FROM Tracks_real");
+                        std::vector<std::string> scanStatements;
+                        {
+                            TrackScanner scanner{batchDb};
+                            scanStatements = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                                [&]
+                                {
+                                    scanSucceeded = scanner.scan({keptRoot}, false, false, nullptr, nullptr, &neverCancel);
+                                });
+                        }
+                        const bool partialRefused = !scanSucceeded;
+                        int scanScopeReads = 0;
+                        int scanWrites = 0;
+                        for (const auto &sql : scanStatements)
+                        {
+                            const auto start = sql.find_first_not_of(" \t\r\n");
+                            const auto text = start == std::string::npos ? std::string{} : sql.substr(start);
+                            scanScopeReads += sql.find("is_missing FROM Tracks") != std::string::npos ? 1 : 0;
+                            const bool writes =
+                                text.starts_with("INSERT") || text.starts_with("UPDATE") || text.starts_with("DELETE") || text.starts_with("REPLACE");
+                            scanWrites += (writes && sql.find("temp.QueryScopeFolders") == std::string::npos) ? 1 : 0;
+                        }
+                        const bool stoppedAtScopeRead = !scanStatements.empty() && scanStatements.back().find("is_missing FROM Tracks") != std::string::npos;
+                        const auto realRowsAfter = scalar("SELECT COUNT(*) FROM Tracks_real");
+                        const bool mended = connection.execute("DROP VIEW Tracks;") && connection.execute("ALTER TABLE Tracks_real RENAME TO Tracks;") &&
+                                            connection.execute("PRAGMA legacy_alter_table=OFF;");
+                        report.check(broken && rowsBeforeFailure == 3 && endedInError && !partialRead.isOk() && partial.empty() && mended,
+                            std::format("#136: a scope read that fails after {} row(s) reports failure with no entries ({}; read said: '{}')",
+                                rowsBeforeFailure,
+                                partial.size(),
+                                partialRead.errorMessage));
+                        report.check(
+                            broken && partialRefused && scanScopeReads == 1 && stoppedAtScopeRead && scanWrites == 0 && realRowsAfter == realRowsBefore,
+                            std::format("#136: and a scan that meets it runs that read, is refused there and writes nothing ({} scope read(s), the last "
+                                        "statement it ran: {}; {} writing "
+                                        "statement(s) outside the scope table, {} statement(s) in all, scan said {})",
+                                scanScopeReads,
+                                stoppedAtScopeRead,
+                                scanWrites,
+                                scanStatements.size(),
+                                scanSucceeded));
+                        std::ignore = commitsOfScan({keptRoot}, false);
+                        report.check(mended && scanSucceeded && scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot)) == 6,
+                            "#136: with Tracks put back the same scan runs and the folder still holds its six tracks");
                     }
                 }
 
@@ -13901,8 +14118,14 @@ namespace jucyaudio
                             // halves differ only in whether the cache behind them could be built.
                             const auto healthyFolder = healthy.getFolderDatabase().findOrCreateFolderByPath(healthyDbPath.parent_path() / "one");
                             report.check(healthyFolder > 0, std::format("a folder could be created in it (id {})", healthyFolder));
+                            // Offline tracks shown while it runs, as in the other scratch libraries of this file: the offline
+                            // filter reads a temp table that only the library-root machinery builds, and a scan whose
+                            // scope read fails on that is refused (#136). It used to go on with an empty scope.
+                            const auto offlineShownBefore = config::theSettings.uiSettings.showOfflineTracks.get();
+                            config::theSettings.uiSettings.showOfflineTracks.set(true);
                             report.check(runScan(healthy, {healthyFolder}),
                                 "and the same scan runs against it, so the refusal is the broken cache and not scanning as such");
+                            config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
                         }
                     }
                 }
@@ -14248,7 +14471,11 @@ namespace jucyaudio
 
                     std::atomic<bool> neverCancel{false};
                     TrackScanner scanner{scanning};
+                    // Offline tracks shown while it runs, for the reason given at the healthy scan above (#136).
+                    const auto offlineShownBefore = config::theSettings.uiSettings.showOfflineTracks.get();
+                    config::theSettings.uiSettings.showOfflineTracks.set(true);
                     const bool scanSucceeded = scanner.scan({rootAId, rootBId}, false, true, nullptr, nullptr, &neverCancel);
+                    config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
 
                     spdlog::set_default_logger(previousLogger);
                     spdlog::drop("selftest-capture");

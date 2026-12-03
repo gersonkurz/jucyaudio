@@ -69,6 +69,7 @@ namespace jucyaudio
             std::vector<TrackInfo> getTracks(const TrackQueryArgs &args) const override;
             DbResult getTracks(const TrackQueryArgs &args, std::vector<TrackInfo> &results) const override;
             std::vector<TrackId> getTrackIds(const TrackQueryArgs &args) const override;
+            DbResult getTracksForScan(const std::vector<FolderId> &folderIds, std::vector<ScanIndexEntry> &entries) const override;
             int getTotalTrackCount(const TrackQueryArgs &baseFilters) const override;
             bool getAggregateStats(const TrackQueryArgs &args, AggregateStats &outStats) const override;
 

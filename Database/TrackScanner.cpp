@@ -73,7 +73,6 @@ namespace jucyaudio
 
             // this is a lookup of existing folders and their tracks by name.
             std::unordered_map<FolderId, std::unordered_map<std::string, TrackId>> existingTrackCache;
-            std::unordered_set<std::string> existingFolders;
 
             // Tracks that were already flagged is_missing when this scan started. The cache above maps a
             // name to a bare TrackId and carries no other fields, so the flag has to be remembered here
@@ -114,7 +113,6 @@ namespace jucyaudio
             spdlog::debug("Building cache of existing tracks for scan scope...");
 
             const auto &folderDatabase{m_db.getFolderDatabase()};
-            TrackQueryArgs args{};
 
             // The scan scope. A partial answer here does not destroy anything - existingTrackCache
             // holds what this set selects, every file found on disk is erased from it, and what is
@@ -133,45 +131,56 @@ namespace jucyaudio
                 spdlog::error("Scan refused: the scan scope could not be determined - {}", scopeResult.errorMessage);
                 return false;
             }
-            args.folderIds = std::vector<FolderId>{folderSet.begin(), folderSet.end()};
-            args.recursive = true;
-            args.usePaging = false;
 
+            // What the library already holds in those folders: the five fields used below, not whole rows with
+            // their tags (#136). And refused when it cannot be read. A track this does not list looks like a new
+            // file further down, so going on from a short answer inserts rows the library already has - each
+            // refused by the unique index, after its file has been read for nothing.
+            //
+            // In a block of its own: the list is only needed to fill the maps, and the walk that follows can take
+            // hours.
             spdlog::info("Determining tracks in scope for the scan...");
-            const auto tracksInScope{m_db.getTracks(args)};
-            spdlog::info("Found {} tracks in the database for the scan scope.", tracksInScope.size());
-            //uint64_t index = 0;
-            for (const auto &track : tracksInScope)
             {
-                // Every track in scope goes into the cache, missing ones included. They are needed here
-                // for two different reasons: so they can be collected for removal when the user asked
-                // for that, and so that a file which has come back is recognised as the track it always
-                // was instead of looking like a new one - which is how a missing track used to become
-                // permanently missing.
-                if (track.is_missing)
+                std::vector<ScanIndexEntry> tracksInScope;
+                if (const auto scopeRead = m_db.getTracksForScan(std::vector<FolderId>{folderSet.begin(), folderSet.end()}, tracksInScope); !scopeRead.isOk())
                 {
-                    previouslyMissing.insert(track.trackId);
+                    spdlog::error("Scan refused: the tracks in scope could not be read - {}", scopeRead.errorMessage);
+                    return false;
+                }
+                spdlog::info("Found {} tracks in the database for the scan scope.", tracksInScope.size());
+                // uint64_t index = 0;
+                for (const auto &track : tracksInScope)
+                {
+                    // Every track in scope goes into the cache, missing ones included. They are needed here
+                    // for two different reasons: so they can be collected for removal when the user asked
+                    // for that, and so that a file which has come back is recognised as the track it always
+                    // was instead of looking like a new one - which is how a missing track used to become
+                    // permanently missing.
+                    if (track.is_missing)
+                    {
+                        previouslyMissing.insert(track.trackId);
+                    }
+
+                    // register this folder as existing
+                    auto item = existingTrackCache.find(track.folderId);
+                    if (item == existingTrackCache.end())
+                    {
+                        existingTrackCache[track.folderId] = {};
+                        item = existingTrackCache.find(track.folderId);
+                    }
+                    assert(item != existingTrackCache.end() && "Track folder ID should exist in the cache now.");
+                    const auto key{normalizeForCache(track.filename)};
+                    item->second[key] = track.trackId;
+                    byNameAndSize[std::format("{}|{}", key, track.filesize_bytes)].push_back(track.trackId);
+
+                    // The name as it is actually spelled on disk, which the cache key is not. Needed to go
+                    // back and look at where a candidate used to be before believing it moved.
+                    filenameById[track.trackId] = track.filename;
+                    //++index;
                 }
 
-                // register this folder as existing
-                auto item = existingTrackCache.find(track.folderId);
-                if (item == existingTrackCache.end())
-                {
-                    existingTrackCache[track.folderId] = {};
-                    item = existingTrackCache.find(track.folderId);
-                }
-                assert(item != existingTrackCache.end() && "Track folder ID should exist in the cache now.");
-                const auto key{normalizeForCache(track.filename)};
-                item->second[key] = track.trackId;
-                byNameAndSize[std::format("{}|{}", key, track.filesize_bytes)].push_back(track.trackId);
-
-                // The name as it is actually spelled on disk, which the cache key is not. Needed to go
-                // back and look at where a candidate used to be before believing it moved.
-                filenameById[track.trackId] = track.filename;
-                //++index;
+                spdlog::debug("Cache built with {} folders and {} tracks.", existingTrackCache.size(), tracksInScope.size());
             }
-
-            spdlog::debug("Cache built with {} folders and {} tracks.", existingTrackCache.size(), tracksInScope.size());
 
             // Files already handled in THIS scan run, keyed by (folderId, normalized filename).
             // Overlapping roots (e.g. D:\MP3 and D:\MP3\DARKGAZE) reach the same physical folder
@@ -379,13 +388,8 @@ namespace jucyaudio
                     auto item = existingTrackCache.find(parentFolderId);
                     if (item == existingTrackCache.end())
                     {
-                        const auto pathToStore{pathToString(fullPath.parent_path())};
-                        const auto pathItem{existingFolders.find(pathToStore)};
-                        if (pathItem != existingFolders.end())
-                        {
-                            spdlog::info("Folder {} is new - did not exist before", pathToStore);
-                        }
-                        spdlog::info("File {} is new in {}, processing.", file.getFileName().toStdString(), pathToStore);
+                        // debug, not info: on a first scan this is every file.
+                        spdlog::debug("File {} is new in {}, processing.", filename, pathToString(fullPath.parent_path()));
                     }
                     else
                     {

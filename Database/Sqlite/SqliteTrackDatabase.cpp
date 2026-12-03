@@ -4801,6 +4801,55 @@ CREATE TABLE MixUndoHistory (
             return results;
         }
 
+        DbResult SqliteTrackDatabase::getTracksForScan(const std::vector<FolderId> &folderIds, std::vector<ScanIndexEntry> &entries) const
+        {
+            entries.clear();
+            if (!isOpen())
+            {
+                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for getTracksForScan.");
+            }
+            setLastError({});
+            if (folderIds.empty())
+            {
+                // The statement builder reads an empty folder list as "no folder condition", which is every track.
+                return DbResult::success();
+            }
+
+            // Through the builder every other track query uses, so the scope and the filters are the same ones;
+            // only the columns differ. Not recursive: the folders are the ones to read.
+            TrackQueryArgs args{};
+            args.folderIds = folderIds;
+            args.recursive = false;
+            args.usePaging = false;
+            args.columns = {"track_id", "folder_id", "filename", "filesize_bytes", "is_missing"};
+
+            SqliteStatement stmt{m_db};
+            SqliteStatementConstruction stmtConstruction{stmt};
+            if (!stmtConstruction.createSelectStatement(args) || !stmt.isValid())
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Failed to create the scan scope statement: " + m_db.getLastError()));
+            }
+
+            std::vector<ScanIndexEntry> read;
+            while (stmt.getNextResult())
+            {
+                ScanIndexEntry entry{};
+                entry.trackId = stmt.getInt64(0);
+                entry.folderId = stmt.getInt64(1);
+                entry.filename = stmt.getText(2);
+                entry.filesize_bytes = static_cast<std::uintmax_t>(stmt.getInt64(3));
+                entry.is_missing = stmt.getInt64(4) != 0;
+                read.push_back(std::move(entry));
+            }
+            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Reading the scan scope failed part way through: " + m_db.getLastError()));
+            }
+
+            entries = std::move(read);
+            return DbResult::success();
+        }
+
         // In SqliteTrackDatabase.cpp
 
         int SqliteTrackDatabase::getTotalTrackCount(const TrackQueryArgs &args) const
