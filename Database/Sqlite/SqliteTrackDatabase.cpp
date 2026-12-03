@@ -4569,6 +4569,47 @@ CREATE TABLE MixUndoHistory (
                 });
         }
 
+        DbResult SqliteTrackDatabase::setTrackPathsMissing(std::span<const std::pair<TrackId, bool>> changes)
+        {
+            if (!isOpen())
+            {
+                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for update.");
+            }
+            setLastError({});
+            if (changes.empty())
+            {
+                return DbResult::success();
+            }
+
+            // Returning from anywhere below leaves the transaction to its destructor, which rolls back.
+            SqliteTransaction transaction{m_db};
+            if (!transaction)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+            SqliteStatement stmt{m_db, "UPDATE Tracks SET is_missing = ? WHERE track_id = ?;"};
+            if (!stmt.isValid())
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Prepare failed for is_missing update: " + m_db.getLastError()));
+            }
+            for (const auto &[trackId, isMissing] : changes)
+            {
+                stmt.reset();
+                stmt.addParam(isMissing ? 1 : 0);
+                stmt.addParam(trackId);
+                if (!stmt.execute())
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB,
+                        setLastError("Execute failed for is_missing update on track " + std::to_string(trackId) + ": " + m_db.getLastError()));
+                }
+            }
+            if (!transaction.commit())
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Failed to commit the is_missing updates: " + m_db.getLastError()));
+            }
+            return DbResult::success();
+        }
+
         DbResult SqliteTrackDatabase::removeTracks(const std::vector<TrackId> &trackIds)
         {
             if (trackIds.empty())

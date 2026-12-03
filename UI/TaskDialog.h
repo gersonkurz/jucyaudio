@@ -5,13 +5,52 @@
 #include <functional> // For std::function
 #include <juce_graphics/juce_graphics.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 
 namespace jucyaudio
 {
     namespace ui
     {
+        /// The newest progress report of a running task, on its way to the message thread.
+        ///
+        /// A task reports once per item, from its worker thread. Posting a message for every report queued as
+        /// many messages as there are items - one per track for a file check over a whole library - and the
+        /// message thread worked through reports that were out of date before it got to them (#140). Here a
+        /// report replaces the one before it, and a message is posted only when none is on its way; that message
+        /// takes whatever is newest when it runs. The last report is never lost, which matters when a task
+        /// hangs on an item: its name is the one that stays on screen.
+        class LatestProgress final
+        {
+        public:
+            /// @brief Any thread. Keeps the report.
+            /// @return Whether the caller has to post a message that calls take(); false when one is on its way.
+            bool store(int progressPercent, const std::string &statusMessage)
+            {
+                const std::lock_guard lock{m_mutex};
+                m_progressPercent = progressPercent;
+                m_statusMessage = statusMessage;
+                return !std::exchange(m_messagePosted, true);
+            }
+
+            /// @brief The message thread, from the posted message. The newest report; the next store() posts again.
+            std::pair<int, std::string> take()
+            {
+                const std::lock_guard lock{m_mutex};
+                m_messagePosted = false;
+                return {m_progressPercent, m_statusMessage};
+            }
+
+        private:
+            std::mutex m_mutex;
+            int m_progressPercent{0};
+            std::string m_statusMessage;
+            bool m_messagePosted{false};
+        };
+
         class TaskDialog : public juce::Component, public juce::Button::Listener, public juce::Timer
         {
         public:

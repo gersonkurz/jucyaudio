@@ -187,6 +187,10 @@ namespace jucyaudio
 
             // To mark a file as no longer found on disk
             virtual DbResult setTrackPathMissing(TrackId trackId, bool isMissing) = 0;
+
+            /// @brief Sets or clears the missing flag of several tracks in one transaction: all of them or none.
+            /// @param changes Track id and the flag it gets. An empty list is a success.
+            virtual DbResult setTrackPathsMissing(std::span<const std::pair<TrackId, bool>> changes) = 0;
             virtual DbResult removeTracks(const std::vector<TrackId> &trackIds) = 0;
 
             // @brief Delete tracks from the library (removes from Tracks, MixTracks, WorkingSetTracks)

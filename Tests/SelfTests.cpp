@@ -29,6 +29,7 @@
 #include <Config/toml_backend.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
+#include <Database/BackgroundTasks/MissingFileCheckTask.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
 #include <Database/BackgroundTasks/TransitionCalculator.h>
 #include <Database/DatabaseBackupManager.h>
@@ -6468,6 +6469,199 @@ namespace jucyaudio
                         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
                         report.check(true, std::format("#131: (measurement) 500 folder nodes made and asked whether they can expand: {:.1f} ms", elapsed));
                     }
+                }
+
+                // --- The file check writes its changes in batches, and progress reports do not queue up (#140) ---
+                //
+                // MissingFileCheckTask committed every changed flag on its own, and TaskDialog posted a message to
+                // the message thread for every progress report, one per track.
+                {
+                    auto &tracks140 = dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase());
+                    auto &connection140 = SqliteDatabaseTestAccess::connectionOf(tracks140);
+                    const auto flaggedTracks = [&]()
+                    {
+                        SqliteStatement statement{connection140, "SELECT COUNT(*) FROM Tracks WHERE is_missing = 1"};
+                        return statement.getNextResult() ? statement.getInt64(0) : int64_t{-1};
+                    };
+                    TrackQueryArgs allArgs;
+                    allArgs.usePaging = false;
+                    const auto library140 = theTrackLibrary.getTracks(allArgs);
+                    const auto flaggedBefore = flaggedTracks();
+
+                    using background_tasks::MissingFileCheckTask;
+                    struct Outcome
+                    {
+                        bool completed{false};
+                        bool success{false};
+                        std::string message;
+                        int commits{0};
+                        int64_t updates{0};
+                        int progressReports{0};
+                    };
+                    // Runs the task as TaskDialog does, on this thread. cancelAfter: the progress report after
+                    // which the cancel flag is set, or -1.
+                    const auto check = [&](std::vector<MissingFileCheckTask::WorkItem> items, int cancelAfter = -1)
+                    {
+                        Outcome outcome;
+                        std::atomic<bool> cancel{false};
+                        auto *task = new MissingFileCheckTask{std::move(items)};
+                        ILongRunningTask &asTask = *task;
+                        outcome.commits = SqliteDatabaseTestAccess::commitsRunBy(connection140,
+                            [&]()
+                            {
+                                const auto statements = SqliteDatabaseTestAccess::sqlRunBy(connection140,
+                                    [&]()
+                                    {
+                                        asTask.run(
+                                            [&](int, const std::string &)
+                                            {
+                                                if (++outcome.progressReports == cancelAfter)
+                                                {
+                                                    cancel = true;
+                                                }
+                                            },
+                                            [&](bool success, const std::string &message)
+                                            {
+                                                outcome.completed = true;
+                                                outcome.success = success;
+                                                outcome.message = message;
+                                            },
+                                            cancel);
+                                    });
+                                outcome.updates = std::ranges::count_if(statements,
+                                    [](const std::string &sql)
+                                    {
+                                        return sql.find("UPDATE Tracks SET is_missing") != std::string::npos;
+                                    });
+                            });
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        return outcome;
+                    };
+                    // One item per track of `source`, the file where it is or nowhere.
+                    const auto itemsFor = [&](const std::vector<TrackInfo> &source, bool onDisk, bool flagged, size_t count)
+                    {
+                        std::vector<MissingFileCheckTask::WorkItem> items;
+                        for (size_t i = 0; i < count && i < source.size(); ++i)
+                        {
+                            const auto &track = source[i];
+                            items.push_back(
+                                {track.trackId, onDisk ? track.reconstructFullPath() : selfTestRoot / "nowhere140" / track.filename, track.filename, flagged});
+                        }
+                        return items;
+                    };
+                    // The tracks whose file is there. About half of this library's tracks have none.
+                    std::vector<TrackInfo> present;
+                    for (const auto &track : library140)
+                    {
+                        std::error_code ec;
+                        if (std::filesystem::exists(track.reconstructFullPath(), ec))
+                        {
+                            present.push_back(track);
+                        }
+                    }
+                    // How many of the first `count` present tracks are flagged.
+                    const auto flaggedAmongPresent = [&](size_t count)
+                    {
+                        int64_t flagged = 0;
+                        for (size_t i = 0; i < count && i < present.size(); ++i)
+                        {
+                            SqliteStatement statement{connection140, "SELECT is_missing FROM Tracks WHERE track_id = ?"};
+                            statement.addParam(present[i].trackId);
+                            flagged += statement.getNextResult() && statement.getInt64(0) != 0 ? 1 : 0;
+                        }
+                        return flagged;
+                    };
+                    const auto all = static_cast<int64_t>(library140.size());
+
+                    // 120 changes, more than two batches. Every file is "gone".
+                    const auto gone = check(itemsFor(library140, false, false, 120));
+                    report.check(library140.size() >= 120 && present.size() >= 120 && flaggedBefore == 0 && gone.completed && gone.success &&
+                                     gone.updates == 120 && gone.commits == 3 && flaggedTracks() == 120,
+                        std::format("#140: a file check that has to change 120 flags writes them in 3 transactions ({} update(s), {} commit(s), {} of {} "
+                                    "track(s) flagged; said '{}')",
+                            gone.updates,
+                            gone.commits,
+                            flaggedTracks(),
+                            library140.size(),
+                            gone.message));
+
+                    // Every track flagged. Then the tracks that have a file are checked, and the check is cancelled
+                    // after the seventh report: the seven it had found are written, and only those.
+                    const auto flaggedAll = check(itemsFor(library140, false, false, library140.size()));
+                    const auto cancelled = check(itemsFor(present, true, true, 120), 7);
+                    report.check(flaggedAll.success && cancelled.completed && !cancelled.success && cancelled.updates == 7 && cancelled.commits == 1 &&
+                                     flaggedAmongPresent(7) == 0 && flaggedTracks() == all - 7,
+                        std::format("#140: a cancelled file check writes what it had found, in one transaction ({} update(s), {} commit(s), {} of the "
+                                    "first seven still flagged, {} of {} in all; said '{}')",
+                            cancelled.updates,
+                            cancelled.commits,
+                            flaggedAmongPresent(7),
+                            flaggedTracks(),
+                            all,
+                            cancelled.message));
+
+                    // The same check while the tenth of those tracks cannot be updated. Its batch is one
+                    // transaction: the eighth and ninth, found before it, keep their flags, and the run fails.
+                    const bool blocked =
+                        present.size() >= 120 &&
+                        connection140.execute(std::format("CREATE TEMP TRIGGER block140 BEFORE UPDATE OF is_missing ON main.Tracks WHEN NEW.track_id = {} "
+                                                          "BEGIN SELECT RAISE(ABORT, 'self test: this track cannot be updated'); END;",
+                            present[9].trackId));
+                    // The first seven are not flagged any more, so they are passed as such and need no change.
+                    auto afterCancel = itemsFor(present, true, true, present.size());
+                    for (size_t i = 0; i < 7 && i < afterCancel.size(); ++i)
+                    {
+                        afterCancel[i].wasMissing = false;
+                    }
+                    const auto refused = check(afterCancel);
+                    const auto flaggedAfterRefusal = flaggedTracks();
+                    const bool unblocked = connection140.execute("DROP TRIGGER IF EXISTS block140;");
+                    report.check(blocked && unblocked && refused.completed && !refused.success && refused.updates >= 2 && flaggedAfterRefusal == all - 7 &&
+                                     flaggedAmongPresent(10) == 3,
+                        std::format("#140: a batch that cannot be written is not written in part, and the check reports the failure ({} update(s) run, {} "
+                                    "of {} track(s) still flagged, {} of the first ten; said '{}')",
+                            refused.updates,
+                            flaggedAfterRefusal,
+                            all,
+                            flaggedAmongPresent(10),
+                            refused.message.substr(0, 120)));
+
+                    // With nothing in the way, the tracks that have a file lose their flag; the others keep it.
+                    const auto recovered = check(afterCancel);
+                    const auto flaggedAfterRecovery = flaggedTracks();
+                    const auto expectedUpdates = static_cast<int64_t>(present.size()) - 7;
+                    const auto expectedCommits = static_cast<int>((expectedUpdates + 49) / 50);
+                    // And the library is left as it was, with no track flagged.
+                    const bool reset = connection140.execute("UPDATE Tracks SET is_missing = 0 WHERE is_missing <> 0;");
+                    report.check(recovered.success && recovered.updates == expectedUpdates && recovered.commits == expectedCommits &&
+                                     flaggedAfterRecovery == all - static_cast<int64_t>(present.size()) && reset && flaggedTracks() == flaggedBefore,
+                        std::format("#140: with the files back, the remaining {} track(s) that have one lose their flag in {} transaction(s) ({} "
+                                    "update(s), {} commit(s), {} still flagged; said '{}')",
+                            expectedUpdates,
+                            expectedCommits,
+                            recovered.updates,
+                            recovered.commits,
+                            flaggedAfterRecovery,
+                            recovered.message));
+
+                    // TaskDialog's progress reports: a thousand of them before the message thread gets to run need
+                    // one message, which delivers the last one; the report after that posts again.
+                    ui::LatestProgress latest;
+                    int messagesToPost = 0;
+                    for (int i = 0; i < 1000; ++i)
+                    {
+                        messagesToPost += latest.store(i / 10, std::format("Checking {}", i)) ? 1 : 0;
+                    }
+                    const auto delivered = latest.take();
+                    const bool postsAgain = latest.store(100, "done");
+                    const bool notTwice = !latest.store(100, "done again");
+                    report.check(messagesToPost == 1 && delivered.first == 99 && delivered.second == "Checking 999" && postsAgain && notTwice &&
+                                     latest.take().second == "done again",
+                        std::format("#140: a thousand progress reports ahead of the message thread post one message, which delivers the newest ({} "
+                                    "message(s), delivered '{}' at {} %)",
+                            messagesToPost,
+                            delivered.second,
+                            delivered.first));
                 }
 
                 // The row state is decided from the filename's ending, as before: exactly ".mp3" or ".MP3".

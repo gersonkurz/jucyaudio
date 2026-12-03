@@ -41,8 +41,8 @@ namespace jucyaudio
 
             void MissingFileCheckTask::run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool> &shouldCancel)
             {
-                // Fires on every way out of this function, including the early returns below. Tracks are
-                // committed one at a time, so an abandoned run still leaves the database changed, and
+                // Fires on every way out of this function, including the early returns below. Changes are
+                // committed a batch at a time, so an abandoned run still leaves the database changed, and
                 // whoever is showing those rows needs to hear about it even when the dialog that started
                 // this is already gone.
                 struct FinishedNotifier final
@@ -65,14 +65,38 @@ namespace jucyaudio
 
                 auto &db = theTrackLibrary.getTrackDatabase();
 
+                // The flags that have to change are written a batch at a time, one transaction each. One
+                // transaction per track waited for the disk once per track, about 1 ms: a drive plugged back in
+                // with 10,000 flagged tracks took ten seconds of commits (#140). Fifty for the reason the scanner
+                // has (#134): little is gained beyond it, and a batch holds the connection for a few milliseconds.
+                constexpr size_t writeBatchSize{50};
+                std::vector<std::pair<TrackId, bool>> pendingChanges;
+                pendingChanges.reserve(writeBatchSize);
+                // False when the batch could not be written; the run has then reported its failure and ends.
+                const auto writePendingChanges = [&]()
+                {
+                    const auto result = db.setTrackPathsMissing(pendingChanges);
+                    if (!result.isOk())
+                    {
+                        spdlog::error("[MissingFileCheck] Failed to update {} track(s): {}", pendingChanges.size(), result.errorMessage);
+                        completionCb(false, std::format("Could not update {} track(s): {}", pendingChanges.size(), result.errorMessage));
+                        return false;
+                    }
+                    pendingChanges.clear();
+                    return true;
+                };
+
                 for (size_t i = 0; i < m_items.size(); ++i)
                 {
                     if (shouldCancel.load())
                     {
-                        // Whatever was corrected before the cancel stays corrected: each track is its own
-                        // independent update, so stopping half way leaves the database consistent, just
-                        // less complete than asked for.
-                        completionCb(false, std::format("Cancelled after {} of {} track(s).", i, m_items.size()));
+                        // Whatever was found before the cancel is written: each track is its own independent
+                        // update, so stopping half way leaves the database consistent, just less complete
+                        // than asked for.
+                        if (writePendingChanges())
+                        {
+                            completionCb(false, std::format("Cancelled after {} of {} track(s).", i, m_items.size()));
+                        }
                         return;
                     }
 
@@ -97,24 +121,30 @@ namespace jucyaudio
                         continue;
                     }
 
-                    const auto result = db.setTrackPathMissing(item.trackId, !onDisk);
-                    if (!result.isOk())
-                    {
-                        spdlog::error("[MissingFileCheck] Failed to update track {} ({}): {}", item.trackId, item.filename, result.errorMessage);
-                        completionCb(false, std::format("Could not update track {}: {}", item.trackId, result.errorMessage));
-                        return;
-                    }
-
+                    // What was found on disk, logged when it is found. Not "flag cleared": the write comes with
+                    // the batch, and a batch that cannot be written ends the run as a failure, which is logged
+                    // where it happens. The counts are ahead of the write in the same way and are only read after
+                    // a success.
                     if (onDisk)
                     {
                         ++m_recoveredCount;
-                        spdlog::info("[MissingFileCheck] Track {} ({}) is back on disk; cleared its missing flag.", item.trackId, item.filename);
+                        spdlog::info("[MissingFileCheck] Track {} ({}) is back on disk.", item.trackId, item.filename);
                     }
                     else
                     {
                         ++m_newlyMissingCount;
                         spdlog::warn("[MissingFileCheck] Track {} ({}) is gone: {}", item.trackId, item.filename, pathToString(item.path));
                     }
+                    pendingChanges.emplace_back(item.trackId, !onDisk);
+                    if (pendingChanges.size() >= writeBatchSize && !writePendingChanges())
+                    {
+                        return;
+                    }
+                }
+
+                if (!writePendingChanges())
+                {
+                    return;
                 }
 
                 const auto summary = std::format("Checked {} track(s): {} recovered, {} newly missing, {} still missing.",

@@ -2135,8 +2135,8 @@ namespace jucyaudio
             const auto trackCount = items.size();
 
             // Refreshing is driven by the task rather than by the dialog's completion callback, because
-            // that callback is discarded if the window is closed with its title-bar button - and tracks
-            // are committed one at a time, so an abandoned run still leaves rows corrected in the
+            // that callback is discarded if the window is closed with its title-bar button - and changes
+            // are committed as the check goes, so an abandoned run still leaves rows corrected in the
             // database and stale on screen.
             juce::Component::SafePointer<MainComponent> safeThis{this};
             auto *task = new background_tasks::MissingFileCheckTask{std::move(items),

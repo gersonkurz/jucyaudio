@@ -69,8 +69,8 @@ namespace jucyaudio
                 /// the dialog dismissed underneath it. Called on the worker thread, so marshal to the
                 /// message thread before touching anything that belongs to it.
                 ///
-                /// Needed because tracks are committed one at a time, so even an abandoned run can leave
-                /// the database changed. TaskDialog discards its own completion callback when its window
+                /// Needed because changes are committed as the check goes, a batch at a time, so even an
+                /// abandoned run can leave the database changed. TaskDialog discards its own completion callback when its window
                 /// is closed with the title-bar button, which would leave those rows corrected in the
                 /// database but stale on screen.
                 using OnFinished = std::function<void()>;

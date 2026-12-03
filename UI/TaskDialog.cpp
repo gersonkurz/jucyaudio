@@ -173,12 +173,20 @@ namespace jucyaudio
                 {
                     bool cb_called_by_task = false;
 
-                    ProgressCallback progressCbWrapper = [safeThis, currentTaskName = taskPtr->m_taskName](int progressPercent, const std::string &statusMsg)
+                    // Shared with the posted messages, which can outlive this thread and the dialog.
+                    const auto latestProgress = std::make_shared<LatestProgress>();
+                    ProgressCallback progressCbWrapper = [safeThis, latestProgress, currentTaskName = taskPtr->m_taskName](
+                                                             int progressPercent, const std::string &statusMsg)
                     {
-                        std::string msgCopy(statusMsg);
+                        if (!latestProgress->store(progressPercent, statusMsg))
+                        {
+                            return; // a message is on its way and will take this report
+                        }
                         juce::MessageManager::callAsync(
-                            [safeThis, progressPercent, message = std::move(msgCopy), taskName = currentTaskName]()
+                            [safeThis, latestProgress, taskName = currentTaskName]()
                             {
+                                // Taken first, whatever happens next: the next report has to post again.
+                                const auto [progressPercent, message] = latestProgress->take();
                                 // Check if dialog still exists before accessing any members
                                 if (!safeThis)
                                     return;
