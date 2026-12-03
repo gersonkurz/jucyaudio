@@ -188,6 +188,17 @@ namespace jucyaudio
             return !m_cancelRequested;
         }
 
+        bool ExportMixImplementation::blockReportDue(bool lastBlock)
+        {
+            const auto now{std::chrono::steady_clock::now()};
+            if (!lastBlock && m_lastBlockReport && now - *m_lastBlockReport < std::chrono::milliseconds{50})
+            {
+                return false;
+            }
+            m_lastBlockReport = now;
+            return true;
+        }
+
         bool ExportMixImplementation::commitRenderTarget()
         {
             // JUCE rather than std::filesystem::rename, and the same reason MixRecoveryM3U gives for

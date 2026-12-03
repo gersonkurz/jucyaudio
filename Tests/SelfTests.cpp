@@ -9668,6 +9668,82 @@ namespace jucyaudio
                     report.check(!std::filesystem::exists(partialPath, ec), "and the finished render was discarded rather than committed");
                 }
 
+                // --- The mixing loop reports its first and last block, and otherwise at most every 50 ms (#153) ---
+                //
+                // It used to report every block, about thirty times for this mix. The bound is taken from the
+                // time the export really took, so a slow machine is allowed the reports it is due.
+                const auto countRenderReports = [&](audio::ActiveExportSettings settings, const std::filesystem::path &target, std::string_view prefix)
+                {
+                    settings.outputPath = target;
+                    int renderReports{0};
+                    float firstProgress{-1.0f};
+                    float lastProgress{-1.0f};
+                    const auto started = std::chrono::steady_clock::now();
+                    const auto counted = toneExporter.exportMixToFile(toneMixInfo.mixId,
+                        settings,
+                        [&](float progress, const std::string &message)
+                        {
+                            if (message.starts_with(prefix))
+                            {
+                                firstProgress = renderReports == 0 ? progress : firstProgress;
+                                lastProgress = progress;
+                                ++renderReports;
+                            }
+                            return true;
+                        });
+                    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                    const auto allowed = elapsedMs / 50 + 2;
+                    report.check(counted.success && renderReports >= 1 && renderReports <= allowed && firstProgress < 0.5f && lastProgress >= 1.0f,
+                        std::format("#153: '{}' is reported for the first block, the last block and at most every 50 ms between ({} reports in "
+                                    "{} ms, {} allowed; first at {:.2f}, last at {:.2f}; said: '{}')",
+                            prefix,
+                            renderReports,
+                            elapsedMs,
+                            allowed,
+                            firstProgress,
+                            lastProgress,
+                            counted.message));
+
+                    // A cancel through a report the interval lets through. The first render report waits out the
+                    // interval, so the next block is due; that report is refused. It has to arrive before the last
+                    // block, the export has to fail, and the file the export above left has to stay as it was.
+                    std::error_code sizeEc;
+                    const auto sizeBefore = std::filesystem::file_size(target, sizeEc);
+                    int cancelReports{0};
+                    float refusedAt{-1.0f};
+                    const auto cancelled = toneExporter.exportMixToFile(toneMixInfo.mixId,
+                        settings,
+                        [&](float progress, const std::string &message)
+                        {
+                            if (!message.starts_with(prefix))
+                            {
+                                return true;
+                            }
+                            if (++cancelReports == 1)
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{80});
+                                return true;
+                            }
+                            refusedAt = progress;
+                            return false;
+                        });
+                    const auto sizeAfter = std::filesystem::file_size(target, sizeEc);
+                    report.check(!cancelled.success && cancelReports == 2 && refusedAt > 0.0f && refusedAt < 1.0f && !sizeEc && sizeBefore > 0 &&
+                                     sizeAfter == sizeBefore,
+                        std::format("#153: a block due by the interval is reported before the last one, and refusing it cancels the export and "
+                                    "keeps the previous file ({} render reports, refused at {:.2f}, cancelled: {}, {} bytes before, {} after)",
+                            cancelReports,
+                            refusedAt,
+                            !cancelled.success,
+                            sizeBefore,
+                            sizeAfter));
+
+                    std::error_code removeEc;
+                    std::filesystem::remove(target, removeEc);
+                    std::filesystem::remove(audio::companionM3UPathFor(target), removeEc);
+                };
+                countRenderReports(toneSettings, exportRoot / "counted-153.wav", "Exporting WAV...");
+
                 // --- A write that fails part way through leaves the previous export alone ---
                 //
                 // The propagation this proves: a refused write makes the mixing loop fail, run()
@@ -9841,6 +9917,7 @@ namespace jucyaudio
                             std::format("the MP3 that was already there is untouched ({} bytes)", mp3SizeBefore));
                         report.check(!std::filesystem::exists(mp3Partial, ec), "and the cancelled MP3 render left no partial behind");
                     }
+                    countRenderReports(mp3Settings, exportRoot / "counted-153.mp3", "Exporting MP3...");
 
                     // --- A refused write, through the MP3 path ---
                     //

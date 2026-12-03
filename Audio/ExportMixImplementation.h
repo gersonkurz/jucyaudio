@@ -115,6 +115,14 @@ namespace jucyaudio
             /// Once refused it stays refused. A caller that says stop has said it.
             bool reportProgress(float progress, const std::string &message);
 
+            /// @brief Whether the mixing loop should report the block it has just written (#153).
+            ///
+            /// A report per 4096-sample block is about 38,760 an hour of audio, each one a formatted
+            /// string and a message posted to the UI. The loop reports its first block, its last
+            /// block, and otherwise at most once every 50 ms. The report is also the cancel button,
+            /// so a cancel is noticed within 50 ms plus one block.
+            bool blockReportDue(bool lastBlock);
+
             /// @brief Whether a report was ever refused. See reportProgress.
             bool cancelRequested() const
             {
@@ -157,6 +165,7 @@ namespace jucyaudio
 
             // dynamic members
             bool m_cancelRequested{false};
+            std::optional<std::chrono::steady_clock::time_point> m_lastBlockReport; // empty until a block has been reported
             std::filesystem::path m_renderTargetPath;
             Duration_t m_totalMixDurationMs;
             juce::int64 m_totalOutputSamples;
