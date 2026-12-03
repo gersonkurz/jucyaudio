@@ -501,24 +501,109 @@ namespace jucyaudio
                 }
                 else if (theTrackLibrary.initialise(databasePath))
                 {
-                    // Both suites always run, and the exit code is the worse of the two. Stopping after
-                    // the first failure would hide whatever the second had to say, and on a run nobody is
-                    // watching that is the report you wanted.
-                    const auto scanResult = tests::runScanSelfTest(selfTestRoot, databasePath);
-                    const auto recoveryResult = tests::runMixRecoverySelfTest(selfTestRoot, databasePath);
-                    const auto backupResult = tests::runBackupSelfTest(selfTestRoot);
-                    const auto migrationResult = tests::runMigrationSelfTest(selfTestRoot);
-                    const auto timelineResult = tests::runTimelineSelfTest(selfTestRoot, databasePath);
-                    const auto folderCacheResult = tests::runFolderCacheSelfTest(selfTestRoot);
-                    const auto transactionResult = tests::runTransactionSelfTest(selfTestRoot);
-                    const auto audioFormatResult = tests::runAudioFormatSelfTest(selfTestRoot);
-                    const auto workingSetOrderResult = tests::runWorkingSetOrderSelfTest(selfTestRoot, databasePath);
-                    const auto bpmSkipResult = tests::runBpmSkipReportSelfTest(selfTestRoot, databasePath);
-                    result = (scanResult != 0 || recoveryResult != 0 || backupResult != 0 || migrationResult != 0 || timelineResult != 0 ||
-                              folderCacheResult != 0 || transactionResult != 0 || audioFormatResult != 0 || workingSetOrderResult != 0 ||
-                              bpmSkipResult != 0)
-                        ? 1
-                        : 0;
+                    // In this order. Each suite is named after its results file, except "scan", whose file is
+                    // selftest-results.txt.
+                    const std::vector<std::pair<std::string, std::function<int()>>> suites{
+                        {"scan",
+                            [&]
+                            {
+                                return tests::runScanSelfTest(selfTestRoot, databasePath);
+                            }},
+                        {"mixrecovery",
+                            [&]
+                            {
+                                return tests::runMixRecoverySelfTest(selfTestRoot, databasePath);
+                            }},
+                        {"backup",
+                            [&]
+                            {
+                                return tests::runBackupSelfTest(selfTestRoot);
+                            }},
+                        {"migration",
+                            [&]
+                            {
+                                return tests::runMigrationSelfTest(selfTestRoot);
+                            }},
+                        {"timeline",
+                            [&]
+                            {
+                                return tests::runTimelineSelfTest(selfTestRoot, databasePath);
+                            }},
+                        {"foldercache",
+                            [&]
+                            {
+                                return tests::runFolderCacheSelfTest(selfTestRoot);
+                            }},
+                        {"transaction",
+                            [&]
+                            {
+                                return tests::runTransactionSelfTest(selfTestRoot);
+                            }},
+                        {"audioformat",
+                            [&]
+                            {
+                                return tests::runAudioFormatSelfTest(selfTestRoot);
+                            }},
+                        {"wsorder",
+                            [&]
+                            {
+                                return tests::runWorkingSetOrderSelfTest(selfTestRoot, databasePath);
+                            }},
+                        {"bpmskip",
+                            [&]
+                            {
+                                return tests::runBpmSkipReportSelfTest(selfTestRoot, databasePath);
+                            }},
+                    };
+
+                    // JUCYAUDIO_SELFTEST_SUITES names the suites to run, separated by commas; unset or empty
+                    // means all of them. A value that names no suite, or names one that does not exist, fails
+                    // the run before anything is run: a typing mistake must not come back as a self test that
+                    // ran nothing, or everything, and passed.
+                    const auto requested = juce::SystemStats::getEnvironmentVariable("JUCYAUDIO_SELFTEST_SUITES", {});
+                    auto selected = juce::StringArray::fromTokens(requested, ",", "");
+                    selected.trim();
+                    selected.removeEmptyStrings();
+                    juce::StringArray unknown;
+                    for (const auto &name : selected)
+                    {
+                        if (std::ranges::none_of(suites,
+                                [&name](const auto &suite)
+                                {
+                                    return name == juce::String{suite.first};
+                                }))
+                        {
+                            unknown.add(name);
+                        }
+                    }
+
+                    if (!unknown.isEmpty() || (requested.isNotEmpty() && selected.isEmpty()))
+                    {
+                        juce::StringArray known;
+                        for (const auto &suite : suites)
+                        {
+                            known.add(suite.first);
+                        }
+                        const auto problem = unknown.isEmpty() ? std::format("the selection '{}' names no self test suite", requested.toStdString())
+                                                               : std::format("no such self test suite: {}", unknown.joinIntoString(", ").toStdString());
+                        const auto message = std::format("FAIL  {} (the suites are: {})", problem, known.joinIntoString(", ").toStdString());
+                        spdlog::error("[SelfTest] {}", message);
+                        std::ofstream{selfTestRoot / "suites-results.txt"} << message << "\n";
+                    }
+                    else
+                    {
+                        // Every selected suite runs, and the exit code is the worst of them. Stopping after
+                        // the first failure would hide whatever the others had to say, and on a run nobody
+                        // is watching that is the report you wanted.
+                        result = 0;
+                        for (const auto &[name, run] : suites)
+                        {
+                            if ((selected.isEmpty() || selected.contains(juce::String{name})) && run() != 0)
+                            {
+                                result = 1;
+                            }
+                        }
+                    }
                 }
                 else
                 {

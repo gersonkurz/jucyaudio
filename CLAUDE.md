@@ -39,6 +39,8 @@ just build-offline      # Build without network (requires prior online build)
 just run                # Build and run the application
 just clean              # Remove all build directories
 just info               # Show build information (OS, arch, version, cores)
+just selftest           # Build, then run the headless self test (ten suites)
+just selftest Release timeline,migration   # Only the named suites: scan, mixrecovery, backup, migration, timeline, foldercache, transaction, audioformat, wsorder, bpmskip
 just publish            # Full release build with packaging (DMG on macOS, MSI installer on Windows)
 just publish-offline    # macOS only - publish using cached deps
 ```

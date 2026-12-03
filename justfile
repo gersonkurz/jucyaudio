@@ -148,8 +148,13 @@ run config=default_build_type:
 
 # Headless scan self test (Windows). Runs against a throwaway config root under the build
 # directory, never the real library. Exit code is the result; details land in selftest-results.txt.
+# Second parameter: which of the ten suites to run, by name and separated by commas, e.g.
+# `just selftest Release timeline,migration`. Empty runs all. The names are scan, mixrecovery, backup,
+# migration, timeline, foldercache, transaction, audioformat, wsorder, bpmskip; a name that is none of
+# these fails the run. The parameter is exported as the environment variable the application reads and
+# never written into a recipe line, so the shell does not get to interpret it.
 [windows]
-selftest config=default_build_type:
+selftest config=default_build_type $JUCYAUDIO_SELFTEST_SUITES="":
     just build {{config}}
     just _selftest-run-windows build-{{arch}}-{{lowercase(config)}} {{config}}
 
@@ -159,8 +164,9 @@ selftest config=default_build_type:
 # process has no stderr to print it on. The first build compiles everything again.
 # The log path is in double quotes because the option parser splits at a colon, and a Windows path has
 # one. Double, because a path can hold an apostrophe and cannot hold a double quote.
+# The parameter selects suites as it does for `just selftest`; empty runs all.
 [windows]
-selftest-asan:
+selftest-asan $JUCYAUDIO_SELFTEST_SUITES="":
     cmake --preset x64-asan
     cmake --build build-x64-asan --config RelWithDebInfo --parallel {{cpu_count}}
     $env:ASAN_OPTIONS = 'log_path="' + (Join-Path (Get-Location).Path "build-x64-asan/selftest-root/asan") + '"'; just _selftest-run-windows build-x64-asan RelWithDebInfo
@@ -187,7 +193,7 @@ _selftest-run-windows tree config:
     New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-config" | Out-Null
     if (Test-Path "{{tree}}/selftest-root") { Remove-Item -Recurse -Force "{{tree}}/selftest-root" }
     New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-root" | Out-Null
-    $env:JUCYAUDIO_CONFIG = (Resolve-Path "{{tree}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "{{tree}}/selftest-root").Path; $p = Start-Process -FilePath "{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "{{tree}}/selftest-root/selftest-results.txt","{{tree}}/selftest-root/mixrecovery-results.txt","{{tree}}/selftest-root/backup-results.txt","{{tree}}/selftest-root/migration-results.txt","{{tree}}/selftest-root/timeline-results.txt","{{tree}}/selftest-root/foldercache-results.txt","{{tree}}/selftest-root/transaction-results.txt","{{tree}}/selftest-root/audioformat-results.txt","{{tree}}/selftest-root/wsorder-results.txt","{{tree}}/selftest-root/bpmskip-results.txt"; Get-ChildItem "{{tree}}/selftest-root" -Filter "asan.*" | ForEach-Object { Write-Host "AddressSanitizer report: $($_.FullName)"; Get-Content $_.FullName }; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
+    $env:JUCYAUDIO_CONFIG = (Resolve-Path "{{tree}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "{{tree}}/selftest-root").Path; $p = Start-Process -FilePath "{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "{{tree}}/selftest-root/*-results.txt"; Get-ChildItem "{{tree}}/selftest-root" -Filter "asan.*" | ForEach-Object { Write-Host "AddressSanitizer report: $($_.FullName)"; Get-Content $_.FullName }; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
 
 # Record recovery data for every mix that has none, and write each a playlist (Windows).
 # One-off: recomputes every mix's stored total_length. Mixes that are already correct are left
@@ -259,8 +265,10 @@ run config=default_build_type:
 
 # Headless scan self test (macOS). Runs against a throwaway config root under the build
 # directory, never the real library. Exit code is the result; details land in selftest-results.txt.
+# Second parameter: as for the Windows recipe - suite names separated by commas, empty for all, exported
+# as JUCYAUDIO_SELFTEST_SUITES.
 [macos]
-selftest config=default_build_type:
+selftest config=default_build_type $JUCYAUDIO_SELFTEST_SUITES="":
     #!/usr/bin/env bash
     set -euo pipefail
     just build {{config}}
@@ -268,8 +276,8 @@ selftest config=default_build_type:
     root="$PWD/build-{{arch}}/selftest-root"
     rm -rf "$conf" "$root" && mkdir -p "$conf" "$root"
     code=0
-    JUCYAUDIO_CONFIG="$conf" JUCYAUDIO_SELFTEST_ROOT="$root"         ./build-{{arch}}/jucyaudio_artefacts/{{config}}/JucyAudio.app/Contents/MacOS/JucyAudio --selftest-scan || code=$?
-    cat "$root/selftest-results.txt" "$root/mixrecovery-results.txt" "$root/backup-results.txt" "$root/migration-results.txt" "$root/timeline-results.txt" "$root/foldercache-results.txt" "$root/transaction-results.txt" "$root/audioformat-results.txt" "$root/wsorder-results.txt" "$root/bpmskip-results.txt"
+    JUCYAUDIO_CONFIG="$conf" JUCYAUDIO_SELFTEST_ROOT="$root" ./build-{{arch}}/jucyaudio_artefacts/{{config}}/JucyAudio.app/Contents/MacOS/JucyAudio --selftest-scan || code=$?
+    cat "$root"/*-results.txt
     if [ "$code" -ne 0 ]; then echo "SELF TEST FAILED"; exit "$code"; fi
     echo "Self test passed."
 
