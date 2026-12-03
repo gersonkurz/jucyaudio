@@ -281,6 +281,16 @@ namespace jucyaudio::database::background_tasks
         return Duration_t{static_cast<int64_t>(trackDuration.count() * (1.0f - FALLBACK_PERCENTAGE))};
     }
 
+    namespace
+    {
+        EnergyAnalysisResult failedWith(EnergyAnalysisFailure failure)
+        {
+            EnergyAnalysisResult result;
+            result.failure = failure;
+            return result;
+        }
+    } // namespace
+
     EnergyAnalysisResult EnergyAnalyzer::analyzeReader(
         juce::AudioFormatReader &reader, std::vector<unsigned char> *waveformBlobOut, const std::atomic<bool> *shouldCancel)
     {
@@ -299,7 +309,7 @@ namespace jucyaudio::database::background_tasks
         {
             spdlog::warn(
                 "EnergyAnalyzer: Not analyzed, outside the supported range ({} samples, {} channels, {} Hz)", numSamples, reader.numChannels, sampleRate);
-            return result;
+            return failedWith(EnergyAnalysisFailure::Unsupported);
         }
         const int numChannels = static_cast<int>(reader.numChannels);
         const int samplesPerWindow = static_cast<int>(sampleRate * WINDOW_SIZE_SECONDS);
@@ -324,7 +334,7 @@ namespace jucyaudio::database::background_tasks
             {
                 spdlog::warn(
                     "EnergyAnalyzer: Not analyzed, its waveform would take {} bytes ({} samples, {} channels)", waveformBytes, numSamples, numChannels);
-                return result;
+                return failedWith(EnergyAnalysisFailure::Unsupported);
             }
             waveform.emplace();
             waveform->thumbnail.reset(numChannels, sampleRate, static_cast<juce::int64>(numSamples));
@@ -348,7 +358,7 @@ namespace jucyaudio::database::background_tasks
         {
             if (shouldCancel != nullptr && shouldCancel->load())
             {
-                return EnergyAnalysisResult{};
+                return failedWith(EnergyAnalysisFailure::Cancelled);
             }
 
             const int count = static_cast<int>(std::min<int64_t>(STREAM_BLOCK_SAMPLES, numSamples - position));
@@ -361,7 +371,7 @@ namespace jucyaudio::database::background_tasks
             if (!reader.read(&block, 0, count, position, true, true))
             {
                 spdlog::warn("EnergyAnalyzer: Decoding failed at sample {} of {}", position, numSamples);
-                return EnergyAnalysisResult{};
+                return failedWith(EnergyAnalysisFailure::ReadFailed);
             }
 
             if (waveform.has_value())
@@ -397,7 +407,7 @@ namespace jucyaudio::database::background_tasks
         // A cancel during the last block's read, which the check at the top of the loop does not see.
         if (shouldCancel != nullptr && shouldCancel->load())
         {
-            return EnergyAnalysisResult{};
+            return failedWith(EnergyAnalysisFailure::Cancelled);
         }
 
         // Normalize by peak RMS
@@ -450,14 +460,14 @@ namespace jucyaudio::database::background_tasks
         if (!audioFile.existsAsFile())
         {
             spdlog::error("EnergyAnalyzer: Audio file does not exist: {}", pathToString(filepath));
-            return EnergyAnalysisResult{};
+            return failedWith(EnergyAnalysisFailure::FileMissing);
         }
 
         std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(audioFile));
         if (!reader)
         {
             spdlog::error("EnergyAnalyzer: Could not create audio format reader for: {}", pathToString(filepath));
-            return EnergyAnalysisResult{};
+            return failedWith(EnergyAnalysisFailure::OpenFailed);
         }
 
         spdlog::info("EnergyAnalyzer: Analyzing '{}' ({} samples)", pathToString(filepath.filename()), reader->lengthInSamples);

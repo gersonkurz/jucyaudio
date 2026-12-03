@@ -45,6 +45,17 @@ namespace jucyaudio::database::background_tasks
     constexpr float OUTRO_SEARCH_RANGE = 0.25f;
     constexpr float FALLBACK_PERCENTAGE = 0.15f;
 
+    /// @brief Why analyzeFile or analyzeReader returned a result that is not valid.
+    enum class EnergyAnalysisFailure
+    {
+        None,        ///< The analysis succeeded, or the result did not come from one.
+        FileMissing, ///< The path is not a file.
+        OpenFailed,  ///< No decoder could open the file.
+        Unsupported, ///< The header's sample rate, channel count or length is outside what is analyzed.
+        ReadFailed,  ///< The decoder reported a failed read part-way.
+        Cancelled    ///< The caller's cancel flag was set.
+    };
+
     struct EnergyAnalysisResult
     {
         int version = ENERGY_ANALYSIS_VERSION;
@@ -54,6 +65,7 @@ namespace jucyaudio::database::background_tasks
         Duration_t introEnd{0};
         Duration_t outroStart{0};
         bool isValid = false;
+        EnergyAnalysisFailure failure{EnergyAnalysisFailure::None}; // not stored with the result
 
         nlohmann::json toJson() const;
         static EnergyAnalysisResult fromJson(const nlohmann::json& j);

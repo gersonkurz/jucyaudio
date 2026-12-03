@@ -16,10 +16,13 @@ namespace jucyaudio
         {
             /**
              * @brief Task for loading waveforms for a mix with progress reporting
-             * 
+             *
              * This task loads waveforms for tracks in a mix, either from cache or by
              * generating them from audio files. It provides progress feedback and can
              * be cancelled by the user.
+             *
+             * A file is decoded on the thread run() is called on, a block at a time, by
+             * EnergyAnalyzer::analyzeReader. Nothing here needs the message thread.
              */
             class WaveformLoadingTask final : public ILongRunningTask
             {
@@ -48,7 +51,9 @@ namespace jucyaudio
                 {
                     FileMissing,      ///< The path did not resolve.
                     SourceOpenFailed, ///< The file would not open for reading; nothing was decoded.
-                    Timeout,          ///< The decoder did not finish in time.
+                    Unsupported,      ///< Its sample rate, channel count or length is outside what is decoded here.
+                    ReadFailed,       ///< A read failed part-way; a drive that went away does this to a good file.
+                    AnalysisError,    ///< An exception while decoding or building the waveform, of whatever cause.
                     CacheWriteFailed, ///< Decoded fine; only storing the waveform failed.
                     EmptyWaveform,    ///< Decoded, but to nothing at all.
                     DecodeFailed      ///< The decoder rejected the content.
@@ -81,13 +86,9 @@ namespace jucyaudio
                  * 
                  * @param requests List of waveforms to load
                  * @param formatManager Audio format manager for loading files
-                 * @param thumbnailCache Thumbnail cache for waveform generation
                  */
-                explicit WaveformLoadingTask(
-                    std::vector<WaveformRequest> requests,
-                    juce::AudioFormatManager& formatManager,
-                    juce::AudioThumbnailCache& thumbnailCache);
-                
+                explicit WaveformLoadingTask(std::vector<WaveformRequest> requests, juce::AudioFormatManager &formatManager);
+
                 ~WaveformLoadingTask() override = default;
 
                 /**
@@ -130,7 +131,7 @@ namespace jucyaudio
                  * @brief Load a single waveform from file
                  *
                  * @param request The waveform request to process
-                 * @param shouldCancel The task's cancel flag, read while the file decodes
+                 * @param shouldCancel The task's cancel flag, read between the blocks the file is decoded in
                  * @param cancelled Set when the load was given up because of shouldCancel. Nothing was
                  *        stored then, and the return value is empty although nothing was loaded.
                  * @return Empty on success, otherwise the failure
@@ -154,16 +155,10 @@ namespace jucyaudio
 
                 std::vector<WaveformRequest> m_requests;
                 juce::AudioFormatManager& m_formatManager;
-                juce::AudioThumbnailCache& m_thumbnailCache;
-                
+
                 int m_successCount{0};
                 int m_cachedCount{0};
                 std::vector<FailedWaveform> m_failedTracks;
-                
-                static constexpr int LOAD_TIMEOUT_MS = 30000; // 30 seconds per waveform
-                // How often the wait for the decoder looks at it and at the cancel flag. The decoder runs
-                // on the thumbnail cache's thread; this thread only waits.
-                static constexpr int POLL_INTERVAL_MS = 5;
             };
         } // namespace background_tasks
     } // namespace database

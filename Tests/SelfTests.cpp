@@ -2714,6 +2714,8 @@ namespace jucyaudio
                 std::atomic<bool> *cancelWhenDestroyed{nullptr};
                 std::atomic<juce::int64> furthestSampleRead{0};
                 std::atomic<int> readersDestroyed{0};
+                /// Every read throws std::runtime_error.
+                bool throwOnRead{false};
             };
 
             /// @brief A format that reads any file as a signal of a chosen length, by default silence at a
@@ -2792,6 +2794,10 @@ namespace jucyaudio
                         if (m_state.cancelOnFirstRead != nullptr)
                         {
                             *m_state.cancelOnFirstRead = true;
+                        }
+                        if (m_state.throwOnRead)
+                        {
+                            throw std::runtime_error{"thrown by the test reader"};
                         }
                         const auto &levels = m_state.levelPerSecond;
                         for (int channel = 0; channel < numDestChannels; ++channel)
@@ -3341,12 +3347,15 @@ namespace jucyaudio
             //
             // The task looked at its cancel flag only between tracks. The wait for the decoder did not,
             // so a cancel took effect after the current file had decoded and its waveform had been stored.
+            //
+            // Since #193 there is no wait: the task decodes the file itself, a block at a time, where it
+            // used to hand it to an AudioThumbnail from a thread JUCE does not allow that on. The checks
+            // are the same; what stops the decode is now the analyzer's read of the flag between blocks.
             {
                 using background_tasks::WaveformLoadingTask;
 
                 juce::AudioFormatManager formats138;
                 formats138.registerBasicFormats();
-                juce::AudioThumbnailCache thumbnails138{16};
 
                 // Two tracks that have no cached waveform yet; the block above staged one for the first.
                 std::vector<WaveformLoadingTask::WaveformRequest> requests138;
@@ -3369,7 +3378,7 @@ namespace jucyaudio
                         std::atomic<bool> cancel{false};
                         bool saidSuccess{true};
                         std::string message;
-                        auto *task = new WaveformLoadingTask{requests138, formats138, thumbnails138};
+                        auto *task = new WaveformLoadingTask{requests138, formats138};
                         ILongRunningTask &asTask = *task;
                         asTask.run(
                             [&cancel](int, const std::string &)
@@ -3397,7 +3406,7 @@ namespace jucyaudio
                     {
                         std::atomic<bool> noCancel{false};
                         bool saidSuccess{false};
-                        auto *task = new WaveformLoadingTask{requests138, formats138, thumbnails138};
+                        auto *task = new WaveformLoadingTask{requests138, formats138};
                         ILongRunningTask &asTask = *task;
                         asTask.run([](int, const std::string &) {},
                             [&saidSuccess](bool success, const std::string &)
@@ -3417,9 +3426,10 @@ namespace jucyaudio
                     }
                 }
 
-                // The two cases above cancel before the decoder has a file. These two cancel at a point the
-                // decoder chooses: SlowReadFormat reads the track's file as silence, a millisecond per read.
-                // The last track, which no block above gave a waveform.
+                // The two cases above cancel before the decoder has a file. The next ones put a test format
+                // in the decoder's place: SlowReadFormat reads the track's file as silence, a millisecond
+                // per read, and can cancel at a point it chooses. The last track, which no block above gave
+                // a waveform.
                 const auto slowTrack = std::prev(originalIds.end());
                 const std::vector<WaveformLoadingTask::WaveformRequest> slowRequest{
                     {slowTrack->second, albumPath / pathFromString(slowTrack->first), true, slowTrack->first}};
@@ -3429,12 +3439,12 @@ namespace jucyaudio
 
                 if (slowFixture)
                 {
-                    const auto runSlow = [&slowRequest](SlowReadState &state, std::atomic<bool> &cancel, bool &saidSuccess, std::string &message)
+                    // Takes ownership of the format, as the format manager does.
+                    const auto runWith = [&slowRequest](juce::AudioFormat *format, std::atomic<bool> &cancel, bool &saidSuccess, std::string &message)
                     {
                         juce::AudioFormatManager slowFormats;
-                        slowFormats.registerFormat(new SlowReadFormat{state}, true);
-                        juce::AudioThumbnailCache slowThumbnails{4};
-                        auto *task = new WaveformLoadingTask{slowRequest, slowFormats, slowThumbnails};
+                        slowFormats.registerFormat(format, true);
+                        auto *task = new WaveformLoadingTask{slowRequest, slowFormats};
                         ILongRunningTask &asTask = *task;
                         asTask.run([](int, const std::string &) {},
                             [&saidSuccess, &message](bool success, const std::string &text)
@@ -3443,13 +3453,16 @@ namespace jucyaudio
                                 message = text;
                             },
                             cancel);
-                        const auto counts = std::pair{task->getSuccessCount(), task->getFailedTracks().size()};
+                        const auto counts = std::pair{task->getSuccessCount(), task->getFailedTracks()};
                         task->release(REFCOUNT_DEBUG_ARGS);
                         return counts;
                     };
+                    const auto runSlow = [&runWith](SlowReadState &state, std::atomic<bool> &cancel, bool &saidSuccess, std::string &message)
+                    {
+                        return runWith(new SlowReadFormat{state}, cancel, saidSuccess, message);
+                    };
 
-                    // Cancelled by the decoder's first read, with eight of the thumbnail's time slices
-                    // (131072 samples each) still to go: 256 reads, a quarter of a second at the least.
+                    // Cancelled by the decoder's first read, with 31 more blocks of 32768 samples to go.
                     {
                         std::atomic<bool> cancel{false};
                         SlowReadState state;
@@ -3459,12 +3472,12 @@ namespace jucyaudio
                         std::string message;
                         const auto counts = runSlow(state, cancel, saidSuccess, message);
 
-                        report.check(!saidSuccess && message == "Cancelled. Loaded 0 of 1 waveforms" && counts.first == 0 && counts.second == 0,
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 0 of 1 waveforms" && counts.first == 0 && counts.second.empty(),
                             std::format("#138: a cancel inside the decode ends the task (success {}, \"{}\", {} loaded, {} failed)",
                                 saidSuccess,
                                 message,
                                 counts.first,
-                                counts.second));
+                                counts.second.size()));
                         const auto furthest = state.furthestSampleRead.load();
                         report.check(furthest > 0 && furthest < state.lengthInSamples,
                             std::format("#138: and the decoder stops part-way through the file (read up to sample {} of {})", furthest, state.lengthInSamples));
@@ -3474,8 +3487,69 @@ namespace jucyaudio
                             "#138: and no waveform was stored for the interrupted track");
                     }
 
+                    // Two failures that say nothing about the audio (#193). The task now sees them itself,
+                    // where the thumbnail used to hide a failed read and decode anything it was given. The
+                    // mix editor drops a track whose failure provesAudioUnusable, so neither may: a read
+                    // fails on a good file when its drive goes away, and a file outside the analyzer's
+                    // limits is not a broken file.
+                    {
+                        std::atomic<bool> neverCancel{false};
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto counts = runWith(new FailingReadFormat, neverCancel, saidSuccess, message);
+                        const bool oneFailure = counts.second.size() == 1;
+                        report.check(saidSuccess && counts.first == 0 && oneFailure && counts.second[0].kind == WaveformLoadingTask::FailureKind::ReadFailed &&
+                                         !WaveformLoadingTask::provesAudioUnusable(counts.second[0].kind),
+                            std::format(
+                                "#193: a read that fails is reported as that, and does not count against the audio (success {}, {} loaded, {} failed: {})",
+                                saidSuccess,
+                                counts.first,
+                                counts.second.size(),
+                                oneFailure ? counts.second[0].reason : std::string{"-"}));
+                    }
+                    {
+                        std::atomic<bool> neverCancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 44100;
+                        state.numChannels = 65535;
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto counts = runSlow(state, neverCancel, saidSuccess, message);
+                        const bool oneFailure = counts.second.size() == 1;
+                        report.check(saidSuccess && counts.first == 0 && oneFailure && counts.second[0].kind == WaveformLoadingTask::FailureKind::Unsupported &&
+                                         !WaveformLoadingTask::provesAudioUnusable(counts.second[0].kind) && state.furthestSampleRead.load() == 0,
+                            std::format("#193: a file outside the decoder's limits is reported as that, unread, and does not count against the audio (success "
+                                        "{}, {} failed: {}; read up to sample {})",
+                                saidSuccess,
+                                counts.second.size(),
+                                oneFailure ? counts.second[0].reason : std::string{"-"},
+                                state.furthestSampleRead.load()));
+                    }
+                    // An exception from inside the decode. It says nothing about the audio either: the
+                    // same handler catches a failed allocation.
+                    {
+                        std::atomic<bool> neverCancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 44100;
+                        state.sleepMs = 0;
+                        state.throwOnRead = true;
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto counts = runSlow(state, neverCancel, saidSuccess, message);
+                        const bool oneFailure = counts.second.size() == 1;
+                        report.check(saidSuccess && counts.first == 0 && oneFailure &&
+                                         counts.second[0].kind == WaveformLoadingTask::FailureKind::AnalysisError &&
+                                         !WaveformLoadingTask::provesAudioUnusable(counts.second[0].kind),
+                            std::format(
+                                "#193: an exception while decoding is reported as that, and does not count against the audio (success {}, {} failed: {})",
+                                saidSuccess,
+                                counts.second.size(),
+                                oneFailure ? counts.second[0].reason : std::string{"-"}));
+                        report.check(!theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk(), "#193: and none of the three stored a waveform");
+                    }
+
                     // Cancelled when the reader is destroyed, which is when the task is done with the
-                    // thumbnail: after it stored the waveform. Too late to stop anything, but the run was
+                    // file: after it stored the waveform. Too late to stop anything, but the run was
                     // cancelled and must say so, because a caller acts on the failures of a successful run.
                     {
                         std::atomic<bool> cancel{false};
@@ -3494,6 +3568,119 @@ namespace jucyaudio
                                 counts.first));
                         report.check(theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk() && !stored138.empty(),
                             "#138: and that waveform is in the cache");
+                    }
+
+                    // The task where the dialog runs it: on a thread that is not the message thread and
+                    // holds no message-manager lock (#193). A square wave of two seconds this time, so that
+                    // the waveform it stores can be told from an empty one, read back the way the mix
+                    // editor reads it.
+                    //
+                    // JUCE's assertions are counted while it runs. They only exist in a build configured
+                    // with JUCYAUDIO_LOG_JUCE_ASSERTIONS; there, the call the task used to make is made
+                    // first, on the same kind of thread, to show that the count sees what it is for.
+                    {
+                        struct AssertionCounter final : juce::Logger
+                        {
+                            std::atomic<int> assertions{0};
+                            void logMessage(const juce::String &message) override
+                            {
+                                if (message.startsWith("JUCE Assertion failure"))
+                                {
+                                    ++assertions;
+                                }
+                            }
+                        };
+#if JUCE_LOG_ASSERTIONS
+                        const bool assertionsAreLogged = true;
+#else
+                        const bool assertionsAreLogged = false;
+#endif
+                        const auto workerFile = selfTestRoot / "worker193.wav";
+                        const bool written = writeSilentWav(workerFile, 2 * 44100, 16000);
+                        const std::vector<WaveformLoadingTask::WaveformRequest> workerRequest{{slowRequest[0].trackId, workerFile, true, "worker193"}};
+
+                        // The counter is JUCE's logger for the rest of this block. The guard is declared after
+                        // it, so on every way out, a std::thread that could not be started included, the
+                        // previous logger is back before the counter is destroyed.
+                        AssertionCounter counter;
+                        struct RestoreLogger
+                        {
+                            juce::Logger *const previous;
+                            ~RestoreLogger()
+                            {
+                                juce::Logger::setCurrentLogger(previous);
+                            }
+                        } restoreLogger{juce::Logger::getCurrentLogger()};
+                        juce::Logger::setCurrentLogger(&counter);
+
+                        int oldCallAssertions{0};
+                        if (assertionsAreLogged)
+                        {
+                            std::thread oldCall{[&]
+                                {
+                                    juce::AudioThumbnailCache cache{1};
+                                    juce::AudioThumbnail thumbnail{512, formats138, cache};
+                                    thumbnail.setSource(new juce::FileInputSource{juce::File{ui::jucePathFromFs(workerFile)}});
+                                }};
+                            oldCall.join();
+                            oldCallAssertions = counter.assertions.exchange(0);
+                        }
+
+                        bool saidSuccess{false};
+                        int loaded{0};
+                        size_t failed{0};
+                        std::thread worker{[&]
+                            {
+                                std::atomic<bool> neverCancel{false};
+                                auto *task = new WaveformLoadingTask{workerRequest, formats138};
+                                ILongRunningTask &asTask = *task;
+                                asTask.run([](int, const std::string &) {},
+                                    [&saidSuccess](bool success, const std::string &)
+                                    {
+                                        saidSuccess = success;
+                                    },
+                                    neverCancel);
+                                loaded = task->getSuccessCount();
+                                failed = task->getFailedTracks().size();
+                                task->release(REFCOUNT_DEBUG_ARGS);
+                            }};
+                        worker.join();
+                        const auto taskAssertions = counter.assertions.load();
+
+                        report.note(std::format("#193: JUCE assertions are {} in this build", assertionsAreLogged ? "logged" : "not compiled"));
+                        if (assertionsAreLogged)
+                        {
+                            report.check(oldCallAssertions >= 1,
+                                std::format("#193: AudioThumbnail::setSource on a worker thread trips a JUCE assertion, and the count sees it ({})",
+                                    oldCallAssertions));
+                        }
+                        report.check(written && saidSuccess && loaded == 1 && failed == 0 && taskAssertions == 0,
+                            std::format("#193: run on a worker thread, the task loads the waveform and trips no JUCE assertion (success {}, {} loaded, {} "
+                                        "failed, {} assertion(s))",
+                                saidSuccess,
+                                loaded,
+                                failed,
+                                taskAssertions));
+
+                        juce::AudioFormatManager noFormats;
+                        juce::AudioThumbnailCache noCache{1};
+                        juce::AudioThumbnail readBack{512, noFormats, noCache};
+                        const bool gotBlob = theTrackLibrary.loadWaveform(workerRequest[0].trackId, stored138).isOk();
+                        juce::MemoryInputStream blobStream{stored138.data(), stored138.size(), false};
+                        const bool readable = gotBlob && readBack.loadFrom(blobStream);
+                        const auto peak = readable ? readBack.getApproximatePeak() : -1.0f;
+                        report.check(readable && readBack.getNumChannels() == 1 && std::abs(readBack.getTotalLength() - 2.0) < 0.02 &&
+                                         std::abs(peak - 16000.0f / 32768.0f) < 0.02f,
+                            std::format("#193: and what it stored reads back as the file's waveform ({} bytes, {} channel(s), {:.2f} s, peak {:.3f} for a "
+                                        "square wave of {:.3f})",
+                                stored138.size(),
+                                readable ? readBack.getNumChannels() : 0,
+                                readable ? readBack.getTotalLength() : 0.0,
+                                peak,
+                                16000.0f / 32768.0f));
+
+                        std::error_code removeError;
+                        std::filesystem::remove(workerFile, removeError);
                     }
                 }
             }

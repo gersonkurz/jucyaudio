@@ -631,11 +631,8 @@ namespace jucyaudio
                     spdlog::info("[MixEditor] Loading waveforms for {} tracks", waveformRequests.size());
                     
                     // Create and launch the waveform loading task
-                    auto* task = new database::background_tasks::WaveformLoadingTask(
-                        std::move(waveformRequests),
-                        m_formatManager,
-                        m_thumbnailCache);
-                    
+                    auto *task = new database::background_tasks::WaveformLoadingTask(std::move(waveformRequests), m_formatManager);
+
                     // Captured by value and re-validated in the callback: the editor may be gone, or
                     // showing a different mix, by the time waveform loading finishes.
                     juce::Component::SafePointer<MixEditorComponent> safeThis{this};

@@ -1,9 +1,9 @@
+#include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/BackgroundTasks/WaveformLoadingTask.h>
 #include <Database/TrackLibrary.h>
 #include <Utils/UiUtils.h>
-#include <spdlog/spdlog.h>
-#include <chrono>
 #include <format>
+#include <spdlog/spdlog.h>
 #include <sstream>
 
 namespace jucyaudio
@@ -12,14 +12,10 @@ namespace jucyaudio
     {
         namespace background_tasks
         {
-            WaveformLoadingTask::WaveformLoadingTask(
-                std::vector<WaveformRequest> requests,
-                juce::AudioFormatManager& formatManager,
-                juce::AudioThumbnailCache& thumbnailCache)
-                : ILongRunningTask("Loading Waveforms", true),  // cancellable
+            WaveformLoadingTask::WaveformLoadingTask(std::vector<WaveformRequest> requests, juce::AudioFormatManager &formatManager)
+                : ILongRunningTask("Loading Waveforms", true), // cancellable
                   m_requests{std::move(requests)},
-                  m_formatManager{formatManager},
-                  m_thumbnailCache{thumbnailCache}
+                  m_formatManager{formatManager}
             {
                 spdlog::info("[WaveformLoadingTask] Created with {} requests", m_requests.size());
             }
@@ -169,101 +165,74 @@ namespace jucyaudio
             {
                 try
                 {
-                    // Create a thumbnail for loading
-                    juce::AudioThumbnail thumbnail{512, m_formatManager, m_thumbnailCache};
-
-                    // The return value matters. JUCE hands back false when it could not establish a
-                    // sample rate and length, and in that state isFullyLoaded() is immediately true -
-                    // the test is numSamplesFinished >= totalSamples - samplesPerThumbSample, which
-                    // reads 0 >= -512. The wait loop below would fall straight through, saveTo would
-                    // write a valid 52-byte header with nothing in it, and that would be cached as a
-                    // waveform. The same mechanism created the blank cached waveforms found in the
-                    // library, though MixTrackComponent was the writer of every one of those.
-                    if (!thumbnail.setSource(new juce::FileInputSource{audioFile}))
+                    // From a stream, not from the file: that way every registered format is tried on the
+                    // content, as the thumbnail did, and a file is not turned away for its extension.
+                    // Declared first, so it outlives everything below, the cache write included.
+                    std::unique_ptr<juce::AudioFormatReader> reader{
+                        m_formatManager.createReaderFor(std::unique_ptr<juce::InputStream>{audioFile.createInputStream()})};
+                    if (!reader)
                     {
                         spdlog::error("[WaveformLoadingTask] Could not open track {} for reading", trackId);
                         return FailureDetail{FailureKind::SourceOpenFailed, "could not open the file for reading"};
                     }
 
-                    // Wait for loading to complete (with timeout). The cancel flag is read first on every
-                    // pass, so a cancel never waits for the file to finish decoding and never stores a
-                    // waveform the user did not wait for. Leaving here destroys the thumbnail, which takes
-                    // its decoding job off the cache's thread.
-                    auto startTime = std::chrono::steady_clock::now();
-                    while (true)
+                    // Decoded here, on this thread, a block at a time. It used to go through
+                    // AudioThumbnail::setSource, which JUCE only allows on the message thread, and a wait
+                    // for the thumbnail cache's thread to finish (#193). The analyzer reads the cancel
+                    // flag between blocks, and hands back no waveform unless it reached the end.
+                    std::vector<unsigned char> waveformData;
+                    const auto analysis = EnergyAnalyzer::analyzeReader(*reader, &waveformData, &shouldCancel);
+                    switch (analysis.failure)
                     {
-                        if (shouldCancel.load())
-                        {
-                            cancelled = true;
-                            return std::nullopt;
-                        }
-
-                        if (thumbnail.isFullyLoaded())
-                        {
-                            break;
-                        }
-
-                        // Check timeout
-                        auto elapsed = std::chrono::steady_clock::now() - startTime;
-                        if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() > LOAD_TIMEOUT_MS)
-                        {
-                            spdlog::error("[WaveformLoadingTask] Timeout loading waveform for track {}", trackId);
-                            return FailureDetail{FailureKind::Timeout, std::format("timed out after {} seconds", LOAD_TIMEOUT_MS / 1000)};
-                        }
-
-                        std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
+                    case EnergyAnalysisFailure::None:
+                        break;
+                    case EnergyAnalysisFailure::Cancelled:
+                        cancelled = true;
+                        return std::nullopt;
+                    case EnergyAnalysisFailure::ReadFailed:
+                        spdlog::error("[WaveformLoadingTask] A read failed while decoding track {}", trackId);
+                        return FailureDetail{FailureKind::ReadFailed, "a read failed while decoding"};
+                    default:
+                        spdlog::error("[WaveformLoadingTask] Track {} is outside what is decoded for a waveform", trackId);
+                        return FailureDetail{FailureKind::Unsupported, "sample rate, channel count or length not supported"};
                     }
 
-                    // Once more before the write: the flag can be set between the read above and the
-                    // decoder finishing, and then the loop ends without having seen it.
+                    // Once more before the write, for a cancel that came after the last block.
                     if (shouldCancel.load())
                     {
                         cancelled = true;
                         return std::nullopt;
                     }
 
-                    // Save to cache
-                    juce::MemoryOutputStream stream;
-                    thumbnail.saveTo(stream);
-
-                    if (stream.getDataSize() > 0)
-                    {
-                        const auto* data = static_cast<const unsigned char*>(stream.getData());
-                        std::vector<unsigned char> waveformData(data, data + stream.getDataSize());
-                        
-                        auto& db = theTrackLibrary;
-                        auto result = db.saveWaveform(trackId, waveformData);
-                        
-                        if (result.isOk())
-                        {
-                            spdlog::info("[WaveformLoadingTask] Cached waveform for track {} ({} bytes)", 
-                                        trackId, waveformData.size());
-                            return std::nullopt;
-                        }
-                        else
-                        {
-                            spdlog::error("[WaveformLoadingTask] Failed to save waveform to cache for track {}: {}",
-                                         trackId, result.errorMessage);
-                            // The audio decoded; only writing the cache row failed. Not the file's fault.
-                            return FailureDetail{FailureKind::CacheWriteFailed, "failed to save waveform cache"};
-                        }
-                    }
-                    else
+                    if (waveformData.empty())
                     {
                         spdlog::error("[WaveformLoadingTask] Generated empty waveform for track {}", trackId);
                         return FailureDetail{FailureKind::EmptyWaveform, "generated empty waveform"};
                     }
+
+                    if (const auto result = theTrackLibrary.saveWaveform(trackId, waveformData); !result.isOk())
+                    {
+                        spdlog::error("[WaveformLoadingTask] Failed to save waveform to cache for track {}: {}", trackId, result.errorMessage);
+                        // The audio decoded; only writing the cache row failed. Not the file's fault.
+                        return FailureDetail{FailureKind::CacheWriteFailed, "failed to save waveform cache"};
+                    }
+
+                    spdlog::info("[WaveformLoadingTask] Cached waveform for track {} ({} bytes)", trackId, waveformData.size());
+                    return std::nullopt;
                 }
-                catch (const std::exception& e)
+                // An exception here is not a verdict on the audio. It can come from the decoder, and as
+                // well from an allocation that failed or from anything else between opening the file and
+                // storing the waveform. The mix editor removes a track whose failure proves the audio
+                // unusable, so this must not be reported as one that does.
+                catch (const std::exception &e)
                 {
-                    spdlog::error("[WaveformLoadingTask] Exception generating waveform for track {}: {}", 
-                                 trackId, e.what());
-                    return FailureDetail{FailureKind::DecodeFailed, std::format("decoder error: {}", e.what())};
+                    spdlog::error("[WaveformLoadingTask] Exception generating waveform for track {}: {}", trackId, e.what());
+                    return FailureDetail{FailureKind::AnalysisError, std::format("error while decoding: {}", e.what())};
                 }
                 catch (...)
                 {
                     spdlog::error("[WaveformLoadingTask] Unknown exception generating waveform for track {}", trackId);
-                    return FailureDetail{FailureKind::DecodeFailed, "unknown decoder error"};
+                    return FailureDetail{FailureKind::AnalysisError, "unknown error while decoding"};
                 }
             }
 

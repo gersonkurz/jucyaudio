@@ -967,9 +967,22 @@ if(MSVC AND JUCYAUDIO_SANITIZER STREQUAL "address")
     )
 endif()
 
+# JUCE's assertions, logged instead of compiled out, for a self test run that looks for one: the
+# waveform task's check counts what reaches juce::Logger while the task runs on a worker thread (#193).
+# No ordinary build has them: Release compiles them out, and Debug sets JUCE_DISABLE_ASSERTIONS above.
+# With this they are evaluated everywhere, so the build is slower; it is for that run, in a tree of
+# its own:
+#
+#   cmake --preset x64-release -B build-x64-jassert -DJUCYAUDIO_LOG_JUCE_ASSERTIONS=ON
+option(JUCYAUDIO_LOG_JUCE_ASSERTIONS "Compile JUCE's assertions in and send them to juce::Logger" OFF)
+if(JUCYAUDIO_LOG_JUCE_ASSERTIONS)
+    message(STATUS "JUCE assertions are logged (JUCE_LOG_ASSERTIONS=1)")
+    target_compile_definitions(jucyaudio PRIVATE JUCE_LOG_ASSERTIONS=1)
+endif()
+
 # One definition for both platforms, so the switch means the same thing everywhere.
 if(JUCYAUDIO_REFCOUNT_DEBUGGING)
-    message(STATUS "Refcount debugging enabled - every node retain/release will be logged")
+message(STATUS "Refcount debugging enabled - every node retain/release will be logged")
     target_compile_definitions(jucyaudio PRIVATE USE_REFCOUNT_DEBUGGING)
 endif()
 
