@@ -497,6 +497,84 @@ namespace jucyaudio
             return &m_tracks[targetIndex];
         }
 
+        std::optional<RowIndex_t> LibraryNode::getRowForTrackId(TrackId trackId) const
+        {
+            return trackIndexInQuery(trackId);
+        }
+
+        std::optional<RowIndex_t> LibraryNode::trackIndexInQuery(TrackId trackId) const
+        {
+            if (trackId < 0)
+            {
+                return std::nullopt;
+            }
+            if (m_bCacheInitialized)
+            {
+                const auto onPage = std::ranges::find(m_tracks, trackId, &TrackInfo::trackId);
+                if (onPage != m_tracks.end())
+                {
+                    return static_cast<RowIndex_t>(m_queryArgs.offset) + static_cast<RowIndex_t>(onPage - m_tracks.begin());
+                }
+            }
+
+            // One statement for the ids of the whole view, in its order. Walking the rows instead loads
+            // the view page by page, each page a query that skips everything before it.
+            auto args = m_queryArgs;
+            args.usePaging = false;
+            args.offset = 0;
+            // This statement and each page of the view are ordered by the same complete order
+            // (SqliteStatementConstruction::addOrderByClause), so the position of the track in the list
+            // is its row, as long as nothing changed in between.
+            const auto ids = theTrackLibrary.getTrackDatabase().getTrackIds(args);
+            const auto found = std::ranges::find(ids, trackId);
+            if (found == ids.end())
+            {
+                return std::nullopt;
+            }
+            const auto rank = static_cast<RowIndex_t>(found - ids.begin());
+
+            // The rank says which page to look on first, not which row to name. The answer has to be the
+            // row this node shows the track on, and two things can make that differ from the rank: a held
+            // page that predates a change (playing a track moves it in a view sorted by last played),
+            // and rows with equal sort keys, which the id query and a page query may order differently.
+            // So the page the rank is on is loaded anew - whatever page was held did not have the track -
+            // and the track is looked up on it.
+            const auto rowOnHeldPage = [this, trackId]() -> std::optional<RowIndex_t>
+            {
+                const auto shown = std::ranges::find(m_tracks, trackId, &TrackInfo::trackId);
+                if (shown == m_tracks.end())
+                {
+                    return std::nullopt;
+                }
+                return static_cast<RowIndex_t>(m_queryArgs.offset) + static_cast<RowIndex_t>(shown - m_tracks.begin());
+            };
+            m_bCacheInitialized = false;
+            if (LibraryNode::getTrackInfoForRow(rank) != nullptr)
+            {
+                if (const auto row = rowOnHeldPage())
+                {
+                    return row;
+                }
+            }
+
+            // The view shows the track, on another page than its rank. That takes rows that moved between
+            // the two statements. The pages are read in turn until one has it, which is what finding a
+            // row cost before this lookup existed, and is paid only here.
+            const auto pageOfRank = rank / QUERY_PAGE_SIZE;
+            for (RowIndex_t page = 0; page * QUERY_PAGE_SIZE < ids.size(); ++page)
+            {
+                if (page == pageOfRank || LibraryNode::getTrackInfoForRow(page * QUERY_PAGE_SIZE) == nullptr)
+                {
+                    continue;
+                }
+                if (const auto row = rowOnHeldPage())
+                {
+                    return row;
+                }
+            }
+            return std::nullopt;
+        }
+
         void LibraryNode::refreshCache(bool flushCache) const
         {
             // if the cache is invalid, or the rowIndex is out of bounds, we need to retrieve the rows

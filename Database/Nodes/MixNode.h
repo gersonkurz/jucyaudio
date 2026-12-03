@@ -31,6 +31,11 @@ namespace jucyaudio
             bool deleteThisObject() override;
             void rename(std::string_view newName) override;
             const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
+            /// A mix's rows are its tracks in mix order, held in memory, not the rows of LibraryNode's query.
+            std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const override
+            {
+                return BaseNode::getRowForTrackId(trackId);
+            }
             bool getNumberOfRows(int64_t &outCount) const override;
             bool getAggregateStats(AggregateStats &outStats) const override;
             void refreshCache(bool flushCache) const override;

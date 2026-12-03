@@ -154,8 +154,33 @@ namespace jucyaudio
                     m_workingSetParamIndex);
                 return;
             }
+
+            // Every statement built here has a complete order - no two rows compare equal - so that the
+            // pages of a view and the list of its track ids, which LibraryNode ranks a track in, put the
+            // rows in one order (#143, #183). Left without one, SQLite orders each statement by whatever
+            // it reads the rows through, and that differs between a statement that needs whole rows and
+            // one that an index covers.
+            //
+            // A view with no sort keeps the order it was already shown in, spelled out, which is the
+            // order SQLite reads its rows in, so that nothing is sorted. A search is driven by the
+            // full-text index, whose matches come by rowid, and that holds with a folder scope too. An
+            // order by a column of Tracks there would sort every match for each page. Without a search,
+            // scoped to folders, it is folder, then filename: the unique index
+            // idx_tracks_parent_filename, which such a statement is read through. Otherwise it is
+            // track_id, the order of the table itself.
             if (args.sortBy.empty())
+            {
+                // The same condition createSelectStatement joins TracksSearchFTS on.
+                if (!args.searchTerms.empty() && !args.searchTerms[0].empty())
+                {
+                    writer.append(" ORDER BY TracksSearchFTS.rowid ASC");
+                }
+                else
+                {
+                    writer.append(args.folderIds.empty() ? " ORDER BY Tracks.track_id ASC" : " ORDER BY Tracks.folder_id ASC, Tracks.filename ASC");
+                }
                 return;
+            }
 
             // NOCASE only where it can matter. On an INTEGER column it changes no order - the values compare
             // as numbers whatever the collation - but it does stop SQLite from walking that column's index,
@@ -196,6 +221,15 @@ namespace jucyaudio
                     writer.append(" COLLATE NOCASE");
                 }
                 writer.append(args.sortBy[i].descending ? " DESC" : " ASC");
+            }
+
+            // A last key that no two rows share, for rows with equal sort keys. In the direction of the
+            // last column, because an index on that column ends in the rowid: walked forwards its ties
+            // come by rising track_id and walked backwards by falling, so the key is satisfied by the
+            // walk and adds no sort. A sort SQLite has to do anyway costs the same with one more key.
+            if (args.sortBy.back().columnName != "track_id")
+            {
+                writer.append(args.sortBy.back().descending ? ", Tracks.track_id DESC" : ", Tracks.track_id ASC");
             }
         }
 

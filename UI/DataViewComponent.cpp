@@ -883,21 +883,21 @@ namespace jucyaudio
                 return false;
             }
 
-            const int numRows = m_tableListBox.getNumRows();
-            for (int row = 0; row < numRows; ++row)
+            // The node says where the track is. This used to ask the node for the tracks of every row in
+            // turn: a TrackInfo copy per row, every track under a folder for a folder row, and on a paged
+            // view one query per page - on each track that starts playing (#143).
+            const auto found = m_currentNode->getRowForTrackId(trackId);
+            if (!found || *found >= static_cast<RowIndex_t>(m_tableListBox.getNumRows()))
             {
-                const auto trackResult = m_currentNode->getTrackInfosForOperation({static_cast<RowIndex_t>(row)});
-                if (!trackResult.trackInfos.empty() && trackResult.trackInfos[0].trackId == trackId)
-                {
-                    if (shouldSelectRow)
-                        m_tableListBox.selectRow(row);
-                    if (shouldScrollToRow)
-                        m_tableListBox.scrollToEnsureRowIsOnscreen(row);
-                    return true;
-                }
+                return false;
             }
 
-            return false;
+            const int row = static_cast<int>(*found);
+            if (shouldSelectRow)
+                m_tableListBox.selectRow(row);
+            if (shouldScrollToRow)
+                m_tableListBox.scrollToEnsureRowIsOnscreen(row);
+            return true;
         }
 
         void DataViewComponent::clearPlayingTrack()

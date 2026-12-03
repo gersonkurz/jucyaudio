@@ -31,6 +31,16 @@ namespace jucyaudio
             bool getAggregateStats(AggregateStats& outStats) const override;
             const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
             CellRenderInfo getCellRenderInfo(RowIndex_t rowIndex, ColumnIndex_t columnIndex) const override;
+            std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const override;
+
+            /// @brief Where a track stands among the tracks of this node's query, counted from 0.
+            ///
+            /// From the page the node holds if the track is on it - the usual case, a track played from
+            /// the rows on screen or the one after it. Otherwise one unpaged query for the track ids in
+            /// view order says which page to load, and the answer is where that page shows the track;
+            /// the node then holds that page. Not virtual and not in rows: a derived node that shows
+            /// other rows before its tracks adds them itself.
+            std::optional<RowIndex_t> trackIndexInQuery(TrackId trackId) const;
 
             // Made protected so derived classes can call parent implementation
             bool setSearchTerms(const std::vector<std::string> &searchTerms) override;

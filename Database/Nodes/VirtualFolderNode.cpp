@@ -252,6 +252,17 @@ namespace jucyaudio
             return result;
         }
 
+        std::optional<RowIndex_t> VirtualFolderNode::getRowForTrackId(TrackId trackId) const
+        {
+            // The track rows come after the parent row and the child folder rows.
+            const auto index = LibraryNode::trackIndexInQuery(trackId);
+            if (!index)
+            {
+                return std::nullopt;
+            }
+            return *index + (hasParent() ? 1 : 0) + static_cast<RowIndex_t>(getChildFolderCount());
+        }
+
         CellRenderInfo VirtualFolderNode::getCellRenderInfo(RowIndex_t rowIndex, ColumnIndex_t columnIndex) const
         {
             CellRenderInfo info;

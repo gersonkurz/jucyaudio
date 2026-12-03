@@ -167,8 +167,16 @@ namespace jucyaudio
                 const auto traced = sqlite3_trace_v2(
                     db.m_db,
                     SQLITE_TRACE_STMT,
-                    [](unsigned, void *context, void *, void *) -> int
+                    [](unsigned, void *context, void *, void *sql) -> int
                     {
+                        // A statement SQLite runs inside another - a trigger's, or the reads FTS5 makes in its
+                        // own index tables for a MATCH - is reported with text that begins with "--". Those are
+                        // part of the statement that was asked for, not statements the code under test ran.
+                        const auto *text = static_cast<const char *>(sql);
+                        if (text != nullptr && text[0] == '-' && text[1] == '-')
+                        {
+                            return 0;
+                        }
                         ++*static_cast<int *>(context);
                         return 0;
                     },
@@ -5975,10 +5983,10 @@ namespace jucyaudio
             // of the whole library to sort by BPM. The query plan says which it does.
             {
                 auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
-                const auto planFor = [&connection](const std::string &column)
+                const auto planFor = [&connection](const std::string &column, bool descending = false)
                 {
                     TrackQueryArgs args{};
-                    args.sortBy = {SortOrderInfo{column, false}};
+                    args.sortBy = {SortOrderInfo{column, descending}};
                     args.usePaging = true;
                     std::string sql;
                     {
@@ -6070,6 +6078,76 @@ namespace jucyaudio
                 const auto titlePlan = planFor("title");
                 report.check(titlePlan.find("idx_tracks_title") != std::string::npos && titlePlan.find("TEMP B-TREE FOR ORDER BY") == std::string::npos,
                     std::format("#87: sorting by title still walks its NOCASE index ('{}')", titlePlan));
+
+                // #143, #183: every track statement has a complete order, the same for a page and for the id list, so
+                // rows with equal sort keys are in one order in both. On the self-test databases, and on the library
+                // this was measured on, SQLite happens to read both statements the same way without it, so no lookup
+                // goes wrong when the last key is left out; what is checked here is that it is asked for, and that
+                // asking costs no sort where an index gives the order.
+                const auto sqlOfSelect =
+                    [&connection](const std::vector<SortOrderInfo> &sort, const std::vector<FolderId> &folders, const std::string &search, bool paged)
+                {
+                    TrackQueryArgs args{};
+                    args.sortBy = sort;
+                    args.folderIds = folders;
+                    if (!search.empty())
+                    {
+                        args.searchTerms = {search};
+                    }
+                    args.usePaging = paged;
+                    SqliteStatement select{connection};
+                    SqliteStatementConstruction build{select};
+                    return build.createSelectStatement(args) ? SqliteDatabaseTestAccess::sqlOf(select) : std::string{};
+                };
+                const auto orderOf = [&sqlOfSelect](
+                                         const std::vector<SortOrderInfo> &sort, const std::vector<FolderId> &folders, const std::string &search = {})
+                {
+                    const auto sql = sqlOfSelect(sort, folders, search, false);
+                    const auto at = sql.rfind(" ORDER BY ");
+                    return at == std::string::npos ? std::string{"no order"} : sql.substr(at + 10);
+                };
+                const auto planOfUnsortedPage = [&connection, &sqlOfSelect](const std::vector<FolderId> &folders, const std::string &search)
+                {
+                    const auto sql = sqlOfSelect({}, folders, search, true);
+                    std::string plan;
+                    SqliteStatement explain{connection, "EXPLAIN QUERY PLAN " + sql};
+                    while (!sql.empty() && explain.isValid() && explain.getNextResult())
+                    {
+                        plan += explain.getText(3) + "; ";
+                    }
+                    return plan;
+                };
+                const auto bpmDescending = orderOf({SortOrderInfo{"bpm", true}}, {});
+                const auto titleAscending = orderOf({SortOrderInfo{"title", false}}, {});
+                const auto byTrackId = orderOf({SortOrderInfo{"track_id", true}}, {});
+                const auto unsorted = orderOf({}, {});
+                const auto unsortedFolder = orderOf({}, {rootFolderId});
+                const auto unsortedSearch = orderOf({}, {}, "selftest");
+                const auto unsortedFolderSearch = orderOf({}, {rootFolderId}, "selftest");
+                report.check(bpmDescending == "bpm DESC, Tracks.track_id DESC" && titleAscending == "title COLLATE NOCASE ASC, Tracks.track_id ASC" &&
+                                 byTrackId == "track_id DESC" && unsorted == "Tracks.track_id ASC" &&
+                                 unsortedFolder == "Tracks.folder_id ASC, Tracks.filename ASC" && unsortedSearch == "TracksSearchFTS.rowid ASC" &&
+                                 unsortedFolderSearch == "TracksSearchFTS.rowid ASC",
+                    std::format("#143: a track statement is ordered completely ('{}', '{}', '{}', '{}', '{}', '{}', '{}')",
+                        bpmDescending,
+                        titleAscending,
+                        byTrackId,
+                        unsorted,
+                        unsortedFolder,
+                        unsortedSearch,
+                        unsortedFolderSearch));
+
+                // The order of a view with no sort is the one its rows are read in, so no page sorts anything: not
+                // the whole library, not a folder, and not the matches of a search, with or without a folder scope.
+                const auto unsortedPlans = planOfUnsortedPage({}, {}) + "| " + planOfUnsortedPage({rootFolderId}, {}) + "| " +
+                                           planOfUnsortedPage({}, "selftest") + "| " + planOfUnsortedPage({rootFolderId}, "selftest");
+                report.check(unsortedPlans.find("TracksSearchFTS") != std::string::npos && unsortedPlans.find("TEMP B-TREE") == std::string::npos &&
+                                 std::ranges::count(unsortedPlans, '|') == 3 && unsortedPlans.find("| |") == std::string::npos &&
+                                 !unsortedPlans.starts_with("|") && !unsortedPlans.ends_with("| "),
+                    std::format("#143: a page of a view with no sort is read in its order, nothing is sorted ('{}')", unsortedPlans));
+                const auto bpmDescendingPlan = planFor("bpm", true);
+                report.check(bpmDescendingPlan.find("idx_tracks_bpm") != std::string::npos && bpmDescendingPlan.find("TEMP B-TREE") == std::string::npos,
+                    std::format("#143: sorting by BPM descending walks its index backwards, the last key adds no sort ('{}')", bpmDescendingPlan));
             }
 
             // --- A track query does not log its SQL at info level (#90) ---
@@ -6216,6 +6294,118 @@ namespace jucyaudio
                                  stateOf("", 128) == RenderState::Normal && stateOf("a.wav", 128) == RenderState::Normal &&
                                  stateOf("a.mp3", 128, true) == RenderState::Accent && StateProbe::renderStateForTrack(nullptr) == RenderState::Normal,
                     "#142: a row is subdued for an .mp3 or .MP3 below 320 kbps, accented when missing, and normal otherwise");
+            }
+
+            // --- A node says which row shows a track without walking its rows (#143) ---
+            //
+            // DataViewComponent::selectTrackById runs for every track that starts playing. It asked the node for
+            // the tracks of each row in turn, which on a paged view is a query per page with a growing OFFSET.
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
+                const auto describe = [](const std::optional<RowIndex_t> &row)
+                {
+                    return row ? std::to_string(*row) : std::string{"none"};
+                };
+
+                // A second node reads the ids, so that the node under test has loaded no page yet.
+                INavigationNode *reference = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseReference{reference};
+                int64_t rows = 0;
+                const bool shown = reference->prepareToShowData() && reference->getNumberOfRows(rows) && rows > 2;
+                const auto lastRow = static_cast<RowIndex_t>(shown ? rows - 1 : 0);
+                const TrackId firstId = shown ? reference->getTrackIdForRow(0) : -1;
+                const TrackId lastId = shown ? reference->getTrackIdForRow(lastRow) : -1;
+
+                INavigationNode *libraryNode = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseLibraryNode{libraryNode};
+                const bool prepared = libraryNode->prepareToShowData();
+                std::optional<RowIndex_t> cold;
+                const auto coldStatements = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                    [&]()
+                    {
+                        cold = libraryNode->getRowForTrackId(lastId);
+                    });
+                report.check(shown && prepared && lastId > 0 && cold == lastRow && coldStatements >= 2 && coldStatements <= 4,
+                    std::format("#143: a library view that has loaded no page finds the row of its last track with the id list and one page (row {} of {}, "
+                                "{} statement(s))",
+                        describe(cold),
+                        rows,
+                        coldStatements));
+
+                const bool pageLoaded = libraryNode->getTrackIdForRow(0) == firstId;
+                std::optional<RowIndex_t> warm;
+                const auto warmStatements = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                    [&]()
+                    {
+                        warm = libraryNode->getRowForTrackId(lastId);
+                    });
+                report.check(pageLoaded && static_cast<size_t>(rows) <= QUERY_PAGE_SIZE && warm == lastRow && warmStatements == 0,
+                    std::format("#143: and with the track's page loaded, with none (row {}, {} statement(s))", describe(warm), warmStatements));
+
+                const auto absent = libraryNode->getRowForTrackId(987654321);
+                const auto negative = libraryNode->getRowForTrackId(-1);
+                report.check(
+                    !absent && !negative, std::format("#143: a track the view does not show has no row ({}, {})", describe(absent), describe(negative)));
+
+                // A folder view shows its track rows after the folder rows; the answer has to count those.
+                const auto firstTrack = theTrackLibrary.getTrackDatabase().getTrackById(firstId);
+                if (const auto trackFolder = firstTrack ? theTrackLibrary.getFolderDatabase().getFolderById(firstTrack->folderId) : std::nullopt)
+                {
+                    INavigationNode *walked = new VirtualFolderNode{nullptr, *trackFolder};
+                    EnsureNodeIsReleased releaseWalked{walked};
+                    int64_t folderRows = 0;
+                    std::optional<RowIndex_t> expected;
+                    if (walked->prepareToShowData() && walked->getNumberOfRows(folderRows))
+                    {
+                        for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(folderRows) && !expected; ++row)
+                        {
+                            if (walked->getTrackIdForRow(row) == firstId)
+                            {
+                                expected = row;
+                            }
+                        }
+                    }
+                    INavigationNode *folderNode = new VirtualFolderNode{nullptr, *trackFolder};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    const bool folderPrepared = folderNode->prepareToShowData();
+                    const auto inFolder = folderNode->getRowForTrackId(firstId);
+                    report.check(folderPrepared && expected && *expected > 0 && inFolder == expected,
+                        std::format("#143: a folder view counts the folder rows above its tracks (row {}, walking the rows gives {}, of {} rows)",
+                            describe(inFolder),
+                            describe(expected),
+                            folderRows));
+                }
+                else
+                {
+                    report.check(false, "#143: the folder of the library's first track could be read");
+                }
+
+                // A mix shows its tracks in mix order, which is not the order of a library query.
+                {
+                    auto &mixes = theTrackLibrary.getMixManager();
+                    MixInfo mix{};
+                    mix.name = "SelfTest #143 mix";
+                    std::vector<MixTrack> mixTracks(2);
+                    mixTracks[0].trackId = std::max(firstId, lastId);
+                    mixTracks[0].orderInMix = 0;
+                    mixTracks[1].trackId = std::min(firstId, lastId);
+                    mixTracks[1].orderInMix = 1;
+                    const bool inMix = mixes.createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
+                    std::optional<RowIndex_t> first;
+                    std::optional<RowIndex_t> second;
+                    if (inMix)
+                    {
+                        INavigationNode *mixNode = new MixNode{nullptr, mixes.getMix(mix.mixId)};
+                        EnsureNodeIsReleased releaseMixNode{mixNode};
+                        first = mixNode->getRowForTrackId(mixTracks[0].trackId);
+                        second = mixNode->getRowForTrackId(mixTracks[1].trackId);
+                        mixes.removeMix(mix.mixId);
+                    }
+                    report.check(inMix && firstId != lastId && first == RowIndex_t{0} && second == RowIndex_t{1},
+                        std::format("#143: a mix view answers in mix order, the higher track id first as the mix has it (rows {} and {})",
+                            describe(first),
+                            describe(second)));
+                }
             }
 
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
@@ -10362,15 +10552,20 @@ namespace jucyaudio
                 // is the whole point, and the same technique the folder cache suite uses.
                 {
                     SqliteDatabase saboteur;
-                    // The first branch deliberately withholds the last track, so what comes out before
-                    // the failure is a genuine prefix - fewer rows than the clean read gave - and not
-                    // the whole answer with an error stapled to the end. A check that could not tell
-                    // those apart would pass on a read that had finished and then tripped.
-                    const bool broken = saboteur.open(pathToString(partialDbPath)) &&
-                        saboteur.execute("PRAGMA legacy_alter_table=ON;") &&
-                        saboteur.execute("ALTER TABLE Tracks RENAME TO Tracks_real;") &&
-                        saboteur.execute("CREATE VIEW Tracks AS SELECT * FROM Tracks_real WHERE track_id < 602 "
-                                         "UNION ALL SELECT * FROM Tracks_real WHERE track_id = abs(-9223372036854775807 - 1);");
+                    // The failure is the last track itself, so what comes out before it is a genuine
+                    // prefix - fewer rows than the clean read gave - and not the whole answer with an
+                    // error stapled to the end. A check that could not tell those apart would pass on a
+                    // read that had finished and then tripped.
+                    //
+                    // One SELECT over the table, so that the read, which is ordered by track_id, still
+                    // walks the table row by row and meets the failure third. A view that SQLite has to
+                    // sort - the UNION ALL this was before every read had an order (#143) - fails while
+                    // sorting, before the first row. The argument of abs() depends on the row, so it is
+                    // not evaluated once up front, and CASE keeps it from the rows that are let through.
+                    const bool broken = saboteur.open(pathToString(partialDbPath)) && saboteur.execute("PRAGMA legacy_alter_table=ON;") &&
+                                        saboteur.execute("ALTER TABLE Tracks RENAME TO Tracks_real;") &&
+                                        saboteur.execute("CREATE VIEW Tracks AS SELECT * FROM Tracks_real WHERE "
+                                                         "CASE WHEN track_id < 602 THEN 1 ELSE abs(track_id - 602 - 9223372036854775807 - 1) END;");
                     report.check(broken, "Tracks was replaced by one that answers with part of itself and then fails");
                 }
 
@@ -11951,6 +12146,12 @@ namespace jucyaudio
                         return row >= 1 && row <= static_cast<RowIndex_t>(tracks.size()) ? &tracks[static_cast<size_t>(row - 1)] : nullptr;
                     }
 
+                    bool getNumberOfRows(int64_t &outCount) const override
+                    {
+                        outCount = static_cast<int64_t>(tracks.size()) + 1;
+                        return true;
+                    }
+
                     // What VirtualFolderNode does for a folder row: every track under it.
                     TrackInfosForOperationResult getTrackInfosForOperation(const std::vector<RowIndex_t> &rows) const override
                     {
@@ -11976,6 +12177,11 @@ namespace jucyaudio
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 2, 501), "another track's row is not");
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 0, 501), "nor is a folder row, even when the folder holds the playing track");
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 1, -1), "and with nothing playing no row is");
+                // #143: the same node asked where a track is. A node that holds its rows walks them, by track id.
+                const auto rowOfSecond = node->getRowForTrackId(502);
+                report.check(node->getRowForTrackId(501) == RowIndex_t{1} && rowOfSecond == RowIndex_t{2} && !node->getRowForTrackId(999),
+                    std::format("#143: a node that holds its rows finds a track's row and none for a track it does not show (502 is on row {})",
+                        rowOfSecond ? std::to_string(*rowOfSecond) : std::string{"none"}));
                 report.check(node->bulkLookups == 0, std::format("no row needed the node's bulk track lookup ({} lookups)", node->bulkLookups));
                 node->release(REFCOUNT_DEBUG_ARGS);
             }
@@ -14872,7 +15078,165 @@ namespace jucyaudio
                     const std::vector<SortOrderInfo> bpmDescending{SortOrderInfo{"bpm", true}};
                     report.check(node->setSortOrder(bpmDescending) && displayed(wsId) == membersOrderedBy(wsId, "t.bpm DESC, t.track_id"),
                         "T5: a different sort through the node does renumber the set");
+
+                    // #143: where a track is, in a view of more than two pages with only the first one loaded.
+                    {
+                        const auto shown = displayed(wsId);
+                        const INavigationNode *asNode = node;
+                        const bool firstPageLoaded = shown.size() > 2 * QUERY_PAGE_SIZE && asNode->getTrackIdForRow(0) == shown.front();
+                        const size_t farIndex = shown.empty() ? 0 : shown.size() - 5;
+                        const auto farRow = firstPageLoaded ? asNode->getRowForTrackId(shown[farIndex]) : std::nullopt;
+                        const auto nearRow = firstPageLoaded ? asNode->getRowForTrackId(shown[7]) : std::nullopt;
+                        report.check(firstPageLoaded && farRow == RowIndex_t{farIndex} && nearRow == RowIndex_t{7},
+                            std::format("#143: a working set view finds a track on its last page and one on the loaded page (rows {} and {}, "
+                                        "expected {} and 7, of {})",
+                                farRow ? std::to_string(*farRow) : std::string{"none"},
+                                nearRow ? std::to_string(*nearRow) : std::string{"none"},
+                                farIndex,
+                                shown.size()));
+
+                        // And with the last page the loaded one: the answer is the row in the view, not the place on the page.
+                        const bool lastPageLoaded = firstPageLoaded && asNode->getTrackIdForRow(farIndex) == shown[farIndex];
+                        std::optional<RowIndex_t> neighbour;
+                        const auto statements =
+                            SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb)),
+                                [&]()
+                                {
+                                    neighbour = lastPageLoaded ? asNode->getRowForTrackId(shown[farIndex - 1]) : std::nullopt;
+                                });
+                        report.check(lastPageLoaded && neighbour == RowIndex_t{farIndex - 1} && statements == 0,
+                            std::format("#143: and a track on a loaded page that is not the first, without a statement (row {}, expected {}, "
+                                        "{} statement(s))",
+                                neighbour ? std::to_string(*neighbour) : std::string{"none"},
+                                farIndex - 1,
+                                statements));
+                    }
+
+                    // #143: the page the node holds is older than a change to the order. The fourth track is moved
+                    // to the end behind the node, as playing a track moves it in a view sorted by last played.
+                    // The answer has to be a row that shows the track when the node is asked for it.
+                    {
+                        const INavigationNode *asNode = node;
+                        const auto before = displayed(wsId);
+                        const TrackId moved = before.size() > 3 ? before[3] : -1;
+                        const bool lastPageHeld = moved > 0 && asNode->getTrackIdForRow(before.size() - 1) == before.back();
+                        const bool reordered =
+                            lastPageHeld && direct.execute(std::format("UPDATE WorkingSetTracks SET position = (SELECT MAX(position) + 1 FROM "
+                                                                       "WorkingSetTracks WHERE ws_id = {0}) WHERE ws_id = {0} AND track_id = {1};",
+                                                wsId,
+                                                moved));
+                        const auto after = displayed(wsId);
+                        const auto row = reordered ? asNode->getRowForTrackId(moved) : std::nullopt;
+                        const TrackId shownThere = row ? asNode->getTrackIdForRow(*row) : -1;
+                        report.check(reordered && !after.empty() && after.back() == moved && row == RowIndex_t{after.size() - 1} && shownThere == moved,
+                            std::format("#143: a track that moved onto the page the node holds is found where the node now shows it (row {}, "
+                                        "expected {}, the node shows track {} there, wanted {})",
+                                row ? std::to_string(*row) : std::string{"none"},
+                                after.empty() ? 0 : after.size() - 1,
+                                shownThere,
+                                moved));
+                    }
                     node->release(REFCOUNT_DEBUG_ARGS);
+                }
+            }
+
+            // --- #143: with equal sort keys, a track is found on the row that shows it, with a bounded number of statements ---
+            //
+            // Sorted by year, duration or BPM the fixture's tracks tie in groups, and with no sort every row ties.
+            // The statement that lists the ids and the statement that loads a page have to order a group the same
+            // way, or the track is on another page than its rank says and the pages are read one after another to
+            // find it. Each answer is checked against what the node shows on that row, and the statements each
+            // lookup runs are counted: the id list and one page with its tags, however many pages the view has.
+            // That is three statements, and nine in a folder view, where the id list and the page each fill the
+            // table of folders in scope first, with three more.
+            //
+            // BPM descending is the case that went wrong: a third of the fixture has no BPM, those rows come last
+            // as one group of ties wider than a page, and the page statement walks the BPM index backwards and has
+            // them by falling track id. The folder view with no sort is the other: this database reads its pages
+            // from the table, by track id, and its id list from the folder index, by filename, which is another
+            // order here ('wso10.wav' sorts before 'wso2.wav').
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb));
+                FolderInfo fixtureFolder{};
+                fixtureFolder.folderId = folderId;
+                fixtureFolder.name = "wsorder";
+                struct View final
+                {
+                    std::string name;
+                    bool folderView;
+                    std::vector<SortOrderInfo> sort;
+                    std::string search{};
+                };
+                const std::vector<View> views{{"a library view with no sort", false, {}},
+                    {"a library view by year ascending", false, {SortOrderInfo{"year", false}}},
+                    {"a library view by year descending", false, {SortOrderInfo{"year", true}}},
+                    {"a library view by duration ascending", false, {SortOrderInfo{"duration", false}}},
+                    {"a library view by BPM ascending", false, {SortOrderInfo{"bpm", false}}},
+                    {"a library view by BPM descending", false, {SortOrderInfo{"bpm", true}}},
+                    {"a folder view with no sort", true, {}},
+                    {"a folder view by year descending", true, {SortOrderInfo{"year", true}}},
+                    // Half of the fixture's titles begin with 'even': 1,050 matches, on two pages.
+                    {"a search in the library with no sort", false, {}, "even"},
+                    {"a search in a folder view with no sort", true, {}, "even"},
+                    {"a search in the library by year descending", false, {SortOrderInfo{"year", true}}, "even"}};
+                for (const auto &view : views)
+                {
+                    const auto make = [&]() -> INavigationNode *
+                    {
+                        if (view.folderView)
+                        {
+                            return new VirtualFolderNode{nullptr, fixtureFolder};
+                        }
+                        return new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    };
+                    INavigationNode *reference = make();
+                    EnsureNodeIsReleased releaseReference{reference};
+                    INavigationNode *asked = make();
+                    EnsureNodeIsReleased releaseAsked{asked};
+                    int64_t rows = 0;
+                    const auto searchTerms = view.search.empty() ? std::vector<std::string>{} : std::vector<std::string>{view.search};
+                    const bool shown = reference->prepareToShowData() && reference->setSearchTerms(searchTerms) && reference->setSortOrder(view.sort) &&
+                                       reference->getNumberOfRows(rows) && asked->prepareToShowData() && asked->setSearchTerms(searchTerms) &&
+                                       asked->setSortOrder(view.sort);
+                    int lookedUp{0};
+                    int answered{0};
+                    int wrong{0};
+                    int mostStatements{0};
+                    for (RowIndex_t row = 0; shown && row < static_cast<RowIndex_t>(rows); ++row)
+                    {
+                        const auto nearBoundary = (row + 20) % QUERY_PAGE_SIZE < 40;
+                        if (row % 7 != 0 && !nearBoundary)
+                        {
+                            continue;
+                        }
+                        const TrackId id = reference->getTrackIdForRow(row);
+                        if (id < 0)
+                        {
+                            continue; // a folder row
+                        }
+                        std::optional<RowIndex_t> found;
+                        mostStatements = std::max(mostStatements,
+                            SqliteDatabaseTestAccess::statementsRunBy(connection,
+                                [&]()
+                                {
+                                    found = asked->getRowForTrackId(id);
+                                }));
+                        ++lookedUp;
+                        answered += found == row ? 1 : 0;
+                        wrong += found && asked->getTrackIdForRow(*found) != id ? 1 : 0;
+                    }
+                    const int statementsAllowed{view.folderView ? 9 : 3};
+                    report.check(shown && static_cast<size_t>(rows) > (view.search.empty() ? 2 : 1) * QUERY_PAGE_SIZE && lookedUp > 150 &&
+                                     answered == lookedUp && wrong == 0 && mostStatements <= statementsAllowed,
+                        std::format("#143: {}: every track is found on the row that shows it, with at most {} statements ({} looked up in {} "
+                                    "rows, {} found on their row, {} wrong, at most {} statement(s) for one)",
+                            view.name,
+                            statementsAllowed,
+                            lookedUp,
+                            rows,
+                            answered,
+                            wrong,
+                            mostStatements));
                 }
             }
 

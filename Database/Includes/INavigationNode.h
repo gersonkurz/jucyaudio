@@ -293,6 +293,14 @@ namespace jucyaudio
              */
             virtual TrackId getTrackIdForRow(RowIndex_t rowIndex) const = 0;
 
+            /**
+             * @brief The first row that shows a track, or nothing if no row of this node does.
+             * @note For scrolling to the playing track. A paged node answers from the page it holds or
+             *       with one query for the view's track ids; it does not walk its rows, which on a paged
+             *       view is one query per page with a growing OFFSET (#143).
+             */
+            virtual std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const = 0;
+
         protected:
             // These methods are implementation details, not part of the public interface
             virtual std::string getCellText(RowIndex_t rowIndex, ColumnIndex_t index) const = 0;

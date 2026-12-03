@@ -48,7 +48,8 @@ namespace jucyaudio
     protected:
         // Override to handle folder rows
         const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
-        
+        std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const override;
+
     private:
         bool parentHasDifferentType() const;
 

@@ -58,6 +58,8 @@ namespace jucyaudio
         public:
             /// Through getTrackInfoForRow, the lookup cell rendering already makes for the row.
             TrackId getTrackIdForRow(RowIndex_t rowIndex) const override final;
+            /// Walks the rows. Right for a node that holds its rows in memory; a paged node overrides it.
+            std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const override;
 
         protected:
             ObjectId getObjectIdForRow(RowIndex_t rowIndex) const override;
