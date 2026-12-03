@@ -291,8 +291,10 @@ backup-mixes config=default_build_type:
 # ============================================================================
 
 # Build one architecture's MSI installer: configure + build + install (the cmake
-# install step stages a clean, self-contained payload incl. the app-local MSVC
-# runtime for that architecture into install-<arch>-release\bin), then MSIS turns
+# install step stages a self-contained payload incl. the app-local MSVC runtime
+# for that architecture into install-<arch>-release\bin; that directory is removed
+# first, because MSIS packages everything in it and cmake --install only adds and
+# overwrites, so a file dropped from the install rules would stay), then MSIS turns
 # setup\jucyaudio-<arch>.msis into a standalone .msi. Requires msis.exe on PATH
 # (https://github.com/gersonkurz/msis) and WiX (msis /SETUP-WIX). One MSI per
 # architecture, x64 and arm64; there is no combined bundle. Both .msis scripts share
@@ -302,6 +304,7 @@ backup-mixes config=default_build_type:
 _package-windows arch_target outdir="releases":
     cmake --preset {{arch_target}}-release
     cmake --build build-{{arch_target}}-release --config Release
+    if (Test-Path "install-{{arch_target}}-release") { Remove-Item -Recurse -Force -ErrorAction Stop "install-{{arch_target}}-release" }
     cmake --install build-{{arch_target}}-release --config Release
     if (-not (Test-Path "{{outdir}}")) { New-Item -ItemType Directory -Force -Path "{{outdir}}" | Out-Null }
     Write-Host "Creating MSI installer ({{arch_target}})..."
