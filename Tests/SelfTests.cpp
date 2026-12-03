@@ -6644,6 +6644,97 @@ namespace jucyaudio
                             flaggedAfterRecovery,
                             recovered.message));
 
+                    // --- A lookup that fails is not a missing file (#189) ---
+                    //
+                    // The check ignored the error exists() reports and took its "false" for "gone". Three tracks
+                    // that are there and not flagged; the lookup of the second fails.
+                    if (present.size() >= 3)
+                    {
+                        const auto deniedPath = present[1].reconstructFullPath();
+                        int lookups = 0;
+                        auto *task = new MissingFileCheckTask{itemsFor(present, true, false, 3),
+                            nullptr,
+                            [&](const std::filesystem::path &path, std::error_code &ec)
+                            {
+                                ++lookups;
+                                if (path == deniedPath)
+                                {
+                                    ec = std::make_error_code(std::errc::permission_denied);
+                                    return false;
+                                }
+                                return std::filesystem::exists(path, ec);
+                            }};
+                        ILongRunningTask &asTask = *task;
+                        std::atomic<bool> cancel{false};
+                        bool success = false;
+                        std::string message;
+                        asTask.run([](int, const std::string &) {},
+                            [&](bool succeeded, const std::string &said)
+                            {
+                                success = succeeded;
+                                message = said;
+                            },
+                            cancel);
+                        const auto unchecked = task->getUncheckedCount();
+                        const auto newlyMissing = task->getNewlyMissingCount();
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        const auto flaggedNow = flaggedTracks();
+                        const bool reset = connection140.execute("UPDATE Tracks SET is_missing = 0 WHERE is_missing <> 0;");
+                        report.check(success && reset && lookups == 3 && unchecked == 1 && newlyMissing == 0 && flaggedNow == 0 &&
+                                         message.starts_with("Attempted to check 3 track(s)") && message.find("1 could not be checked") != std::string::npos,
+                            std::format("#189: a track whose file could not be looked up keeps its flag and is counted ({} lookup(s), {} unchecked, {} "
+                                        "newly missing, {} track(s) flagged; said '{}')",
+                                lookups,
+                                unchecked,
+                                newlyMissing,
+                                flaggedNow,
+                                message));
+
+                        // The lookup itself. What the library reports is read by classify: "not found" counts as
+                        // absent only when the error says the file or its folder is not there. 64 is Windows'
+                        // ERROR_NETNAME_DELETED, which MSVC's exists() turns into "not there"; on macOS the same
+                        // number is EHOSTDOWN, as little an absence.
+                        using Found = MissingFileCheckTask::Found;
+                        const std::filesystem::file_status notFound{std::filesystem::file_type::not_found};
+                        const std::filesystem::file_status noAnswer{std::filesystem::file_type::none};
+                        const auto lostConnection = MissingFileCheckTask::classify(notFound, std::error_code{64, std::system_category()});
+                        const auto noSuchFile = MissingFileCheckTask::classify(notFound, std::error_code{2, std::system_category()});
+                        const auto noSuchFileGeneric = MissingFileCheckTask::classify(notFound, std::make_error_code(std::errc::no_such_file_or_directory));
+                        const auto notFoundNoError = MissingFileCheckTask::classify(notFound, std::error_code{});
+                        const auto denied = MissingFileCheckTask::classify(noAnswer, std::make_error_code(std::errc::permission_denied));
+                        const auto regular =
+                            MissingFileCheckTask::classify(std::filesystem::file_status{std::filesystem::file_type::regular}, std::error_code{});
+                        report.check(lostConnection == Found::Unknown && noSuchFile == Found::Absent && noSuchFileGeneric == Found::Absent &&
+                                         notFoundNoError == Found::Absent && denied == Found::Unknown && regular == Found::Present,
+                            std::format("#189: a lookup that lost its connection found out nothing, one that says no such file found the file absent "
+                                        "(lost connection: {}, no such file: {} and {}, not found without an error: {}, permission denied: {}, a file: {}; "
+                                        "0 present, 1 absent, 2 unknown)",
+                                static_cast<int>(lostConnection),
+                                static_cast<int>(noSuchFile),
+                                static_cast<int>(noSuchFileGeneric),
+                                static_cast<int>(notFoundNoError),
+                                static_cast<int>(denied),
+                                static_cast<int>(regular)));
+
+                        // And through the file system: a file that is there, one that is not, and one below a
+                        // folder that is not there.
+                        std::error_code thereError;
+                        std::error_code goneError;
+                        std::error_code folderGoneError;
+                        const bool there = MissingFileCheckTask::fileIsThere(deniedPath, thereError);
+                        const bool gone = MissingFileCheckTask::fileIsThere(deniedPath.parent_path() / "not-here-189.wav", goneError);
+                        const bool folderGone = MissingFileCheckTask::fileIsThere(selfTestRoot / "nowhere189" / "deeper" / "x.wav", folderGoneError);
+                        report.check(there && !thereError && !gone && !goneError && !folderGone && !folderGoneError,
+                            std::format("#189: the lookup finds a file that is there, and one that is not, without an error (there: {} '{}', absent: {} "
+                                        "'{}', folder absent: {} '{}')",
+                                there,
+                                thereError.message(),
+                                gone,
+                                goneError.message(),
+                                folderGone,
+                                folderGoneError.message()));
+                    }
+
                     // TaskDialog's progress reports: a thousand of them before the message thread gets to run need
                     // one message, which delivers the last one; the report after that posts again.
                     ui::LatestProgress latest;

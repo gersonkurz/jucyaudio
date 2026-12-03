@@ -2170,12 +2170,16 @@ namespace jucyaudio
                     const auto recovered = task->getRecoveredCount();
                     const auto newlyMissing = task->getNewlyMissingCount();
                     const auto stillMissing = task->getStillMissingCount();
+                    // Files the check could not ask about are said in every message: their flags were not touched.
+                    const auto unchecked = task->getUncheckedCount();
+                    const auto uncheckedNote = unchecked > 0 ? std::format(" {} track(s) could not be checked; see the log.", unchecked) : std::string{};
 
                     if (recovered == 0 && newlyMissing == 0)
                     {
-                        m_statusPanel.getStatusBar().postMessage(
-                            stillMissing > 0 ? std::format("Nothing changed; {} track(s) are still missing.", stillMissing) : "All files are where they should be.",
-                            stillMissing > 0);
+                        const std::string nothingChanged = stillMissing > 0 ? std::format("Nothing changed; {} track(s) are still missing.", stillMissing)
+                                                           : unchecked > 0  ? "Nothing changed."
+                                                                            : "All files are where they should be.";
+                        m_statusPanel.getStatusBar().postMessage(nothingChanged + uncheckedNote, stillMissing > 0 || unchecked > 0);
                         return;
                     }
 
@@ -2189,7 +2193,7 @@ namespace jucyaudio
                         message += message.empty() ? "" : ", ";
                         message += std::format("{} track(s) now missing", newlyMissing);
                     }
-                    m_statusPanel.getStatusBar().postMessage(message + ".", newlyMissing > 0);
+                    m_statusPanel.getStatusBar().postMessage(message + "." + uncheckedNote, newlyMissing > 0 || unchecked > 0);
                 });
 
             task->release(REFCOUNT_DEBUG_ARGS);

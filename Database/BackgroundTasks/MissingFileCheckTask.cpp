@@ -31,12 +31,40 @@ namespace jucyaudio
     {
         namespace background_tasks
         {
-            MissingFileCheckTask::MissingFileCheckTask(std::vector<WorkItem> items, OnFinished onFinished)
+            MissingFileCheckTask::MissingFileCheckTask(std::vector<WorkItem> items, OnFinished onFinished, Lookup lookup)
                 : ILongRunningTask{"Checking Files", true}, // cancellable
                   m_items{std::move(items)},
-                  m_onFinished{std::move(onFinished)}
+                  m_onFinished{std::move(onFinished)},
+                  m_lookup{std::move(lookup)}
             {
                 spdlog::info("[MissingFileCheck] Created for {} track(s)", m_items.size());
+            }
+
+            MissingFileCheckTask::Found MissingFileCheckTask::classify(std::filesystem::file_status status, const std::error_code &ec)
+            {
+                if (std::filesystem::exists(status))
+                {
+                    return Found::Present;
+                }
+                // not_found without an error is what the standard allows a library to report for a file that is
+                // not there; the two conditions are what the libraries report with one.
+                const bool absent = !ec || ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory;
+                return status.type() == std::filesystem::file_type::not_found && absent ? Found::Absent : Found::Unknown;
+            }
+
+            bool MissingFileCheckTask::fileIsThere(const std::filesystem::path &path, std::error_code &ec)
+            {
+                const auto status = std::filesystem::status(path, ec);
+                const auto found = classify(status, ec);
+                if (found != Found::Unknown)
+                {
+                    ec.clear();
+                }
+                else if (!ec)
+                {
+                    ec = std::make_error_code(std::errc::io_error);
+                }
+                return found == Found::Present;
             }
 
             void MissingFileCheckTask::run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool> &shouldCancel)
@@ -111,7 +139,21 @@ namespace jucyaudio
                     }
 
                     std::error_code ec;
-                    const bool onDisk = std::filesystem::exists(item.path, ec);
+                    const bool onDisk = m_lookup ? m_lookup(item.path, ec) : fileIsThere(item.path, ec);
+                    if (ec)
+                    {
+                        // The lookup did not find out. A file that is there but could not be asked about - no
+                        // permission on a folder above it, an I/O error, a network connection that dropped - was
+                        // flagged missing (#189). A file or a path that is not there is not an error and does not
+                        // come this way. The flag stays as it was.
+                        ++m_uncheckedCount;
+                        spdlog::warn("[MissingFileCheck] Track {} ({}) could not be checked, its flag is left as it is: {} ({})",
+                            item.trackId,
+                            item.filename,
+                            ec.message(),
+                            pathToString(item.path));
+                        continue;
+                    }
 
                     if (onDisk == !item.wasMissing)
                     {
@@ -147,11 +189,16 @@ namespace jucyaudio
                     return;
                 }
 
-                const auto summary = std::format("Checked {} track(s): {} recovered, {} newly missing, {} still missing.",
+                auto summary = std::format("{} {} track(s): {} recovered, {} newly missing, {} still missing.",
+                    m_uncheckedCount > 0 ? "Attempted to check" : "Checked",
                     m_items.size(),
                     m_recoveredCount,
                     m_newlyMissingCount,
                     m_stillMissingCount);
+                if (m_uncheckedCount > 0)
+                {
+                    summary += std::format(" {} could not be checked.", m_uncheckedCount);
+                }
                 spdlog::info("[MissingFileCheck] {}", summary);
                 completionCb(true, summary);
             }
