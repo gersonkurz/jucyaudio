@@ -8149,6 +8149,52 @@ namespace jucyaudio
                 }
             }
 
+            // --- v36 (#124): three indexes, in a new database and in one that comes from 35, and the queries use them ---
+            {
+                const auto v35Path = workRoot / "v35.db";
+                const auto freshPath = workRoot / "v36-fresh.db";
+                {
+                    SqliteTrackDatabase fresh;
+                    SqliteTrackDatabase toAge;
+                    report.check(fresh.connect(freshPath).isOk() && toAge.connect(v35Path).isOk(), "v36: two scratch databases could be created");
+                }
+                {
+                    SqliteDatabase seed;
+                    const bool seeded = seed.open(pathToString(v35Path)) && seed.execute("DROP INDEX idx_workingsettracks_track;") &&
+                                        seed.execute("DROP INDEX idx_albums_folder;") && seed.execute("DROP INDEX idx_tracks_stats;") &&
+                                        seed.execute("UPDATE SchemaInfo SET value = '35' WHERE key = 'schema_version';");
+                    report.check(seeded, std::format("v36: a v35 database without the three indexes could be seeded ({})", seed.getLastError()));
+                }
+                {
+                    SqliteTrackDatabase migrated;
+                    report.check(migrated.connect(v35Path).isOk(), "v36: it migrates");
+                }
+                for (const auto &[label, path] : {std::pair{"new", freshPath}, std::pair{"migrated", v35Path}})
+                {
+                    SqliteDatabase check;
+                    const bool opened = check.open(pathToString(path));
+                    // The plan of a statement, its detail lines joined.
+                    const auto plan = [&check](const std::string &sql)
+                    {
+                        std::string lines;
+                        SqliteStatement stmt{check, "EXPLAIN QUERY PLAN " + sql};
+                        while (stmt.isValid() && stmt.getNextResult())
+                        {
+                            lines += (lines.empty() ? "" : " | ") + stmt.getText(3);
+                        }
+                        return lines;
+                    };
+                    const auto uses = [&](const std::string &sql, const std::string &index, const std::string &what)
+                    {
+                        const auto lines = opened ? plan(sql) : std::string{"<not opened>"};
+                        report.check(lines.find(index) != std::string::npos, std::format("v36: in a {} database {} uses {} ({})", label, what, index, lines));
+                    };
+                    uses("DELETE FROM WorkingSetTracks WHERE track_id = 1;", "idx_workingsettracks_track", "removing a track's working-set rows");
+                    uses("SELECT album_id, title FROM Albums WHERE folder_id = 1 ORDER BY title COLLATE NOCASE;", "idx_albums_folder", "albums by folder");
+                    uses("SELECT COUNT(*), COALESCE(SUM(filesize_bytes), 0), COALESCE(SUM(duration), 0) FROM Tracks", "idx_tracks_stats", "the library totals");
+                }
+            }
+
             writeResultsFile(resultsPath, "jucyaudio migration self test", report);
             spdlog::info("[SelfTest] Migration finished with {} failure(s). Results: {}", report.failures(), pathToString(resultsPath));
             return report.failures() == 0 ? 0 : 1;

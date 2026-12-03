@@ -515,6 +515,8 @@ namespace
             FOREIGN KEY (folder_id) REFERENCES Folders(folder_id) ON DELETE CASCADE
         );)SQL",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_albums_title_folder ON Albums(title, folder_id);",
+        // Leading on folder_id, for getAlbumsInFolder and the cascade from Folders (v36).
+        "CREATE INDEX IF NOT EXISTS idx_albums_folder ON Albums(folder_id);",
         R"SQL(
         CREATE TABLE IF NOT EXISTS Tracks (
             track_id            INTEGER PRIMARY KEY,
@@ -561,6 +563,8 @@ namespace
         "CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON Tracks (bpm);",
         // Note: idx_tracks_rating and idx_tracks_liked_status removed in v22 (unused)
         "CREATE INDEX IF NOT EXISTS idx_tracks_album_id ON Tracks(album_id);",
+        // Covers the unfiltered count/size/duration aggregate, which otherwise reads every Tracks row (v36).
+        "CREATE INDEX IF NOT EXISTS idx_tracks_stats ON Tracks(filesize_bytes, duration);",
         R"SQL(CREATE TABLE IF NOT EXISTS Tags (tag_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);)SQL",
         R"SQL(
         CREATE TABLE IF NOT EXISTS TrackTags (
@@ -583,6 +587,8 @@ namespace
             FOREIGN KEY(track_id) REFERENCES Tracks(track_id) ON DELETE CASCADE
         );)SQL",
         "CREATE INDEX IF NOT EXISTS idx_workingsettracks_position ON WorkingSetTracks(ws_id, position);",
+        // Leading on track_id, for the cascade from Tracks: the primary key leads on ws_id (v36).
+        "CREATE INDEX IF NOT EXISTS idx_workingsettracks_track ON WorkingSetTracks(track_id);",
         R"SQL(
         CREATE TABLE IF NOT EXISTS Mixes(
             mix_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, timestamp INTEGER,
@@ -1199,7 +1205,7 @@ namespace jucyaudio
 
             spdlog::info("Verifying/Creating database schema...");
             int currentVersion = getDBSchemaVersion();
-            const int latestSchemaVersion = 35;
+            const int latestSchemaVersion = 36;
 
             if (currentVersion == 0)
             {
@@ -3904,6 +3910,48 @@ CREATE TABLE MixUndoHistory (
                     return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
                 }
                 currentVersion = 35;
+            }
+
+            if (currentVersion < 36)
+            {
+                spdlog::info("Migrating database from version 35 to 36 - indexes for track deletion, albums by folder and library totals...");
+                // Three indexes, the same statements a new database gets (#124):
+                // - WorkingSetTracks(track_id): its primary key leads on ws_id, so every DELETE FROM Tracks
+                //   scanned the whole table through the cascading foreign key.
+                // - Albums(folder_id): the unique index leads on title, so getAlbumsInFolder and the cascade
+                //   from Folders scanned the table.
+                // - Tracks(filesize_bytes, duration): covers the unfiltered count/size/duration aggregate.
+                if (SqliteTransaction transaction{m_db})
+                {
+                    for (const auto *statement : {"CREATE INDEX IF NOT EXISTS idx_workingsettracks_track ON WorkingSetTracks(track_id);",
+                             "CREATE INDEX IF NOT EXISTS idx_albums_folder ON Albums(folder_id);",
+                             "CREATE INDEX IF NOT EXISTS idx_tracks_stats ON Tracks(filesize_bytes, duration);"})
+                    {
+                        if (!m_db.execute(statement))
+                        {
+                            const auto error{m_db.getLastError()};
+                            transaction.rollback();
+                            return DbResult::failure(DbResultStatus::ErrorDB, std::format("v36 '{}' failed: {}", statement, error));
+                        }
+                    }
+
+                    if (auto result = setDBSchemaVersion(36); !result.isOk())
+                    {
+                        transaction.rollback();
+                        return DbResult::failure(DbResultStatus::ErrorDB, "Failed to update schema version to 36.");
+                    }
+
+                    if (!transaction.commit())
+                    {
+                        return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit migration transaction.");
+                    }
+                    spdlog::info("Successfully migrated to version 36 - three indexes added.");
+                }
+                else
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
+                }
+                currentVersion = 36;
             }
 
             return DbResult::success();
