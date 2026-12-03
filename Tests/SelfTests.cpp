@@ -102,6 +102,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -262,6 +263,29 @@ namespace jucyaudio
                 }
                 return count;
             }
+        };
+
+        /// @brief LC_CTYPE set to the given locale while this lives, and put back however the scope is left.
+        ///
+        /// LC_CTYPE only: it is what decides the code page a std::string is read in when it is made into a path.
+        /// "C" gives the state the app is in when it could not set its UTF-8 locale.
+        class ScopedCTypeLocale final
+        {
+        public:
+            explicit ScopedCTypeLocale(const char *name)
+                : m_before{std::setlocale(LC_CTYPE, nullptr)}
+            {
+                std::setlocale(LC_CTYPE, name);
+            }
+            ~ScopedCTypeLocale()
+            {
+                std::setlocale(LC_CTYPE, m_before.c_str());
+            }
+            ScopedCTypeLocale(const ScopedCTypeLocale &) = delete;
+            ScopedCTypeLocale &operator=(const ScopedCTypeLocale &) = delete;
+
+        private:
+            std::string m_before;
         };
 
         /// @brief A root manager that reports the roots it is given, for rebuildOfflineFoldersTable.
@@ -6502,6 +6526,17 @@ namespace jucyaudio
                         const auto onlineRoot = rootManager.addRoot(pathToString(base185 / "Music2"));
                         const auto trailingRoot =
                             rootManager.addRoot(pathToString(base185 / "Music3") + static_cast<char>(std::filesystem::path::preferred_separator));
+                        // And one whose name is not ASCII, scanned while the app had its UTF-8 locale.
+                        const auto utf8Dir = base185 / pathFromString("M\xC3\xBCsic");
+                        std::filesystem::create_directories(utf8Dir / "Sub", made185);
+                        const auto utf8Root = rootManager.addRoot(pathToString(utf8Dir));
+                        // And a pair: 'Copy(c)' with the copyright sign, not on disk, and the folder whose name is
+                        // what the first one's reads as in code page 1252, on disk. The first sorts first.
+                        const auto aliasedDir = base185 / pathFromString("Copy\xC2\xA9");
+                        const auto aliasDir = base185 / pathFromString("Copy\xC3\x82\xC2\xA9");
+                        std::filesystem::create_directories(aliasDir / "Sub", made185);
+                        const auto aliasedRoot = rootManager.addRoot(pathToString(aliasedDir));
+                        const auto aliasRoot = rootManager.addRoot(pathToString(aliasDir));
                         rootManager.refreshRootStatuses();
 
                         // Every folder made here, so that exactly these are removed again.
@@ -6551,6 +6586,67 @@ namespace jucyaudio
                                 trailingItself,
                                 underTrailing));
 
+                        // The rows of that root were written with the UTF-8 locale. A later launch that could not
+                        // set it reads the stored root path in another code page; the folders are still below
+                        // their root.
+                        const auto utf8Itself = folderFor(utf8Dir);
+                        const auto utf8Sub = folderFor(utf8Dir / "Sub");
+                        const int underUtf8 = onlineOf(utf8Sub);
+                        int underUtf8Fallback = -1;
+                        bool readingsDiffer = false;
+                        {
+                            const ScopedCTypeLocale notUtf8{"C"};
+                            readingsDiffer = utf8Root && std::filesystem::path{utf8Root->path} != pathFromString(utf8Root->path);
+                            underUtf8Fallback = onlineOf(utf8Sub);
+                        }
+                        report.check(utf8Root && utf8Itself > 0 && underUtf8 == 1 && underUtf8Fallback == 1,
+                            std::format("#191: a folder below a root with a name that is not ASCII is online, and still is in a process that reads the "
+                                        "stored path in another code page ({} and {}; the two readings differ here: {})",
+                                underUtf8,
+                                underUtf8Fallback,
+                                readingsDiffer));
+
+                        // The pair, in that process: the offline root's path reads as the online root's name there,
+                        // and the online root's folders are still the online root's.
+                        const auto aliasItself = folderFor(aliasDir);
+                        const auto aliasSub = folderFor(aliasDir / "Sub");
+                        int underAliasFallback = -1;
+                        bool readsAsOther = false;
+                        {
+                            const ScopedCTypeLocale notUtf8{"C"};
+                            readsAsOther = aliasedRoot && aliasRoot && std::filesystem::path{aliasedRoot->path} == pathFromString(aliasRoot->path);
+                            underAliasFallback = onlineOf(aliasSub);
+                        }
+                        report.check(aliasedRoot && aliasRoot && aliasItself > 0 && underAliasFallback == 1,
+                            std::format("#191: a root keeps its folders when another root's path reads as its name in the other code page ({}; the "
+                                        "offline root's path reads as the online root's here: {})",
+                                underAliasFallback,
+                                readsAsOther));
+
+                        // A root whose stored path cannot be made into a path at all: bytes that are not valid in
+                        // the encoding they are read in, which makes the conversion throw. The folders of the other
+                        // roots are still found. (On macOS a path is its bytes and nothing throws.)
+                        const auto unreadableRoot =
+                            rootManager.addRoot(pathToString(base185) + static_cast<char>(std::filesystem::path::preferred_separator) + "Bad\xFF\xFE");
+                        rootManager.refreshRootStatuses();
+                        bool conversionThrows = false;
+                        try
+                        {
+                            std::ignore = libraryRootFolderPath(unreadableRoot ? unreadableRoot->path : std::string{});
+                        }
+                        catch (const std::system_error &)
+                        {
+                            conversionThrows = true;
+                        }
+                        const int withUnreadableRoot = onlineOf(utf8Sub);
+                        const int offlineWithUnreadableRoot = onlineOf(folderFor(base185 / "Music" / "Sub"));
+                        report.check(unreadableRoot && withUnreadableRoot == 1 && offlineWithUnreadableRoot == 0,
+                            std::format("#191: a root whose stored path cannot be made into a path does not stop the lookup for the other roots (a folder "
+                                        "below an online root: {}, below an offline one: {}; the conversion throws here: {})",
+                                withUnreadableRoot,
+                                offlineWithUnreadableRoot,
+                                conversionThrows));
+
                         // Two folders of a damaged database that name each other as parent, below no root. The
                         // walk has to end.
                         const auto loopOuter = folderFor(base185 / "Loop");
@@ -6569,16 +6665,22 @@ namespace jucyaudio
                         const auto innerInLoop = looped ? folders.getFolderById(loopInner) : std::nullopt;
                         const bool parentsLoop = innerInLoop && innerInLoop->parentId == loopOuter;
                         const int inLoop = looped ? onlineOf(loopInner) : -1;
+                        // The same loop for the ancestor lookup navigation and search use (#190).
+                        const auto loopParents = looped ? folders.getParentSet(loopInner) : std::unordered_set<FolderId>{};
                         const bool unlooped = looped && reparent(loopOuter, outerBefore->parentId);
                         report.check(looped && unlooped && parentsLoop && inLoop == 0,
                             std::format("#185: two folders that name each other as parent are offline, and asking ends (the folder cache hands out the "
                                         "looping row: {}, answer: {})",
                                 parentsLoop,
                                 inLoop));
+                        report.check(looped && loopParents.size() == 2 && loopParents.contains(loopInner) && loopParents.contains(loopOuter),
+                            std::format("#190: and asking for the parents of one of them ends, with the two of them ({} folder(s))", loopParents.size()));
 
                         // Away again: the roots, and the folders made here and no others.
-                        const bool removed = offlineRoot && onlineRoot && trailingRoot && rootManager.removeRoot(offlineRoot->id) &&
-                                             rootManager.removeRoot(onlineRoot->id) && rootManager.removeRoot(trailingRoot->id);
+                        const bool removed = offlineRoot && onlineRoot && trailingRoot && utf8Root && rootManager.removeRoot(offlineRoot->id) &&
+                                             rootManager.removeRoot(onlineRoot->id) && rootManager.removeRoot(trailingRoot->id) &&
+                                             rootManager.removeRoot(utf8Root->id) && aliasedRoot && aliasRoot && rootManager.removeRoot(aliasedRoot->id) &&
+                                             rootManager.removeRoot(aliasRoot->id) && unreadableRoot && rootManager.removeRoot(unreadableRoot->id);
                         rootManager.refreshRootStatuses();
                         bool cleared = true;
                         for (const auto id : made | std::views::reverse)
@@ -6590,7 +6692,7 @@ namespace jucyaudio
                         folders.invalidateCache();
                         const auto tracksAfter = countOf("SELECT COUNT(*) FROM Tracks");
                         const auto foldersAfter = countOf("SELECT COUNT(*) FROM Folders");
-                        report.check(removed && cleared && made.size() == 9 && tracksAfter == tracksBefore && foldersAfter == foldersBefore &&
+                        report.check(removed && cleared && made.size() == 13 && tracksAfter == tracksBefore && foldersAfter == foldersBefore &&
                                          folders.getFolderById(rootFolderId).has_value(),
                             std::format("#185: the check leaves the library as it found it ({} folder(s) made and removed; tracks {} then {}, folders {} then "
                                         "{})",
@@ -7519,7 +7621,10 @@ namespace jucyaudio
                             const auto nestedDir = batchRoot / "kept" / pathFromString("n\xC3\xA4sted");
                             std::filesystem::create_directories(nestedDir, batchEc);
                             const bool nestedWritten = writeSilentWav(nestedDir / "n1.wav", 8);
-                            const auto nestedRoot = batchDb.getLibraryRootManager().addRoot(pathToString(nestedDir));
+                            // Stored with a separator at its end, too: the guard has to find the folder the track
+                            // is in, not the empty row that spelling used to name (#191).
+                            const auto nestedRoot = batchDb.getLibraryRootManager().addRoot(
+                                pathToString(nestedDir) + static_cast<char>(std::filesystem::path::preferred_separator));
                             std::ignore = commitsOfScan({keptRoot}, false);
                             const auto nestedTrack = scalar("SELECT track_id FROM Tracks WHERE filename = 'n1.wav'");
                             const bool inMix =
@@ -7611,8 +7716,7 @@ namespace jucyaudio
                         // table alike, and it names another directory than the one the user registered. Here that
                         // other directory exists. The scan has to ask the disk about the registered one.
                         {
-                            const std::string localeBefore = std::setlocale(LC_ALL, nullptr);
-                            std::setlocale(LC_ALL, "C");
+                            const ScopedCTypeLocale notUtf8{"C"};
 
                             const auto registered = pathToString(batchRoot / "kept" / pathFromString("n\xC3\xA4sted"));
                             const auto registeredDir = pathFromString(registered);
@@ -7655,7 +7759,6 @@ namespace jucyaudio
                             const bool unregistered = ansiRoot && rootsAnsi.removeRoot(ansiRoot->id);
                             rootsAnsi.refreshRootStatuses();
                             offlineFoldersAnsi.rebuildOfflineFoldersTable(rootsAnsi);
-                            std::setlocale(LC_ALL, localeBefore.c_str());
 
                             report.check(written && ansiRoot && inMix && unplugged && goneDeleted && unregistered && covered == 1 && scanned &&
                                              nestedKept == 1 && mixKept == 1 && goneRows == 0,
@@ -15334,6 +15437,29 @@ namespace jucyaudio
                     SqliteStatement countOffline{connection, "SELECT COUNT(*) FROM temp.OfflineFolders"};
                     const auto offlineRows = (countOffline.isValid() && countOffline.getNextResult()) ? countOffline.getInt64(0) : -1;
                     report.check(offlineRows == 4, std::format("and the table lists the root and the three folders under it ({} rows)", offlineRows));
+
+                    // The same root stored with a separator at its end (#191). That spelling was looked up as a folder
+                    // of its own, a new and empty row below the real one, and the table listed that row alone.
+                    const auto count = [&connection](const char *sql)
+                    {
+                        SqliteStatement statement{connection, sql};
+                        return statement.isValid() && statement.getNextResult() ? statement.getInt64(0) : int64_t{-1};
+                    };
+                    const auto foldersBefore = count("SELECT COUNT(*) FROM Folders");
+                    root.path += static_cast<char>(std::filesystem::path::preferred_separator);
+                    FixedRootManager trailingRoots{{root}};
+                    folders.rebuildOfflineFoldersTable(trailingRoots);
+                    const auto trailingRows = count("SELECT COUNT(*) FROM temp.OfflineFolders");
+                    const auto foldersAfter = count("SELECT COUNT(*) FROM Folders");
+                    const auto drive = offlineRoot.root_path();
+                    const bool driveKept = libraryRootFolderPath(pathToString(drive)) == drive;
+                    report.check(trailingRows == 4 && foldersAfter == foldersBefore && driveKept,
+                        std::format("#191: a root stored with a separator at its end lists the same folders, and no folder is made for that spelling "
+                                    "({} row(s); folders {} then {}; a drive's root keeps its separator: {})",
+                            trailingRows,
+                            foldersBefore,
+                            foldersAfter,
+                            driveKept));
                 }
 
                 {

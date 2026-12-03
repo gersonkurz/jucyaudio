@@ -89,21 +89,52 @@ namespace jucyaudio
             m_onlineStatusCached = true;
             m_isOnline = false;
 
-            // A folder belongs to the nearest folder at or above it that is a library root, which is how
-            // rebuildOfflineFoldersTable decides it for the tracks: by the hierarchy, with the root's folder found
-            // under the same key findOrCreateFolderByPath files it under. It was the first root whose path the
-            // folder's path began with, so a folder under 'C:\Music2' took the status of 'C:\Music' (#185).
+            // A folder belongs to the nearest folder at or above it that is a library root: decided by the
+            // hierarchy, with each root's folder found through libraryRootFolderPath, as everywhere else. It was
+            // the first root whose path the folder's path began with, so a folder under 'C:\Music2' took the
+            // status of 'C:\Music' (#185).
+            //
+            // Not the same rule as the track filter's. rebuildOfflineFoldersTable lists everything below every
+            // offline root, so with one root inside another the two differ when the outer is offline and the inner
+            // is not: this takes the inner root's status, the filter hides the inner root's tracks. On disk the
+            // inner folder cannot be there without the outer, so that needs statuses that are out of date.
+            //
+            // Each root is entered under two readings of its stored path, which are one key unless the process
+            // could not set its locale and reads a std::string in another code page. The UTF-8 reading finds the
+            // rows a library has from every launch with the locale set; the narrow reading finds rows written in
+            // the fallen-back state. All UTF-8 readings go in first: the narrow reading of one root can spell the
+            // UTF-8 name of another, and a root's own name has to win over that.
+            //
+            // A stored path that cannot be read in one of the two encodings has no folder under that reading, and
+            // that is all it means: the conversion throws for it (a valid UTF-8 name is not valid in every narrow
+            // code page), and one such root must not end the lookup for every folder.
+            const auto roots = theTrackLibrary.getLibraryRootManager().getAllRoots();
             std::unordered_map<std::string, bool> onlineFromRootPath;
-            for (const auto &root : theTrackLibrary.getLibraryRootManager().getAllRoots())
+            const auto enter = [&onlineFromRootPath](const LibraryRootInfo &root, const auto &folderPathOf)
             {
-                // A root stored with a separator at its end ('C:\Music\') is the folder without it: that is the
-                // parent the folders below it have. A drive's root keeps its separator, being its own parent.
-                auto rootPath = pathFromString(root.path);
-                if (!rootPath.has_filename() && rootPath.parent_path() != rootPath)
+                try
                 {
-                    rootPath = rootPath.parent_path();
+                    onlineFromRootPath.emplace(normalizeForCache(pathToString(folderPathOf(root.path))), root.isOnline);
                 }
-                onlineFromRootPath.emplace(normalizeForCache(pathToString(rootPath)), root.isOnline);
+                catch (const std::system_error &)
+                {
+                }
+            };
+            for (const auto &root : roots)
+            {
+                enter(root,
+                    [](const std::string &storedPath)
+                    {
+                        return withoutTrailingSeparator(pathFromString(storedPath));
+                    });
+            }
+            for (const auto &root : roots)
+            {
+                enter(root,
+                    [](const std::string &storedPath)
+                    {
+                        return libraryRootFolderPath(storedPath);
+                    });
             }
 
             const auto &folderDb = theTrackLibrary.getFolderDatabase();

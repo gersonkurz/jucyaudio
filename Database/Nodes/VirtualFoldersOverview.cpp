@@ -1,6 +1,7 @@
 #include <Database/Nodes/VirtualFolderNode.h>
 #include <Database/Nodes/VirtualFoldersOverview.h>
 #include <Database/TrackLibrary.h>
+#include <Utils/AssortedUtils.h>
 #include <functional>
 #include <spdlog/spdlog.h>
 
@@ -70,7 +71,7 @@ namespace jucyaudio
 
             for (const auto &rootInfo : libraryRoots)
             {
-                const FolderId folderId = folderDb.findOrCreateFolderByPath(rootInfo.path);
+                const FolderId folderId = folderDb.findOrCreateFolderByPath(libraryRootFolderPath(rootInfo.path));
                 if (folderId != -1)
                 {
                     if (auto folderInfoOpt = folderDb.getFolderById(folderId))

@@ -352,12 +352,13 @@ namespace jucyaudio
                 // from every mix (#184). The same probe as for the root above.
                 for (const auto &libraryRootPath : libraryRootPaths)
                 {
-                    // Two paths from one string. For the folder row, the string as a path the way
-                    // rebuildOfflineFoldersTable, the library-folders dialog and the walk below make one, so that
-                    // this finds the folder they file the root's tracks under. For the disk, the string as the
+                    // Two paths from one string. For the folder row, libraryRootFolderPath, which is what
+                    // rebuildOfflineFoldersTable and the library-folders dialog use and reads the string the way
+                    // the walk below does, so that this finds the folder the root's tracks are filed under. For
+                    // the disk, the string as the
                     // UTF-8 it is, which is the directory the user registered. The two are the same path unless the
                     // process's narrow code page is not UTF-8.
-                    const auto nestedId = m_db.getFolderDatabase().findOrCreateFolderByPath(std::filesystem::path{libraryRootPath});
+                    const auto nestedId = m_db.getFolderDatabase().findOrCreateFolderByPath(libraryRootFolderPath(libraryRootPath));
                     if (nestedId <= 0 || nestedId == rootFolderId || !foldersInRoot.contains(nestedId))
                     {
                         continue;

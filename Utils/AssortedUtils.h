@@ -148,6 +148,38 @@ namespace jucyaudio
     }
 
     /**
+     * @brief A path without a separator at its end, unless it is its own parent (a drive's root, '/').
+     */
+    inline std::filesystem::path withoutTrailingSeparator(std::filesystem::path path)
+    {
+        if (!path.has_filename() && path.parent_path() != path)
+        {
+            path = path.parent_path();
+        }
+        return path;
+    }
+
+    /**
+     * @brief The folder a library root's stored path names, for looking up its row in the folder database.
+     *
+     * One definition, because every place that goes from a root to its folder has to arrive at the same row: the
+     * offline table, the folder overview, the library-folders dialog, a folder node asking whether it is online,
+     * and the scanner.
+     *
+     * A root stored with a separator at its end ('C:\Music\') is the folder without it. That is the parent the
+     * folders below it have, and it is where a scan files the root's tracks; the path with the separator is a
+     * row of its own with nothing in it (#191). A drive's root ('D:\') is its own parent and keeps its separator.
+     *
+     * The string is made into a path the way the rest of the folder code makes one of a std::string, in the
+     * process's narrow encoding (UTF-8 once the app has set its locale), so that the row found is the one the
+     * scan wrote. To ask the disk about the root, use pathFromString on the stored path instead.
+     */
+    inline std::filesystem::path libraryRootFolderPath(const std::string &storedPath)
+    {
+        return withoutTrailingSeparator(std::filesystem::path{storedPath});
+    }
+
+    /**
      * @brief Converts a filesystem path to string representation
      * @param path The filesystem path to convert
      * @return String representation of the path with proper UTF-8 encoding
