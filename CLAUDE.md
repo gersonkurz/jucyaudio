@@ -54,6 +54,7 @@ just package-x64             # Build + clean install + MSI installer (x64)
 just package-arm64           # Build + clean install + MSI installer (arm64)
 just package                 # package-x64 or package-arm64, following the Developer shell's target architecture
 just selftest-asan           # The self test under AddressSanitizer, in its own tree build-x64-asan (x64 only)
+just release-check           # Fresh configure, selftest, selftest-asan (x64) and a rehearsal MSI under build-<arch>-release/release-check
 ```
 
 `just selftest-asan` configures the `x64-asan` preset (`-DJUCYAUDIO_SANITIZER=address`), which compiles

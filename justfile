@@ -165,6 +165,21 @@ selftest-asan:
     cmake --build build-x64-asan --config RelWithDebInfo --parallel {{cpu_count}}
     $env:ASAN_OPTIONS = 'log_path="' + (Join-Path (Get-Location).Path "build-x64-asan/selftest-root/asan") + '"'; just _selftest-run-windows build-x64-asan RelWithDebInfo
 
+# What a release has to pass on Windows, in one run (#165): a fresh configure, the self test, the
+# same two under AddressSanitizer (x64 only), and the installer build, which builds, installs into
+# install-<arch>-release and makes the MSI.
+#
+# - The configure is fresh (cmake --fresh): the cache of this architecture's release tree, and of the
+#   AddressSanitizer tree, is discarded, so an option somebody set in it by hand is not what gets
+#   tested and packaged. The downloaded dependencies and the other build trees stay.
+# - The installer is a rehearsal. It goes to build-<arch>-release/release-check and leaves releases/
+#   alone; `just publish` is what makes the installer to ship.
+# - It stops at the first step that fails, and the last line it prints itself is either
+#   "release-check: PASSED ..." or "release-check: FAILED at '<step>' with exit code <n>".
+[windows]
+release-check:
+    if ("{{arch}}" -ne "x64" -and "{{arch}}" -ne "arm64") { Write-Host "release-check: FAILED at 'target architecture' with exit code 2 - releases are built for x64 and arm64, and this shell targets {{arch}}"; exit 2 };     $steps = @(@("fresh configure", { cmake --preset {{arch}}-release --fresh }), @("self test", { just selftest Release }));     if ("{{arch}}" -eq "x64") { $steps += ,@("AddressSanitizer fresh configure", { cmake --preset x64-asan --fresh }); $steps += ,@("AddressSanitizer self test", { just selftest-asan }) };     $steps += ,@("installer", { just _package-windows {{arch}} build-{{arch}}-release/release-check });     foreach ($step in $steps) { Write-Host "release-check: $($step[0])"; & $step[1]; if ($LASTEXITCODE -ne 0) { Write-Host "release-check: FAILED at '$($step[0])' with exit code $LASTEXITCODE"; exit $LASTEXITCODE } };     $sanitizer = if ("{{arch}}" -eq "x64") { "AddressSanitizer self test passed" } else { "AddressSanitizer self test skipped (x64 only)" };     Write-Host "release-check: PASSED for {{arch}} - self test passed, $sanitizer, installer built: build-{{arch}}-release/release-check/jucyaudio-{{version}}-{{arch}}.msi"
+
 # Runs the built self test of one build tree against throwaway config and library roots under it.
 [windows]
 _selftest-run-windows tree config:
@@ -284,15 +299,15 @@ backup-mixes config=default_build_type:
 # one UPGRADE_CODE, so an installed x64 build and an installed arm64 build are the
 # same product to Windows Installer.
 [windows]
-_package-windows arch_target:
+_package-windows arch_target outdir="releases":
     cmake --preset {{arch_target}}-release
     cmake --build build-{{arch_target}}-release --config Release
     cmake --install build-{{arch_target}}-release --config Release
-    if (-not (Test-Path releases)) { New-Item -ItemType Directory -Path releases | Out-Null }
+    if (-not (Test-Path "{{outdir}}")) { New-Item -ItemType Directory -Force -Path "{{outdir}}" | Out-Null }
     Write-Host "Creating MSI installer ({{arch_target}})..."
     Push-Location setup; msis /BUILD /STANDALONE /SET:PRODUCT_VERSION={{version}} jucyaudio-{{arch_target}}.msis; $rc = $LASTEXITCODE; Pop-Location; if ($rc -ne 0) { Write-Host "MSI BUILD FAILED"; exit $rc }
-    Move-Item -Force "setup/jucyaudio-{{version}}-{{arch_target}}.msi" "releases/"
-    Write-Host "Installer created: releases/jucyaudio-{{version}}-{{arch_target}}.msi"
+    Move-Item -Force "setup/jucyaudio-{{version}}-{{arch_target}}.msi" "{{outdir}}/"
+    Write-Host "Installer created: {{outdir}}/jucyaudio-{{version}}-{{arch_target}}.msi"
 
 [windows]
 package-x64:
