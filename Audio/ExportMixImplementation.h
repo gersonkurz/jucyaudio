@@ -32,6 +32,18 @@ namespace jucyaudio
             juce::int64 trackFileEffectiveDurationSamples{0};
         };
 
+        /// The source samples the last block of a resampled track was made from: samples [start, end) of
+        /// the file, at the front of `samples`. Kept from block to block so that every read continues where
+        /// the last one ended. A block needs the sample its predecessor ended on, and reading that sample
+        /// again is a read that goes back, which a compressed format's reader answers by seeking - and
+        /// JUCE's MP3 reader does not return the same samples after a seek (#197).
+        struct ResampleWindow
+        {
+            juce::AudioBuffer<float> samples;
+            juce::int64 start{0};
+            juce::int64 end{0}; ///< Equal to start while nothing has been read.
+        };
+
         // Inside Implementation class
         struct ActiveTrackSource
         {
@@ -43,6 +55,7 @@ namespace jucyaudio
             std::unique_ptr<juce::AudioFormatReaderSource> readerSource;
             // Optional: std::unique_ptr<juce::ResamplingAudioSource> resamplerSource;
             // Add other state needed per active track, e.g., current read position in source file
+            ResampleWindow resampleWindow; ///< Used only when the track's sample rate is not the output's.
 
             // Constructor to open reader, setup sources
             ActiveTrackSource(TrackId id, const TrackInfo *ti, const MixTrack *mtd, juce::AudioFormatManager &formatManager,

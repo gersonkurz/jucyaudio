@@ -115,6 +115,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -1232,6 +1233,102 @@ namespace jucyaudio
                     }
                 }
 
+                return out.good();
+            }
+
+            /// @brief Writes a mono 16-bit WAV holding a sine, at any sample rate.
+            ///
+            /// For the check that compares exported samples with what they should be (#197): a sine has a
+            /// value at every position, also between two samples, which a square wave does not.
+            bool writeSineWav(
+                const std::filesystem::path &path, uint32_t sampleRate, uint32_t sampleCount, double frequency, double amplitude, double phase = 0.0)
+            {
+                std::ofstream out{path, std::ios::binary};
+                if (!out)
+                {
+                    return false;
+                }
+                const auto u32 = [&out](uint32_t v)
+                {
+                    const unsigned char bytes[4]{static_cast<unsigned char>(v & 0xFF),
+                        static_cast<unsigned char>((v >> 8) & 0xFF),
+                        static_cast<unsigned char>((v >> 16) & 0xFF),
+                        static_cast<unsigned char>((v >> 24) & 0xFF)};
+                    out.write(reinterpret_cast<const char *>(bytes), 4);
+                };
+                const auto u16 = [&out](uint16_t v)
+                {
+                    const unsigned char bytes[2]{static_cast<unsigned char>(v & 0xFF), static_cast<unsigned char>((v >> 8) & 0xFF)};
+                    out.write(reinterpret_cast<const char *>(bytes), 2);
+                };
+
+                const uint32_t dataBytes = sampleCount * 2;
+                out.write("RIFF", 4);
+                u32(36 + dataBytes);
+                out.write("WAVE", 4);
+                out.write("fmt ", 4);
+                u32(16); // PCM chunk size
+                u16(1);  // PCM
+                u16(1);  // mono
+                u32(sampleRate);
+                u32(sampleRate * 2); // byte rate
+                u16(2);              // block align
+                u16(16);             // bits per sample
+                out.write("data", 4);
+                u32(dataBytes);
+                for (uint32_t i = 0; i < sampleCount; ++i)
+                {
+                    const double value = amplitude * std::sin(2.0 * std::numbers::pi * frequency * i / sampleRate + phase);
+                    u16(static_cast<uint16_t>(static_cast<int16_t>(std::lround(value))));
+                }
+                return out.good();
+            }
+
+            /// @brief Writes a mono constant-bitrate MP3 holding two tones (997 Hz and 3301 Hz), at any MPEG sample rate.
+            ///
+            /// For the check that an export decodes compressed input correctly when it does not read it
+            /// strictly in sequence (#197). Two tones that are not multiples of each other, so that a
+            /// decode that is off by a few samples anywhere does not line up with the right one.
+            bool writeTwoToneMp3(const std::filesystem::path &path, int sampleRate, int sampleCount)
+            {
+                lame_t flags = lame_init();
+                if (flags == nullptr)
+                {
+                    return false;
+                }
+                lame_set_in_samplerate(flags, sampleRate);
+                lame_set_out_samplerate(flags, sampleRate);
+                lame_set_num_channels(flags, 1);
+                lame_set_mode(flags, MONO);
+                lame_set_brate(flags, 128);
+                lame_set_bWriteVbrTag(flags, 0);
+                lame_set_quality(flags, 5);
+                if (lame_init_params(flags) < 0)
+                {
+                    lame_close(flags);
+                    return false;
+                }
+
+                std::vector<short> pcm(static_cast<size_t>(sampleCount));
+                for (int i = 0; i < sampleCount; ++i)
+                {
+                    const double t = static_cast<double>(i) / sampleRate;
+                    pcm[static_cast<size_t>(i)] =
+                        static_cast<short>(7000.0 * std::sin(2.0 * std::numbers::pi * 997.0 * t) + 5000.0 * std::sin(2.0 * std::numbers::pi * 3301.0 * t));
+                }
+
+                // LAME's own guidance for the worst case: 1.25x the sample count plus 7200.
+                std::vector<unsigned char> buffer(static_cast<size_t>(sampleCount * 1.25) + 7200);
+                const int encoded = lame_encode_buffer(flags, pcm.data(), pcm.data(), sampleCount, buffer.data(), static_cast<int>(buffer.size()));
+                const int flushed = encoded < 0 ? -1 : lame_encode_flush(flags, buffer.data() + encoded, static_cast<int>(buffer.size()) - encoded);
+                lame_close(flags);
+                if (flushed < 0)
+                {
+                    return false;
+                }
+
+                std::ofstream out{path, std::ios::binary};
+                out.write(reinterpret_cast<const char *>(buffer.data()), encoded + flushed);
                 return out.good();
             }
 
@@ -11840,6 +11937,308 @@ namespace jucyaudio
                     std::format("every track after the missing one is drawn where it always was, gap and all (got {}, expected {})",
                         joined(xAfter),
                         joined(xExpected)));
+            }
+
+            // --- 3b. A track that is not at 44.1 kHz is resampled at each sample's own position (#197) ---
+            //
+            // The exporter resampled such a track one 4096-sample block at a time, from a whole number of
+            // source samples and a start position rounded down. The position was wrong by up to a source
+            // sample and was set again at every block, which a tone shows as an error of 0.15 of its
+            // amplitude at 1 kHz. Linear interpolation at the right position is within 0.003.
+            {
+                // A library of one file, a mix of that one track, exported to WAV and read back whole.
+                struct ExportedTrack
+                {
+                    bool exported{false};
+                    std::filesystem::path sourceFile;
+                    double sampleRate{0.0};
+                    juce::AudioBuffer<float> audio;
+                };
+                const auto exportOneTrack = [&](const std::string &name,
+                                                const std::string &fileName,
+                                                const std::function<bool(const std::filesystem::path &)> &writeFixture,
+                                                Duration_t cueStart,
+                                                Duration_t startsAt = Duration_t{0}) -> std::optional<ExportedTrack>
+                {
+                    const auto root = selfTestRoot / std::format("timeline-resample-{}", name);
+                    std::error_code rootEc;
+                    std::filesystem::remove_all(root, rootEc);
+                    std::filesystem::create_directories(root, rootEc);
+                    ExportedTrack result;
+                    result.sourceFile = root / fileName;
+                    const std::string leadInName{"leadin.wav"};
+                    const bool leadInWritten =
+                        startsAt <= Duration_t{0} || writeSilentWav(root / leadInName, static_cast<uint32_t>(44100 * (startsAt.count() / 1000 + 1)));
+                    if (rootEc || !leadInWritten || !writeFixture(result.sourceFile) || !db.getLibraryRootManager().addRoot(pathToString(root)).has_value())
+                    {
+                        return std::nullopt;
+                    }
+                    const auto folderId = db.getFolderDatabase().findOrCreateFolderByPath(root);
+                    if (folderId <= 0 || !runScan({folderId}, false, report, std::format("{} fixture discovery", name)))
+                    {
+                        return std::nullopt;
+                    }
+                    const auto tracks = tracksUnder(db, folderId);
+                    if (tracks.size() != (startsAt > Duration_t{0} ? 2u : 1u) || !tracks.contains(fileName))
+                    {
+                        return std::nullopt;
+                    }
+
+                    std::vector<MixTrack> rows;
+                    if (startsAt > Duration_t{0})
+                    {
+                        // Silence in front, so that the track starts somewhere else than at sample 0.
+                        MixTrack lead{};
+                        lead.trackId = tracks.at(leadInName).trackId;
+                        lead.orderInMix = 0;
+                        lead.attachTo = startsAt;
+                        lead.attachFrom = Duration_t{0};
+                        rows.push_back(lead);
+                    }
+                    MixTrack row{};
+                    row.trackId = tracks.at(fileName).trackId;
+                    row.orderInMix = static_cast<int>(rows.size());
+                    row.cueStart = cueStart;
+                    row.attachTo = Duration_t{1000};
+                    row.attachFrom = Duration_t{0};
+                    rows.push_back(row);
+                    MixInfo mixInfo{};
+                    mixInfo.name = std::format("SelfTest Export Resample Mix {}", name);
+                    if (!mixManager.createOrUpdateMix(mixInfo, rows) || mixInfo.mixId <= 0)
+                    {
+                        return std::nullopt;
+                    }
+
+                    audio::ActiveExportSettings settings{};
+                    settings.outputPath = selfTestRoot / std::format("timeline-resample-{}.wav", name);
+                    std::filesystem::remove(settings.outputPath, rootEc);
+                    const auto exportResult = audio::MixExporter{}.exportMixToFile(mixInfo.mixId, settings, nullptr);
+                    result.exported = exportResult.success;
+
+                    juce::AudioFormatManager formatsForReading;
+                    formatsForReading.registerBasicFormats();
+                    std::unique_ptr<juce::AudioFormatReader> reader{
+                        formatsForReading.createReaderFor(juce::File{juce::String{pathToString(settings.outputPath)}})};
+                    if (exportResult.success && reader != nullptr)
+                    {
+                        result.sampleRate = reader->sampleRate;
+                        result.audio.setSize(static_cast<int>(reader->numChannels), static_cast<int>(reader->lengthInSamples));
+                        result.exported = reader->read(&result.audio, 0, static_cast<int>(reader->lengthInSamples), 0, true, true);
+                    }
+                    return result;
+                };
+
+                // 48 kHz PCM, a 1 kHz tone.
+                constexpr double kToneHz = 1000.0;
+                const auto sine = exportOneTrack(
+                    "pcm48k",
+                    "sine48k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 48000, 2 * 48000, kToneHz, 12000.0);
+                    },
+                    Duration_t{0});
+                if (!sine)
+                {
+                    return stop("Could not set up the 48 kHz export fixture.");
+                }
+                report.check(sine->exported && sine->sampleRate == 44100.0 && sine->audio.getNumSamples() >= 2 * 44100 - 4410,
+                    std::format("#197: a mix of one 48 kHz track exports at 44.1 kHz, about two seconds long ({} Hz, {} samples)",
+                        sine->sampleRate,
+                        sine->audio.getNumSamples()));
+                if (sine->audio.getNumSamples() >= 2 * 44100 - 4410)
+                {
+                    // The middle of the track, clear of any fade at its ends, and across sixteen block borders.
+                    constexpr int kFirst = 4410;
+                    constexpr int kCount = 44100 + 44100 / 2;
+
+                    // The tone the track holds, at the time of each output sample. Its level in the export is
+                    // whatever the exporter's gain made it, so the level is fitted and the shape is compared.
+                    const auto toneAt = [](int sample)
+                    {
+                        return std::sin(2.0 * std::numbers::pi * kToneHz * sample / 44100.0);
+                    };
+                    double dot{0.0};
+                    double power{0.0};
+                    for (int i = kFirst; i < kFirst + kCount; ++i)
+                    {
+                        dot += sine->audio.getSample(0, i) * toneAt(i);
+                        power += toneAt(i) * toneAt(i);
+                    }
+                    const double level = dot / power;
+                    double worst{0.0};
+                    for (int i = kFirst; i < kFirst + kCount; ++i)
+                    {
+                        worst = std::max(worst, std::abs(sine->audio.getSample(0, i) - level * toneAt(i)));
+                    }
+                    const double relative = level > 0.0 ? worst / level : 1.0;
+                    report.check(level > 0.05 && relative < 0.02,
+                        std::format(
+                            "#197: every exported sample is the tone at that sample's time (level {:.3f}, largest error {:.4f} of it; under 0.02 wanted)",
+                            level,
+                            relative));
+                }
+
+                // 32 kHz, starting 10 ms before its first sample (a negative cue start), and that first sample
+                // is loud: a cosine. Output samples 0 to 440 lie before the file and are silent; sample 441 is
+                // the file's first sample exactly (441 * 32000 / 44100 - 320 = 0). Interpolating towards the
+                // first sample from the silence in front of it would put 27% of it into sample 440.
+                const auto early = exportOneTrack(
+                    "presilence",
+                    "cosine32k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 32000, 32000, 500.0, 12000.0, std::numbers::pi / 2.0);
+                    },
+                    Duration_t{-10});
+                if (!early)
+                {
+                    return stop("Could not set up the pre-silence export fixture.");
+                }
+                if (early->exported && early->audio.getNumSamples() > 441)
+                {
+                    float loudestBefore{0.0f};
+                    for (int i = 0; i <= 440; ++i)
+                    {
+                        loudestBefore = std::max(loudestBefore, std::abs(early->audio.getSample(0, i)));
+                    }
+                    const float first = early->audio.getSample(0, 441);
+                    report.check(loudestBefore < 1.0e-4f && first > 0.3f,
+                        std::format("#197: a resampled track with a negative cue start is silent up to its first sample (loudest of samples 0 to 440: {:.4f}; "
+                                    "sample 441: {:.3f}, the file's first sample at 0.366)",
+                            loudestBefore,
+                            first));
+                }
+                else
+                {
+                    report.check(false, std::format("#197: the pre-silence mix exports ({} samples)", early->audio.getNumSamples()));
+                }
+
+                // The export against the source file itself: the file decoded in one sequential read and
+                // interpolated at each output sample's position, compared with every sample the export wrote,
+                // through the end of the file.
+                //
+                // This is what shows whether the exporter reads the source in sequence. A block needs the
+                // source sample its predecessor ended on, and JUCE's MP3 reader does not return the same
+                // samples for a read that goes back, or skips, as for one that continues: asked for the
+                // ranges this resampler needs, each starting a sample or two before the last one ended, it
+                // returned other samples from the third block on. So the resampler keeps what it has read
+                // and continues, and for an MP3 this comparison fails when it does not.
+                const auto compareWithSequentialDecode = [&report](const ExportedTrack &track, const std::string &what, double sourceRate, int startSample = 0)
+                {
+                    juce::AudioFormatManager formatsForReading;
+                    formatsForReading.registerBasicFormats();
+                    std::unique_ptr<juce::AudioFormatReader> source{
+                        formatsForReading.createReaderFor(juce::File{juce::String{pathToString(track.sourceFile)}})};
+                    const bool readable = track.exported && source != nullptr && source->sampleRate == sourceRate && source->lengthInSamples > 0 &&
+                                          track.audio.getNumSamples() > 44100;
+                    report.check(readable,
+                        std::format("#197: a mix of one {} exports ({} Hz source, {} source samples, {} exported)",
+                            what,
+                            source ? source->sampleRate : 0.0,
+                            source ? source->lengthInSamples : 0,
+                            track.audio.getNumSamples()));
+                    if (!readable)
+                    {
+                        return;
+                    }
+
+                    const auto sourceLength = static_cast<int>(source->lengthInSamples);
+                    // Two samples of silence after the end, for the interpolation's upper neighbour.
+                    juce::AudioBuffer<float> decoded{1, sourceLength + 2};
+                    decoded.clear();
+                    if (!source->read(&decoded, 0, sourceLength, 0, true, false))
+                    {
+                        report.check(false, std::format("#197: the {} could be decoded in one read", what));
+                        return;
+                    }
+                    const float *in = decoded.getReadPointer(0);
+
+                    double worst{0.0};
+                    int worstAt{-1};
+                    double loudest{0.0};
+                    for (int i = 0; i < track.audio.getNumSamples(); ++i)
+                    {
+                        // Silence in front of the track, where it does not start the mix.
+                        const double position = (i - startSample) * sourceRate / 44100.0;
+                        const auto index = static_cast<int>(position);
+                        double expected{0.0};
+                        if (i >= startSample && index < sourceLength)
+                        {
+                            const double fraction = position - index;
+                            expected = in[index] + fraction * (in[index + 1] - in[index]);
+                        }
+                        const double error = std::abs(track.audio.getSample(0, i) - expected);
+                        if (error > worst)
+                        {
+                            worst = error;
+                            worstAt = i;
+                        }
+                        loudest = std::max(loudest, std::abs(expected));
+                    }
+                    const auto lastSourceSampleReached = static_cast<juce::int64>((track.audio.getNumSamples() - 1 - startSample) * sourceRate / 44100.0);
+                    // 16-bit output: half a step is 0.000015.
+                    report.check(worst < 1.0e-4 && loudest > 0.1,
+                        std::format("#197: the export of the {} is its sequential decode at each sample's position ({} samples compared, largest "
+                                    "difference {:.6f} at sample {}, loudest {:.3f}; the export reaches source sample {} of {})",
+                            what,
+                            track.audio.getNumSamples(),
+                            worst,
+                            worstAt,
+                            loudest,
+                            lastSourceSampleReached,
+                            sourceLength));
+                };
+
+                // 48 kHz MP3: the reader that does not seek exactly.
+                const auto mp3 = exportOneTrack(
+                    "mp3",
+                    "tones48k.mp3",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeTwoToneMp3(file, 48000, 2 * 48000);
+                    },
+                    Duration_t{0});
+                // 96 kHz: more than two source samples per output sample, so a block starts past the sample
+                // the last one ended on, and the samples between are read and not used.
+                const auto fast = exportOneTrack(
+                    "pcm96k",
+                    "sine96k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 96000, 2 * 96000, 1000.0, 12000.0);
+                    },
+                    Duration_t{0});
+                // 32 kHz: fewer source samples than output samples, so a block starts up to two samples
+                // before the end of the last one.
+                const auto slow = exportOneTrack(
+                    "pcm32k",
+                    "sine32k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 32000, 2 * 32000, 1000.0, 12000.0);
+                    },
+                    Duration_t{0});
+                // 32 kHz again, starting at 10,031 ms: output sample 442,367, the last sample of a block. The
+                // track's first block is that one sample, made from source samples 0 and 1, and the second
+                // block starts between those two and keeps both.
+                const auto late = exportOneTrack(
+                    "late32k",
+                    "sine32k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 32000, 2 * 32000, 1000.0, 12000.0, std::numbers::pi / 2.0);
+                    },
+                    Duration_t{0},
+                    Duration_t{10031});
+                if (!mp3 || !fast || !slow || !late)
+                {
+                    return stop("Could not set up the MP3, 96 kHz and 32 kHz export fixtures.");
+                }
+                compareWithSequentialDecode(*mp3, "48 kHz MP3", 48000.0);
+                compareWithSequentialDecode(*fast, "96 kHz WAV", 96000.0);
+                compareWithSequentialDecode(*slow, "32 kHz WAV", 32000.0);
+                compareWithSequentialDecode(*late, "32 kHz WAV that starts on the last sample of a block", 32000.0, 442367);
             }
 
             // --- 4. The exported file, against real PCM ---
