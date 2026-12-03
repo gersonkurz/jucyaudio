@@ -151,11 +151,28 @@ run config=default_build_type:
 [windows]
 selftest config=default_build_type:
     just build {{config}}
-    if (Test-Path "build-{{arch}}-{{lowercase(config)}}/selftest-config") { Remove-Item -Recurse -Force "build-{{arch}}-{{lowercase(config)}}/selftest-config" }
-    New-Item -ItemType Directory -Force -Path "build-{{arch}}-{{lowercase(config)}}/selftest-config" | Out-Null
-    if (Test-Path "build-{{arch}}-{{lowercase(config)}}/selftest-root") { Remove-Item -Recurse -Force "build-{{arch}}-{{lowercase(config)}}/selftest-root" }
-    New-Item -ItemType Directory -Force -Path "build-{{arch}}-{{lowercase(config)}}/selftest-root" | Out-Null
-    $env:JUCYAUDIO_CONFIG = (Resolve-Path "build-{{arch}}-{{lowercase(config)}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "build-{{arch}}-{{lowercase(config)}}/selftest-root").Path; $p = Start-Process -FilePath "build-{{arch}}-{{lowercase(config)}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "build-{{arch}}-{{lowercase(config)}}/selftest-root/selftest-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/mixrecovery-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/backup-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/migration-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/timeline-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/foldercache-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/transaction-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/audioformat-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/wsorder-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/bpmskip-results.txt"; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
+    just _selftest-run-windows build-{{arch}}-{{lowercase(config)}} {{config}}
+
+# The self test under AddressSanitizer (Windows x64), in a build tree of its own, build-x64-asan: the
+# whole tree, dependencies included, compiled with /fsanitize=address. A report stops the process with
+# a non-zero exit code and is written next to the results as asan.<pid>, because a GUI-subsystem
+# process has no stderr to print it on. The first build compiles everything again.
+# The log path is in double quotes because the option parser splits at a colon, and a Windows path has
+# one. Double, because a path can hold an apostrophe and cannot hold a double quote.
+[windows]
+selftest-asan:
+    cmake --preset x64-asan
+    cmake --build build-x64-asan --config RelWithDebInfo --parallel {{cpu_count}}
+    $env:ASAN_OPTIONS = 'log_path="' + (Join-Path (Get-Location).Path "build-x64-asan/selftest-root/asan") + '"'; just _selftest-run-windows build-x64-asan RelWithDebInfo
+
+# Runs the built self test of one build tree against throwaway config and library roots under it.
+[windows]
+_selftest-run-windows tree config:
+    if (Test-Path "{{tree}}/selftest-config") { Remove-Item -Recurse -Force "{{tree}}/selftest-config" }
+    New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-config" | Out-Null
+    if (Test-Path "{{tree}}/selftest-root") { Remove-Item -Recurse -Force "{{tree}}/selftest-root" }
+    New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-root" | Out-Null
+    $env:JUCYAUDIO_CONFIG = (Resolve-Path "{{tree}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "{{tree}}/selftest-root").Path; $p = Start-Process -FilePath "{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "{{tree}}/selftest-root/selftest-results.txt","{{tree}}/selftest-root/mixrecovery-results.txt","{{tree}}/selftest-root/backup-results.txt","{{tree}}/selftest-root/migration-results.txt","{{tree}}/selftest-root/timeline-results.txt","{{tree}}/selftest-root/foldercache-results.txt","{{tree}}/selftest-root/transaction-results.txt","{{tree}}/selftest-root/audioformat-results.txt","{{tree}}/selftest-root/wsorder-results.txt","{{tree}}/selftest-root/bpmskip-results.txt"; Get-ChildItem "{{tree}}/selftest-root" -Filter "asan.*" | ForEach-Object { Write-Host "AddressSanitizer report: $($_.FullName)"; Get-Content $_.FullName }; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
 
 # Record recovery data for every mix that has none, and write each a playlist (Windows).
 # One-off: recomputes every mix's stored total_length. Mixes that are already correct are left

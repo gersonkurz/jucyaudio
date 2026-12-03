@@ -53,7 +53,14 @@ just build-all               # Build x64 + x86 + arm64
 just package-x64             # Build + clean install + MSI installer (x64)
 just package-arm64           # Build + clean install + MSI installer (arm64)
 just package                 # package-x64 or package-arm64, following the Developer shell's target architecture
+just selftest-asan           # The self test under AddressSanitizer, in its own tree build-x64-asan (x64 only)
 ```
+
+`just selftest-asan` configures the `x64-asan` preset (`-DJUCYAUDIO_SANITIZER=address`), which compiles
+the whole tree, dependencies included, with `/fsanitize=address` and without optimization, then runs the
+same ten suites. A report stops the process with a non-zero exit code and is printed from
+`build-x64-asan/selftest-root/asan.<pid>`. The first build compiles everything again, which took seven to ten minutes here.
+`JUCYAUDIO_SANITIZER` also accepts `thread` for clang; there is no recipe for it yet (#165).
 
 All Windows build recipes drive the **CMake presets** in `CMakePresets.json` (which pin the
 `Visual Studio 18 2026` generator), so `just build`/`run` and Visual Studio share one configured
