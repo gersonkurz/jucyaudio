@@ -123,8 +123,9 @@ namespace jucyaudio
             return false;
         }
 
-        bool LibraryNode::deleteTracksFromLibrary(const std::vector<TrackId>& trackIds, bool deleteFiles)
+        bool LibraryNode::deleteTracksFromLibrary(const std::vector<TrackId> &trackIds, bool deleteFiles, size_t &filesNotDeleted)
         {
+            filesNotDeleted = 0;
             if (trackIds.empty())
             {
                 return true;
@@ -138,9 +139,14 @@ namespace jucyaudio
 
             auto& db = theTrackLibrary.getTrackDatabase();
 
-            // Step 1: If deleteFiles is true, delete the physical files
-            int filesDeleted = 0;
-            int filesFailed = 0;
+            // The library rows go first and the files after them (#177). The other order deleted the files and then,
+            // when the database refused, reported failure with the library still listing files that were gone. This
+            // way a failure leaves either everything in place, or a file on disk that the library no longer lists -
+            // which the next scan of its folder adds back.
+            //
+            // Step 1: where the files are, while the rows that say so still exist.
+            std::vector<std::filesystem::path> filesToDelete;
+            size_t filesWithoutPath = 0;
             if (deleteFiles)
             {
                 for (const auto trackId : trackIds)
@@ -152,42 +158,18 @@ namespace jucyaudio
                         continue;
                     }
 
-                    const auto fullPath = db.reconstructFullPath(trackInfo.value());
+                    auto fullPath = db.reconstructFullPath(trackInfo.value());
                     if (fullPath.empty())
                     {
                         spdlog::warn("[LibraryNode] Cannot reconstruct path for track {}, skipping file deletion", trackId);
-                        filesFailed++;
+                        ++filesWithoutPath;
                         continue;
                     }
-
-                    std::error_code ec;
-                    if (std::filesystem::exists(fullPath, ec))
-                    {
-                        if (std::filesystem::remove(fullPath, ec))
-                        {
-                            spdlog::info("[LibraryNode] Deleted file: {}", fullPath.string());
-                            filesDeleted++;
-                        }
-                        else
-                        {
-                            spdlog::error("[LibraryNode] Failed to delete file: {} - Error: {}", fullPath.string(), ec.message());
-                            filesFailed++;
-                        }
-                    }
-                    else
-                    {
-                        spdlog::warn("[LibraryNode] File does not exist: {}, skipping", fullPath.string());
-                        // Don't count as failure - file already gone
-                    }
-                }
-
-                if (filesFailed > 0)
-                {
-                    spdlog::warn("[LibraryNode] {} file(s) could not be deleted", filesFailed);
+                    filesToDelete.push_back(std::move(fullPath));
                 }
             }
 
-            // Step 2: Delete from database (always do this, even if file deletion failed)
+            // Step 2: the library rows, in one transaction. Nothing has been deleted yet if this fails.
             const auto result = db.deleteTracksFromLibrary(trackIds);
             if (!result.isOk())
             {
@@ -195,11 +177,46 @@ namespace jucyaudio
                 return false;
             }
 
-            // Step 3: Refresh cache to update UI
+            // Step 3: the files.
+            size_t filesDeleted = 0;
+            filesNotDeleted = filesWithoutPath;
+            for (const auto &fullPath : filesToDelete)
+            {
+                // exists() follows symbolic links, remove() does not. Asking first leaves a link alone whose target
+                // is away - a volume that is offline - rather than deleting the link.
+                std::error_code ec;
+                const bool present = std::filesystem::exists(fullPath, ec);
+                if (ec)
+                {
+                    spdlog::error("[LibraryNode] Cannot tell whether the file exists: {} - Error: {}", pathToString(fullPath), ec.message());
+                    ++filesNotDeleted;
+                }
+                else if (!present)
+                {
+                    spdlog::warn("[LibraryNode] File does not exist: {}, skipping", pathToString(fullPath));
+                }
+                else if (std::filesystem::remove(fullPath, ec))
+                {
+                    spdlog::info("[LibraryNode] Deleted file: {}", pathToString(fullPath));
+                    ++filesDeleted;
+                }
+                else if (ec)
+                {
+                    spdlog::error("[LibraryNode] Failed to delete file: {} - Error: {}", pathToString(fullPath), ec.message());
+                    ++filesNotDeleted;
+                }
+                else
+                {
+                    // remove() returns false without an error when there was nothing to remove: the file went away
+                    // between the two calls.
+                    spdlog::warn("[LibraryNode] File disappeared before it could be deleted: {}", pathToString(fullPath));
+                }
+            }
+
+            // Step 4: Refresh cache to update UI
             refreshCache(true); // Force reload
 
-            spdlog::info("[LibraryNode] Deleted {} track(s) from library. Files deleted: {}, failed: {}",
-                        trackIds.size(), filesDeleted, filesFailed);
+            spdlog::info("[LibraryNode] Deleted {} track(s) from library. Files deleted: {}, not deleted: {}", trackIds.size(), filesDeleted, filesNotDeleted);
 
             return true;
         }

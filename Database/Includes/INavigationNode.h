@@ -109,10 +109,14 @@ namespace jucyaudio
             // @brief Delete tracks from the library database and optionally delete physical files.
             // @param trackIds The IDs of the tracks to delete from the library.
             // @param deleteFiles If true, also delete the physical audio files from the hard drive.
-            // @return True if the deletion was successful, false otherwise.
+            // @param filesNotDeleted Receives the number of files that were to be deleted and are still there. The
+            //        tracks are removed from the library first, and a file is deleted only once its track is gone,
+            //        so this can be non-zero only when the method returns true (#177).
+            // @return True if the tracks were removed from the library, false otherwise - and then no file was touched.
             // @note Default implementation returns false (not supported). Only Library-related nodes should implement this.
-            virtual bool deleteTracksFromLibrary(const std::vector<TrackId>& trackIds, bool deleteFiles)
+            virtual bool deleteTracksFromLibrary(const std::vector<TrackId> &trackIds, bool deleteFiles, size_t &filesNotDeleted)
             {
+                filesNotDeleted = 0;
                 return false; // Default: not supported
             }
 

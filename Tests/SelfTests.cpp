@@ -4371,6 +4371,139 @@ namespace jucyaudio
                 }
             }
 
+            // --- 8a1. Deleting tracks with their files removes the library rows first (#177). ---
+            //
+            // Three new tracks with a file each. While a trigger refuses the delete, nothing may be touched: rows and
+            // files stay. Once it is allowed, the rows go, then the files - and a file that cannot be deleted (here a
+            // non-empty directory standing where the file was, which remove() refuses on every platform) is counted,
+            // not reported as deleted.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                const auto model = ids.empty() ? std::optional<TrackInfo>{} : db.getTrackById(ids.begin()->second);
+                std::vector<TrackId> doomed;
+                std::vector<std::filesystem::path> files;
+                bool staged = model.has_value();
+                for (int i = 0; staged && i < 3; ++i)
+                {
+                    auto track = *model;
+                    track.trackId = -1;
+                    track.filename = std::format("selftest-177-{}.wav", i);
+                    track.tag_ids.clear();
+                    staged = db.saveTrackInfo(track).isOk() && track.trackId > 0;
+                    if (staged)
+                    {
+                        doomed.push_back(track.trackId);
+                        files.push_back(db.reconstructFullPath(track));
+                        std::ofstream out{files.back(), std::ios::binary | std::ios::trunc};
+                        out << "selftest";
+                        staged = out.good();
+                    }
+                }
+                const auto filesPresent = [&files]
+                {
+                    return std::ranges::count_if(files,
+                        [](const std::filesystem::path &file)
+                        {
+                            std::error_code ec;
+                            return std::filesystem::exists(file, ec);
+                        });
+                };
+                SqliteDatabase side;
+                const auto rowsLeft = [&side]
+                {
+                    SqliteStatement count{side, "SELECT COUNT(*) FROM Tracks WHERE filename LIKE 'selftest-177-%';"};
+                    return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                };
+                const bool armed = staged && side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                   side.execute("CREATE TRIGGER selftest_refuse_track_delete BEFORE DELETE ON Tracks WHEN OLD.filename LIKE "
+                                                "'selftest-177-%' BEGIN SELECT RAISE(ABORT, 'selftest refuses the delete'); END;");
+                report.check(armed && filesPresent() == 3 && rowsLeft() == 3, "#177: three tracks with files were added, and their deletion could be refused");
+                if (armed)
+                {
+                    INavigationNode *library = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    size_t notDeleted = 99;
+                    const bool refused = !library->deleteTracksFromLibrary(doomed, true, notDeleted);
+                    report.check(refused && notDeleted == 0 && filesPresent() == 3 && rowsLeft() == 3,
+                        std::format("#177: when the library refuses the delete, no file is touched (failed: {}, files left: {} of 3, rows left: {}, not "
+                                    "deleted: {})",
+                            refused,
+                            filesPresent(),
+                            rowsLeft(),
+                            notDeleted));
+
+                    std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_refuse_track_delete;");
+                    // The second file becomes a directory with something in it.
+                    std::error_code ec;
+                    std::filesystem::remove(files[1], ec);
+                    std::filesystem::create_directory(files[1], ec);
+                    {
+                        std::ofstream inside{files[1] / "keeps-it-non-empty.txt", std::ios::trunc};
+                        inside << "selftest";
+                    }
+                    // A fourth track whose file is a symbolic link to something that is not there, as a link into a
+                    // volume that is offline would be. Its row goes; the link is not a file to delete and stays.
+                    // Creating a link needs a privilege on Windows that not every account has.
+                    auto linked = *model;
+                    linked.trackId = -1;
+                    linked.filename = "selftest-177-link.wav";
+                    linked.tag_ids.clear();
+                    std::filesystem::path link;
+                    bool linkMade = false;
+                    if (db.saveTrackInfo(linked).isOk() && linked.trackId > 0)
+                    {
+                        doomed.push_back(linked.trackId);
+                        link = db.reconstructFullPath(linked);
+                        files.push_back(link);
+                        std::filesystem::create_symlink(link.parent_path() / "selftest-177-target-that-is-away.wav", link, ec);
+                        linkMade = !ec;
+                    }
+                    const auto isLink = [&link]
+                    {
+                        std::error_code linkEc;
+                        return std::filesystem::is_symlink(std::filesystem::symlink_status(link, linkEc));
+                    };
+                    const bool linkBefore = linkMade && isLink();
+
+                    notDeleted = 99;
+                    const bool deleted = library->deleteTracksFromLibrary(doomed, true, notDeleted);
+                    if (linkMade)
+                    {
+                        report.check(linkBefore && deleted && rowsLeft() == 0 && isLink(),
+                            std::format("#177: a track whose file is a link to a missing target loses its row and keeps the link (link before: {}, "
+                                        "rows left: {}, link after: {})",
+                                linkBefore,
+                                rowsLeft(),
+                                isLink()));
+                    }
+                    else
+                    {
+                        report.check(
+                            true, std::format("#177: no symbolic link could be created here ({}), so the dangling-link case was not run", ec.message()));
+                    }
+                    const bool firstGone = !std::filesystem::exists(files[0], ec);
+                    const bool secondStays = std::filesystem::exists(files[1], ec);
+                    const bool thirdGone = !std::filesystem::exists(files[2], ec);
+                    report.check(deleted && rowsLeft() == 0 && notDeleted == 1 && firstGone && secondStays && thirdGone,
+                        std::format("#177: once it is allowed the rows go, then the files, and the one that cannot be deleted is counted (deleted: {}, "
+                                    "rows left: {}, not deleted: {}, files gone: {}/{}, undeletable one still there: {})",
+                            deleted,
+                            rowsLeft(),
+                            notDeleted,
+                            firstGone,
+                            thirdGone,
+                            secondStays));
+                    library->release(REFCOUNT_DEBUG_ARGS);
+                    std::filesystem::remove_all(files[1], ec);
+                }
+                std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_refuse_track_delete;");
+                std::ignore = side.execute("DELETE FROM Tracks WHERE filename LIKE 'selftest-177-%';");
+                for (const auto &file : files)
+                {
+                    std::error_code ec;
+                    std::filesystem::remove_all(file, ec);
+                }
+            }
+
             // --- 8a2. Tags compare without case, as Tags.name does; text binds and reads back whole (#133). ---
             //
             // The tag cache was keyed by the exact name while the column is COLLATE NOCASE: asking for "rock" after "Rock"

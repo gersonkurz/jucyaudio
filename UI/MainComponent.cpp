@@ -2639,7 +2639,8 @@ namespace jucyaudio
                             stopMixPlayback();
 
                             // Call the node's deletion method
-                            const bool success = node->deleteTracksFromLibrary(trackIds, deleteFiles);
+                            size_t filesNotDeleted = 0;
+                            const bool success = node->deleteTracksFromLibrary(trackIds, deleteFiles, filesNotDeleted);
 
                             if (success)
                             {
@@ -2651,10 +2652,22 @@ namespace jucyaudio
                                 // updated the status line, but from the totals held from before (#94).
                                 updateTrackCountStatus();
 
-                                // Show success message
-                                const std::string fileInfo = deleteFiles ? " and files" : "";
-                                m_statusPanel.getStatusBar().postMessage(
-                                    std::format("Deleted {} track(s) from library{}", trackIds.size(), fileInfo), false);
+                                // The tracks are gone from the library either way; files that are still on disk are
+                                // said so, as an error, rather than reported as deleted (#177).
+                                if (filesNotDeleted > 0)
+                                {
+                                    m_statusPanel.getStatusBar().postMessage(
+                                        std::format("Deleted {} track(s) from library. {} file(s) could not be deleted - see the log.",
+                                            trackIds.size(),
+                                            filesNotDeleted),
+                                        true);
+                                }
+                                else
+                                {
+                                    const std::string fileInfo = deleteFiles ? " and files" : "";
+                                    m_statusPanel.getStatusBar().postMessage(
+                                        std::format("Deleted {} track(s) from library{}", trackIds.size(), fileInfo), false);
+                                }
                             }
                             else
                             {
