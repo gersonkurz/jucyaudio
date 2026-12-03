@@ -73,13 +73,18 @@ namespace jucyaudio::database::background_tasks
         int waveformsCachedCount = 0;
         const int totalToProcess = static_cast<int>(tracksToProcess.size());
 
+        const auto reportCancelled = [&]
+        {
+            spdlog::info("EnergyAnalysisTask: Cancelled by user after {} tracks", m_tracksAnalyzedCount);
+            m_wasSuccessful = false;
+            completionCb(false, "Analysis cancelled");
+        };
+
         for (size_t i = 0; i < tracksToProcess.size(); ++i)
         {
             if (shouldCancel.load())
             {
-                spdlog::info("EnergyAnalysisTask: Cancelled by user after {} tracks", m_tracksAnalyzedCount);
-                m_wasSuccessful = false;
-                completionCb(false, "Analysis cancelled");
+                reportCancelled();
                 return;
             }
 
@@ -89,10 +94,18 @@ namespace jucyaudio::database::background_tasks
 
             progressCb(progressPercent, "Processing: " + trackInfo.filename);
 
-            // Decode once, then compute energy + waveform in parallel branches.
+            // One pass over the file gives both the energy and the waveform.
             const auto filepath = trackInfo.reconstructFullPath();
             std::vector<unsigned char> waveformBlob;
-            auto result = EnergyAnalyzer::analyzeFile(filepath, item.needsWaveform ? &waveformBlob : nullptr);
+            auto result = EnergyAnalyzer::analyzeFile(filepath, item.needsWaveform ? &waveformBlob : nullptr, &shouldCancel);
+
+            // A cancel during this track: the analyzer stopped part-way, so what it returned is not a
+            // failed analysis and nothing of it is stored.
+            if (shouldCancel.load())
+            {
+                reportCancelled();
+                return;
+            }
 
             if (item.needsEnergy)
             {

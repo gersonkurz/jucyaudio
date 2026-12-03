@@ -28,6 +28,7 @@
 #include <Audio/MixRecoveryM3U.h>
 #include <Config/toml_backend.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
+#include <Database/BackgroundTasks/EnergyAnalysisTask.h>
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/BackgroundTasks/MissingFileCheckTask.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
@@ -2698,17 +2699,32 @@ namespace jucyaudio
             struct SlowReadState
             {
                 juce::int64 lengthInSamples{0};
+                double sampleRate{44100.0};
+                unsigned int numChannels{1};
+                /// Samples from this position on are reported as read and not written, the way a reader
+                /// does that reaches the end of the audio before the length it advertised. -1 for none.
+                juce::int64 writesStopAt{-1};
+                /// Slept in every read call; 0 for a reader that is only long, not slow.
+                int sleepMs{1};
+                /// The sample value of each second of the file, full scale being the int range; the last
+                /// one goes on to the end. Empty for silence.
+                std::vector<int> levelPerSecond;
+                std::atomic<int> largestRead{0};
                 std::atomic<bool> *cancelOnFirstRead{nullptr};
                 std::atomic<bool> *cancelWhenDestroyed{nullptr};
                 std::atomic<juce::int64> furthestSampleRead{0};
                 std::atomic<int> readersDestroyed{0};
             };
 
-            /// @brief A format that reads any file as silence of a chosen length, a millisecond per read call.
+            /// @brief A format that reads any file as a signal of a chosen length, by default silence at a
+            ///        millisecond per read call.
             ///
             /// For the waveform task: a decode that takes long enough to be interrupted, and that can set the
             /// task's cancel flag at a known point - on its first read, which is inside the decode, or when
             /// its reader is destroyed, which is after the task has stored the waveform.
+            ///
+            /// For the energy analyzer, which takes a reader: a signal whose level per second is known, a file
+            /// longer than could be held in memory, and a record of how much was asked for at a time.
             class SlowReadFormat final : public juce::AudioFormat
             {
             public:
@@ -2755,10 +2771,10 @@ namespace jucyaudio
                         : juce::AudioFormatReader{sourceStream, "Slow read"},
                           m_state{state}
                     {
-                        sampleRate = 44100;
+                        sampleRate = state.sampleRate;
                         bitsPerSample = 16;
                         lengthInSamples = state.lengthInSamples;
-                        numChannels = 1;
+                        numChannels = state.numChannels;
                     }
 
                     ~Reader() override
@@ -2777,11 +2793,22 @@ namespace jucyaudio
                         {
                             *m_state.cancelOnFirstRead = true;
                         }
+                        const auto &levels = m_state.levelPerSecond;
                         for (int channel = 0; channel < numDestChannels; ++channel)
                         {
-                            if (destChannels[channel] != nullptr)
+                            if (destChannels[channel] == nullptr)
                             {
-                                std::fill_n(destChannels[channel] + startOffsetInDestBuffer, numSamples, 0);
+                                continue;
+                            }
+                            int *dest = destChannels[channel] + startOffsetInDestBuffer;
+                            for (int i = 0; i < numSamples; ++i)
+                            {
+                                if (m_state.writesStopAt >= 0 && startSampleInFile + i >= m_state.writesStopAt)
+                                {
+                                    break;
+                                }
+                                const auto second = static_cast<size_t>((startSampleInFile + i) / 44100);
+                                dest[i] = levels.empty() ? 0 : levels[std::min(second, levels.size() - 1)];
                             }
                         }
                         const auto end = startSampleInFile + numSamples;
@@ -2789,7 +2816,14 @@ namespace jucyaudio
                         {
                             m_state.furthestSampleRead = end;
                         }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        if (numSamples > m_state.largestRead.load())
+                        {
+                            m_state.largestRead = numSamples;
+                        }
+                        if (m_state.sleepMs > 0)
+                        {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(m_state.sleepMs));
+                        }
                         return true;
                     }
 
@@ -3460,6 +3494,289 @@ namespace jucyaudio
                                 counts.first));
                         report.check(theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk() && !stored138.empty(),
                             "#138: and that waveform is in the cache");
+                    }
+                }
+            }
+
+            // --- 5c. Energy analysis decodes a file a block at a time (#137) ---
+            //
+            // It used to read the whole file into one buffer - about 120 MB for five minutes of stereo -
+            // refused anything over 200 million samples for that reason, started two threads per track to
+            // walk the buffer, and looked at the cancel flag only between tracks.
+            {
+                using background_tasks::EnergyAnalysisTask;
+                using background_tasks::EnergyAnalyzer;
+
+                const auto readerFor = [](SlowReadState &state)
+                {
+                    SlowReadFormat format{state};
+                    return std::unique_ptr<juce::AudioFormatReader>{format.createReaderFor(nullptr, true)};
+                };
+
+                // Three and a half seconds of stereo at a quarter, a half, full and a half of the loudest
+                // second. The seconds do not fall on block boundaries, and the last window is a short one.
+                {
+                    SlowReadState state;
+                    state.lengthInSamples = 44100 * 3 + 22050;
+                    state.numChannels = 2;
+                    state.sleepMs = 0;
+                    state.levelPerSecond = {0x10000000, 0x20000000, 0x40000000, 0x20000000};
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob;
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+
+                    const std::vector<float> expected{0.25f, 0.5f, 1.0f, 0.5f};
+                    bool contourMatches = result.energyContour.size() == expected.size();
+                    std::string contourText;
+                    for (size_t i = 0; i < result.energyContour.size(); ++i)
+                    {
+                        contourMatches = contourMatches && i < expected.size() && std::abs(result.energyContour[i] - expected[i]) < 1e-4f;
+                        contourText += std::format("{}{:.4f}", i == 0 ? "" : " ", result.energyContour[i]);
+                    }
+                    report.check(result.isValid && contourMatches,
+                        std::format("#137: the energy of each second is found across block boundaries, relative to the loudest (valid {}, contour {})",
+                            result.isValid,
+                            contourText));
+                    report.check(state.largestRead.load() > 0 && state.largestRead.load() <= 32768 && state.furthestSampleRead.load() == state.lengthInSamples,
+                        std::format("#137: and the file is asked for in blocks, to its end (largest request {} samples, read up to {} of {})",
+                            state.largestRead.load(),
+                            state.furthestSampleRead.load(),
+                            state.lengthInSamples));
+
+                    juce::AudioFormatManager noFormats;
+                    juce::AudioThumbnailCache noCache{1};
+                    juce::AudioThumbnail readBack{512, noFormats, noCache};
+                    juce::MemoryInputStream blobStream{blob.data(), blob.size(), false};
+                    const bool loaded = !blob.empty() && readBack.loadFrom(blobStream);
+                    const auto peak = loaded ? readBack.getApproximatePeak() : -1.0f;
+                    report.check(loaded && readBack.getNumChannels() == 2 && std::abs(readBack.getTotalLength() - 3.5) < 0.02 && std::abs(peak - 0.5f) < 0.02f,
+                        std::format("#137: and the waveform built in the same pass reads back ({} bytes, {} channels, {:.2f} s, peak {:.3f})",
+                            blob.size(),
+                            loaded ? readBack.getNumChannels() : 0,
+                            loaded ? readBack.getTotalLength() : 0.0,
+                            peak));
+                }
+
+                // Longer than the old limit of 200 million samples, which is 75 minutes at 44.1 kHz. With
+                // its waveform: 392579 points of two bytes.
+                {
+                    SlowReadState state;
+                    state.lengthInSamples = 201'000'000;
+                    state.sleepMs = 0;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob;
+                    const auto started = std::chrono::steady_clock::now();
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+                    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                    report.check(result.isValid && result.energyContour.size() == 4558 && state.largestRead.load() <= 32768 && blob.size() > 785'000 &&
+                                     blob.size() < 786'000,
+                        std::format("#137: a file of 201 million samples is analyzed, in blocks, with its waveform (valid {}, {} seconds of contour, largest "
+                                    "request {} samples, {} waveform bytes)",
+                            result.isValid,
+                            result.energyContour.size(),
+                            state.largestRead.load(),
+                            blob.size()));
+                    report.note(std::format("#137: that took {} ms", took));
+                }
+
+                // A reader that reaches the end of the audio early and says nothing: its second block is
+                // reported as read, and only the first 1000 samples of it are written. The level is the
+                // same throughout, so anything found after that point is the first block's samples, left
+                // in a buffer that was used again.
+                {
+                    SlowReadState state;
+                    state.lengthInSamples = 2 * 32768;
+                    state.sleepMs = 0;
+                    state.levelPerSecond = {0x40000000};
+                    state.writesStopAt = 32768 + 1000;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob;
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+
+                    juce::AudioFormatManager noFormats;
+                    juce::AudioThumbnailCache noCache{1};
+                    juce::AudioThumbnail readBack{512, noFormats, noCache};
+                    juce::MemoryInputStream blobStream{blob.data(), blob.size(), false};
+                    float tailLow{-1.0f};
+                    float tailHigh{1.0f};
+                    float headLow{0.0f};
+                    float headHigh{0.0f};
+                    if (!blob.empty() && readBack.loadFrom(blobStream))
+                    {
+                        // Samples 35840 to 65536 are past the written part; 0 to 32768 are the first block.
+                        readBack.getApproximateMinMax(35840.0 / 44100.0, 65536.0 / 44100.0, 0, tailLow, tailHigh);
+                        readBack.getApproximateMinMax(0.0, 32768.0 / 44100.0, 0, headLow, headHigh);
+                    }
+                    // The second window is samples 44100 to 65536, all of them past the written part.
+                    report.check(result.isValid && result.energyContour.size() == 2 && result.energyContour[0] == 1.0f && result.energyContour[1] == 0.0f,
+                        std::format("#137: what a reader reports as read and did not write counts as silence in the energy (valid {}, contour {} {})",
+                            result.isValid,
+                            result.energyContour.size() > 0 ? result.energyContour[0] : -1.0f,
+                            result.energyContour.size() > 1 ? result.energyContour[1] : -1.0f));
+                    // The waveform keeps eight bits a point, so silence reads back to within a step of zero.
+                    report.check(std::abs(tailLow) < 0.02f && std::abs(tailHigh) < 0.02f && headHigh > 0.4f,
+                        std::format(
+                            "#137: and in the waveform (written part peaks at {:.3f}, the rest lies between {:.3f} and {:.3f})", headHigh, tailLow, tailHigh));
+                }
+
+                // Headers that claim more than is analyzed. Each must be refused before anything is sized
+                // from it, which shows as no read at all. The reader raises the cancel flag on its first
+                // read, so an analyzer that did start on one of these stops after a block.
+                {
+                    struct Claim
+                    {
+                        const char *what;
+                        juce::int64 lengthInSamples;
+                        double sampleRate;
+                        unsigned int numChannels;
+                        bool withWaveform;
+                    };
+                    const Claim claims[]{
+                        {"a length of 2^62 samples", juce::int64{1} << 62, 44100.0, 1, true},
+                        {"eight hours and a second", juce::int64{44100} * (8 * 3600 + 1), 44100.0, 1, false},
+                        {"65535 channels", 44100, 44100.0, 65535, true},
+                        {"a sample rate of 4294967295 Hz", 44100, 4294967295.0, 2, true},
+                        {"a sample rate of 0 Hz", 44100, 0.0, 2, true},
+                        {"a sample rate that is not a number", 44100, std::numeric_limits<double>::quiet_NaN(), 2, true},
+                        {"a waveform of 67 MB (46 minutes, 16 channels at 400 kHz)", juce::int64{1'100'000'000}, 400'000.0, 16, true},
+                    };
+                    for (const auto &claim : claims)
+                    {
+                        std::atomic<bool> cancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = claim.lengthInSamples;
+                        state.sampleRate = claim.sampleRate;
+                        state.numChannels = claim.numChannels;
+                        state.sleepMs = 0;
+                        state.cancelOnFirstRead = &cancel;
+                        auto reader = readerFor(state);
+                        std::vector<unsigned char> blob{0xFF};
+                        const auto result = EnergyAnalyzer::analyzeReader(*reader, claim.withWaveform ? &blob : nullptr, &cancel);
+                        report.check(!result.isValid && state.furthestSampleRead.load() == 0 && (!claim.withWaveform || blob.empty()),
+                            std::format("#137: a file that claims {} is refused before it is read (valid {}, read up to sample {})",
+                                claim.what,
+                                result.isValid,
+                                state.furthestSampleRead.load()));
+                    }
+                }
+
+                // A file of one block, cancelled during its only read: there is no next block to stop at.
+                {
+                    std::atomic<bool> cancel{false};
+                    SlowReadState state;
+                    state.lengthInSamples = 1000;
+                    state.sleepMs = 0;
+                    state.cancelOnFirstRead = &cancel;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob, &cancel);
+                    report.check(!result.isValid && blob.empty() && state.furthestSampleRead.load() == 1000,
+                        std::format("#137: a cancel during the last block gives no result either (valid {}, {} waveform bytes, read up to {} of {})",
+                            result.isValid,
+                            blob.size(),
+                            state.furthestSampleRead.load(),
+                            state.lengthInSamples));
+                }
+
+                // A file that cannot be opened leaves nothing in the waveform it was handed.
+                {
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeFile(albumPath / "not-here-137.wav", &blob);
+                    report.check(!result.isValid && blob.empty(),
+                        std::format("#137: a file that is not there gives no analysis and an empty waveform (valid {}, {} waveform bytes)",
+                            result.isValid,
+                            blob.size()));
+                }
+
+                // Cancelled by the reader's first read. The flag is looked at before every block, so the
+                // first block is the only one.
+                {
+                    std::atomic<bool> cancel{false};
+                    SlowReadState state;
+                    state.lengthInSamples = 100 * 32768;
+                    state.sleepMs = 0;
+                    state.cancelOnFirstRead = &cancel;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob, &cancel);
+                    report.check(!result.isValid && blob.empty() && state.furthestSampleRead.load() == 32768,
+                        std::format("#137: a cancel during a file stops the analysis at the next block (valid {}, {} waveform bytes, read up to {} of {})",
+                            result.isValid,
+                            blob.size(),
+                            state.furthestSampleRead.load(),
+                            state.lengthInSamples));
+                }
+
+                // A reader that opens and then cannot decode.
+                {
+                    FailingReadFormat failing;
+                    std::unique_ptr<juce::AudioFormatReader> reader{failing.createReaderFor(nullptr, true)};
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+                    report.check(!result.isValid && blob.empty(),
+                        std::format(
+                            "#137: a file that fails to decode gives no analysis and no waveform (valid {}, {} waveform bytes)", result.isValid, blob.size()));
+                }
+
+                // The task, on a track of the scratch library that has a waveform (from the #138 block)
+                // and no energy data yet.
+                const auto trackName = std::prev(originalIds.end())->first;
+                const auto energyTrack = [&]
+                {
+                    return tracksUnder(db, rootFolderId)[trackName];
+                };
+                const bool taskFixture = energyTrack().trackId > 0 && !EnergyAnalyzer::hasValidCachedData(energyTrack());
+                report.check(taskFixture, "#137: a track with a file and no energy data");
+                if (taskFixture)
+                {
+                    const auto runTask = [&](bool cancelAtFirstReport, bool &saidSuccess, std::string &message)
+                    {
+                        std::atomic<bool> cancel{false};
+                        auto *task = new EnergyAnalysisTask{{energyTrack()}};
+                        task->run(
+                            [&cancel, cancelAtFirstReport](int, const std::string &)
+                            {
+                                if (cancelAtFirstReport)
+                                {
+                                    cancel = true;
+                                }
+                            },
+                            [&saidSuccess, &message](bool success, const std::string &text)
+                            {
+                                saidSuccess = success;
+                                message = text;
+                            },
+                            cancel);
+                        const auto analyzed = task->getTracksAnalyzedCount();
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        return analyzed;
+                    };
+
+                    // Cancelled from the progress report the task raises before it starts on the file,
+                    // which is after its own between-tracks check. It used to analyze and store the track,
+                    // and with one track in the list report success.
+                    {
+                        bool saidSuccess{true};
+                        std::string message;
+                        const auto analyzed = runTask(true, saidSuccess, message);
+                        report.check(!saidSuccess && message == "Analysis cancelled" && analyzed == 0 && !EnergyAnalyzer::hasValidCachedData(energyTrack()),
+                            std::format("#137: a cancel while the task is on a track ends it without storing that track (success {}, \"{}\", {} analyzed, "
+                                        "energy data stored: {})",
+                                saidSuccess,
+                                message,
+                                analyzed,
+                                EnergyAnalyzer::hasValidCachedData(energyTrack())));
+                    }
+                    {
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto analyzed = runTask(false, saidSuccess, message);
+                        report.check(saidSuccess && analyzed == 1 && EnergyAnalyzer::hasValidCachedData(energyTrack()),
+                            std::format("#137: left alone, the task analyzes and stores it (success {}, \"{}\", {} analyzed, energy data stored: {})",
+                                saidSuccess,
+                                message,
+                                analyzed,
+                                EnergyAnalyzer::hasValidCachedData(energyTrack())));
                     }
                 }
             }
