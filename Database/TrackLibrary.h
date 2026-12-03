@@ -217,7 +217,12 @@ namespace jucyaudio
             }
 
             // Shared folder filter state for navigation tree graying-out
-            void setFolderFilter(const std::vector<std::string> &searchTerms);
+            /// The search the Folders view is filtered by, and the folders that hold a match for it (ancestors
+            /// included), which the navigation tree reads to show the others subdued. The set comes from the
+            /// node that was just given these terms (INavigationNode::getFoldersMatchingSearch): it has already
+            /// run the search, and running it here again cost as much again - 65 to 500 ms for a common word
+            /// on a library of 1.5 million tracks (#148). Ignored when searchTerms is empty.
+            void setFolderFilter(const std::vector<std::string> &searchTerms, std::unordered_set<FolderId> foldersMatchingSearch);
             const std::unordered_set<FolderId>& getVisibleFolderIds() const { return m_visibleFolderIds; }
             bool hasFolderFilter() const { return !m_currentSearchTerms.empty(); }
 

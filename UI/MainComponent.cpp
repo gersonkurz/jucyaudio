@@ -1795,15 +1795,13 @@ namespace jucyaudio
                         m_dataViewComponent.refreshView(); // Tell DataView data has changed due to filter
                         updateTrackCountStatus();
 
-                        // Check if we're in the Folders view by checking the node type
-                        const bool isInFoldersView =
-                            dynamic_cast<database::VirtualFoldersOverview*>(m_currentNode) != nullptr ||
-                            dynamic_cast<database::VirtualFolderNode*>(m_currentNode) != nullptr;
-
-                        if (isInFoldersView)
+                        // The nodes of the Folders view keep the set of folders that hold a match; no other node
+                        // does. setSearchTerms() above has just computed it, so it is handed on and not asked for
+                        // a second time (#148).
+                        if (const auto *foldersMatchingSearch = m_currentNode->getFoldersMatchingSearch())
                         {
                             // Update the shared folder filter state in TrackLibrary
-                            theTrackLibrary.setFolderFilter(searchTerms);
+                            theTrackLibrary.setFolderFilter(searchTerms, *foldersMatchingSearch);
 
                             // Trigger navigation panel repaint so all folder nodes pick up the new state
                             m_navigationPanel.getTreeView().repaint();

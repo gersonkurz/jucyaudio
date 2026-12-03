@@ -7143,6 +7143,51 @@ namespace jucyaudio
                         foldersBefore.size(),
                         foldersAfter.size()));
 
+                // #148: a filter change in the Folders view ran that search twice, once in the node and once in
+                // TrackLibrary::setFolderFilter. The node now hands its answer on, and setFolderFilter keeps what
+                // it is given.
+                {
+                    INavigationNode *overview = new VirtualFoldersOverview{nullptr};
+                    EnsureNodeIsReleased releaseOverview{overview};
+                    INavigationNode *libraryNodeForFilter = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    EnsureNodeIsReleased releaseLibraryNodeForFilter{libraryNodeForFilter};
+                    const auto rootInfoForFilter = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId);
+                    INavigationNode *folderNode = rootInfoForFilter ? new VirtualFolderNode{nullptr, *rootInfoForFilter} : nullptr;
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+
+                    const auto setOf = [](INavigationNode *node, const std::vector<std::string> &terms) -> std::optional<std::unordered_set<FolderId>>
+                    {
+                        if (node == nullptr || !node->setSearchTerms(terms) || node->getFoldersMatchingSearch() == nullptr)
+                        {
+                            return std::nullopt;
+                        }
+                        return *node->getFoldersMatchingSearch();
+                    };
+                    const auto overviewSet = setOf(overview, {"selftest"});
+                    const auto folderSet = setOf(folderNode, {"selftest"});
+                    const auto overviewCleared = setOf(overview, {});
+                    report.check(overviewSet == foldersBefore && folderSet == foldersBefore && overviewCleared && overviewCleared->empty() &&
+                                     libraryNodeForFilter->getFoldersMatchingSearch() == nullptr,
+                        std::format("#148: both Folders-view nodes offer the folders their search found, and a library node offers none (overview {}, "
+                                    "folder node {}, search {}, after clearing {})",
+                            overviewSet ? static_cast<int64_t>(overviewSet->size()) : -1,
+                            folderSet ? static_cast<int64_t>(folderSet->size()) : -1,
+                            foldersBefore.size(),
+                            overviewCleared ? static_cast<int64_t>(overviewCleared->size()) : -1));
+
+                    // A set the search would not return, to tell "kept" from "searched again".
+                    const std::unordered_set<FolderId> given{FolderId{987654321}};
+                    theTrackLibrary.setFolderFilter({"selftest"}, given);
+                    const bool kept = theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds() == given;
+                    theTrackLibrary.setFolderFilter({}, given);
+                    const bool cleared = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
+                    report.check(kept && cleared,
+                        std::format("#148: the shared folder filter keeps the set it is given and does not search again; without terms it is empty "
+                                    "(kept: {}, cleared: {})",
+                            kept,
+                            cleared));
+                }
+
                 // #117: a folder-scoped query whose folder table cannot be written is refused. It was built
                 // without the folder condition and returned tracks from every folder. query_only makes the temp
                 // table write fail while a plain SELECT still works.

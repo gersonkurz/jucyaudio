@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <Database/Includes/Constants.h>
@@ -233,6 +234,13 @@ namespace jucyaudio
             virtual bool setSearchTerms(const std::vector<std::string> &searchTerms) = 0;
             virtual std::vector<std::string> getCurrentSearchTerms() const = 0;
 
+            /// @brief The folders that hold a track matching the node's search terms, their ancestors included,
+            /// as of the last setSearchTerms(). Null for a node that keeps no such set; the two nodes of the
+            /// Folders view do. Empty while no search is active.
+            virtual const std::unordered_set<FolderId> *getFoldersMatchingSearch() const
+            {
+                return nullptr;
+            }
 
             /// @brief Get the working set ID associated with this node. Will be 0 for all non-working-sets
             virtual WorkingSetId getWorkingSetId() const = 0;

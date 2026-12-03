@@ -333,14 +333,14 @@ namespace jucyaudio
             return m_builtinDatabase.loadWaveform(trackId, blob);
         }
 
-        void TrackLibrary::setFolderFilter(const std::vector<std::string> &searchTerms)
+        void TrackLibrary::setFolderFilter(const std::vector<std::string> &searchTerms, std::unordered_set<FolderId> foldersMatchingSearch)
         {
             m_currentSearchTerms = searchTerms;
             m_visibleFolderIds.clear();
 
             if (!searchTerms.empty())
             {
-                m_visibleFolderIds = m_builtinDatabase.getFoldersContainingMatchingTracks(searchTerms);
+                m_visibleFolderIds = std::move(foldersMatchingSearch);
                 spdlog::info("TrackLibrary: Folder filter set, {} visible folders", m_visibleFolderIds.size());
             }
             else

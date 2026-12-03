@@ -33,6 +33,10 @@ namespace jucyaudio
             // Override to handle filter changes
             bool setSearchTerms(const std::vector<std::string> &searchTerms) override;
             std::vector<std::string> getCurrentSearchTerms() const override;
+            const std::unordered_set<FolderId> *getFoldersMatchingSearch() const override
+            {
+                return &m_visibleFolderIds;
+            }
 
             /// A flush asks again which folders hold a match: a scan or an edit changes that under a search
             /// whose terms stay the same.
