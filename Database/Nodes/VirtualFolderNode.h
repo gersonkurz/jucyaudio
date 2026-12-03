@@ -40,6 +40,9 @@ namespace jucyaudio
         
         // Override to handle folders recursively
         TrackInfosForOperationResult getTrackInfosForOperation(const std::vector<RowIndex_t>& selectedRows) const override;
+        /// The tracks directly in this folder; the parent row and the child folder rows are counted as
+        /// not applicable, as they are when the rows are walked.
+        TrackInfosForOperationResult getAllTrackInfosForOperation() const override;
 
         // Override to handle filter changes
         bool setSearchTerms(const std::vector<std::string> &searchTerms) override;

@@ -6374,6 +6374,33 @@ namespace jucyaudio
                             describe(inFolder),
                             describe(expected),
                             folderRows));
+
+                    // #128: all tracks of a folder view are its track rows, and the rows above them are counted as
+                    // not applicable, as they were when the rows were walked.
+                    std::vector<TrackId> walkedTracks;
+                    int walkedOthers{0};
+                    for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(folderRows); ++row)
+                    {
+                        const TrackId id = walked->getTrackIdForRow(row);
+                        if (id >= 0)
+                        {
+                            walkedTracks.push_back(id);
+                        }
+                        else
+                        {
+                            ++walkedOthers;
+                        }
+                    }
+                    const auto allInFolder = folderNode->getAllTrackInfosForOperation();
+                    std::vector<TrackId> returned;
+                    std::ranges::transform(allInFolder.trackInfos, std::back_inserter(returned), &TrackInfo::trackId);
+                    report.check(!walkedTracks.empty() && walkedOthers > 0 && returned == walkedTracks && allInFolder.nonApplicableCount == walkedOthers,
+                        std::format("#128: all tracks of a folder view are its track rows, the folder rows are counted ({} tracks, {} not "
+                                    "applicable; walking the rows gives {} and {})",
+                            returned.size(),
+                            allInFolder.nonApplicableCount,
+                            walkedTracks.size(),
+                            walkedOthers));
                 }
                 else
                 {
@@ -6393,14 +6420,20 @@ namespace jucyaudio
                     const bool inMix = mixes.createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
                     std::optional<RowIndex_t> first;
                     std::optional<RowIndex_t> second;
+                    std::vector<TrackId> allInMix;
                     if (inMix)
                     {
                         INavigationNode *mixNode = new MixNode{nullptr, mixes.getMix(mix.mixId)};
                         EnsureNodeIsReleased releaseMixNode{mixNode};
                         first = mixNode->getRowForTrackId(mixTracks[0].trackId);
                         second = mixNode->getRowForTrackId(mixTracks[1].trackId);
+                        std::ranges::transform(mixNode->getAllTrackInfosForOperation().trackInfos, std::back_inserter(allInMix), &TrackInfo::trackId);
                         mixes.removeMix(mix.mixId);
                     }
+                    report.check(inMix && firstId != lastId && allInMix == std::vector<TrackId>{mixTracks[0].trackId, mixTracks[1].trackId},
+                        std::format("#128: all tracks of a mix view come in mix order, the higher track id first ({} tracks{})",
+                            allInMix.size(),
+                            allInMix.empty() ? std::string{} : std::format(", first {}", allInMix.front())));
                     report.check(inMix && firstId != lastId && first == RowIndex_t{0} && second == RowIndex_t{1},
                         std::format("#143: a mix view answers in mix order, the higher track id first as the mix has it (rows {} and {})",
                             describe(first),
@@ -15136,6 +15169,41 @@ namespace jucyaudio
                                 shownThere,
                                 moved));
                     }
+
+                    // #128: all tracks of a working set come in the order of its positions, with one statement for
+                    // the tracks and one for the tags of each 1,024 of them, and the page the node holds stays held.
+                    // Walking the rows took a track statement for each page, each skipping the rows before it, and
+                    // left the node on the last page.
+                    {
+                        const INavigationNode *asNode = node;
+                        const auto shown = displayed(wsId);
+                        const bool firstPageHeld = !shown.empty() && asNode->getTrackIdForRow(0) == shown.front();
+                        TrackInfosForOperationResult all;
+                        const auto statements =
+                            SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb)),
+                                [&]()
+                                {
+                                    all = asNode->getAllTrackInfosForOperation();
+                                });
+                        const auto statementsAfter =
+                            SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb)),
+                                [&]()
+                                {
+                                    std::ignore = asNode->getTrackIdForRow(0);
+                                });
+                        std::vector<TrackId> returned;
+                        std::ranges::transform(all.trackInfos, std::back_inserter(returned), &TrackInfo::trackId);
+                        const auto statementsAllowed = static_cast<int>(1 + (shown.size() + QUERY_PAGE_SIZE - 1) / QUERY_PAGE_SIZE);
+                        report.check(firstPageHeld && shown.size() > 2 * QUERY_PAGE_SIZE && returned == shown && all.nonApplicableCount == 0 &&
+                                         statements <= statementsAllowed && statementsAfter == 0,
+                            std::format("#128: all tracks of a working set view come in position order with at most {} statements, and the "
+                                        "first page stays loaded ({} of {} tracks, {} statement(s), {} more to show row 0 again)",
+                                statementsAllowed,
+                                returned.size(),
+                                shown.size(),
+                                statements,
+                                statementsAfter));
+                    }
                     node->release(REFCOUNT_DEBUG_ARGS);
                 }
             }
@@ -15160,6 +15228,23 @@ namespace jucyaudio
                 FolderInfo fixtureFolder{};
                 fixtureFolder.folderId = folderId;
                 fixtureFolder.name = "wsorder";
+
+                // #128: a tag on the tracks at both sides of each 1,024-track boundary of the library in track id
+                // order, which is where an unpaged read of the unsorted library view splits its tag reads, and on the
+                // first and the last track. Every view below has to return these tracks with the tag and no others.
+                const bool tagged =
+                    direct.execute("INSERT INTO Tags (tag_id, name) VALUES (128, 'selftest-128');") &&
+                    direct.execute("INSERT INTO TrackTags (track_id, tag_id) SELECT track_id, 128 FROM (SELECT track_id, ROW_NUMBER() OVER (ORDER BY "
+                                   "track_id) - 1 AS n, COUNT(*) OVER () AS total FROM Tracks) WHERE n IN (0, 1023, 1024, 1025, 2047, 2048) OR n = total - 1;");
+                std::set<TrackId> taggedIds;
+                {
+                    SqliteStatement readTagged{direct, "SELECT track_id FROM TrackTags WHERE tag_id = 128;"};
+                    while (tagged && readTagged.isValid() && readTagged.getNextResult())
+                    {
+                        taggedIds.insert(readTagged.getInt64(0));
+                    }
+                }
+                report.check(taggedIds.size() == 7, std::format("#128: seven tracks around the tag read boundaries carry a tag ({})", taggedIds.size()));
                 struct View final
                 {
                     std::string name;
@@ -15237,6 +15322,65 @@ namespace jucyaudio
                             answered,
                             wrong,
                             mostStatements));
+
+                    // #128: all tracks of the view, in the order its rows show them and with their tags, with one
+                    // statement for the tracks and one for the tags of each 1,024 of them (three more to fill the folder
+                    // scope), and the page the node holds for display still held afterwards. Walking the rows took a
+                    // track statement for each page, each skipping the rows before it, and left the node on the last page.
+                    std::vector<TrackId> walkedIds;
+                    for (RowIndex_t row = 0; shown && row < static_cast<RowIndex_t>(rows); ++row)
+                    {
+                        if (const TrackId id = reference->getTrackIdForRow(row); id >= 0)
+                        {
+                            walkedIds.push_back(id);
+                        }
+                    }
+                    const bool firstPageHeld = shown && !walkedIds.empty() && asked->getTrackIdForRow(0) == walkedIds.front();
+                    TrackInfosForOperationResult all;
+                    const auto allStatements = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            all = asked->getAllTrackInfosForOperation();
+                        });
+                    TrackId firstAgain{-1};
+                    const auto statementsAfter = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            firstAgain = asked->getTrackIdForRow(0);
+                        });
+                    std::vector<TrackId> returned;
+                    std::ranges::transform(all.trackInfos, std::back_inserter(returned), &TrackInfo::trackId);
+                    std::set<TrackId> expectedTagged;
+                    for (const auto id : walkedIds)
+                    {
+                        if (taggedIds.contains(id))
+                        {
+                            expectedTagged.insert(id);
+                        }
+                    }
+                    std::set<TrackId> returnedTagged;
+                    for (const auto &track : all.trackInfos)
+                    {
+                        if (std::ranges::find(track.tag_ids, TagId{128}) != track.tag_ids.end())
+                        {
+                            returnedTagged.insert(track.trackId);
+                        }
+                    }
+                    const auto allStatementsAllowed =
+                        static_cast<int>(1 + (walkedIds.size() + QUERY_PAGE_SIZE - 1) / QUERY_PAGE_SIZE + (view.folderView ? 3 : 0));
+                    report.check(firstPageHeld && walkedIds.size() > QUERY_PAGE_SIZE && returned == walkedIds && !expectedTagged.empty() &&
+                                     returnedTagged == expectedTagged && allStatements <= allStatementsAllowed && statementsAfter == 0 &&
+                                     firstAgain == walkedIds.front(),
+                        std::format("#128: {}: all tracks come in the order of the rows and with their tags, with at most {} statements, and "
+                                    "the first page stays loaded ({} of {} tracks, {} of {} tagged, {} statement(s), {} more to show row 0 again)",
+                            view.name,
+                            allStatementsAllowed,
+                            returned.size(),
+                            walkedIds.size(),
+                            returnedTagged.size(),
+                            expectedTagged.size(),
+                            allStatements,
+                            statementsAfter));
                 }
             }
 

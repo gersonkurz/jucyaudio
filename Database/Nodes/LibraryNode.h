@@ -32,6 +32,9 @@ namespace jucyaudio
             const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
             CellRenderInfo getCellRenderInfo(RowIndex_t rowIndex, ColumnIndex_t columnIndex) const override;
             std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const override;
+            /// One unpaged query for the tracks of this node's view, in its order. The page the node holds
+            /// for display is left as it is.
+            TrackInfosForOperationResult getAllTrackInfosForOperation() const override;
 
             /// @brief Where a track stands among the tracks of this node's query, counted from 0.
             ///

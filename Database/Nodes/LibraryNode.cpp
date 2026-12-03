@@ -502,6 +502,21 @@ namespace jucyaudio
             return trackIndexInQuery(trackId);
         }
 
+        TrackInfosForOperationResult LibraryNode::getAllTrackInfosForOperation() const
+        {
+            // The same statement a page is loaded with, without the LIMIT, so the tracks come in the
+            // order the view shows them. Walking the rows instead, as BaseNode does, loads the view page
+            // by page - each page a statement that skips every row before it - and leaves the node
+            // holding the last page instead of the one on screen (#128). The tags are still read a page
+            // of tracks at a time, by getTracks.
+            auto args = m_queryArgs;
+            args.usePaging = false;
+            args.offset = 0;
+            TrackInfosForOperationResult result;
+            result.trackInfos = theTrackLibrary.getTracks(args);
+            return result;
+        }
+
         std::optional<RowIndex_t> LibraryNode::trackIndexInQuery(TrackId trackId) const
         {
             if (trackId < 0)

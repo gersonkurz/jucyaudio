@@ -4631,54 +4631,58 @@ CREATE TABLE MixUndoHistory (
 
         DbResult SqliteTrackDatabase::readAllTagTracks(std::vector<TrackInfo> &tracks) const
         {
-            StringWriter sqlStatement;
-            sqlStatement.append("SELECT track_id, tag_id FROM TrackTags WHERE track_id IN (");
-            bool first = true;
-            std::unordered_map<TrackId, TrackInfo *> trackMap;
-            for (auto &track : tracks)
+            // A page of tracks at a time, so that the statement, which lists the track ids, and the
+            // lookup map are as large for an unpaged read of the whole library as they are for one page
+            // of a view. One statement for everything listed 1.5 million ids on the largest library this
+            // runs on (#128).
+            for (size_t begin = 0; begin < tracks.size(); begin += QUERY_PAGE_SIZE)
             {
-                if (track.trackId != -1) // Only include valid track IDs
+                const auto batch = std::span{tracks}.subspan(begin, std::min<size_t>(QUERY_PAGE_SIZE, tracks.size() - begin));
+                StringWriter sqlStatement;
+                sqlStatement.append("SELECT track_id, tag_id FROM TrackTags WHERE track_id IN (");
+                std::unordered_map<TrackId, TrackInfo *> trackMap;
+                for (auto &track : batch)
                 {
-                    if (first)
+                    if (track.trackId != -1) // Only include valid track IDs
                     {
-                        first = false; // First track, no comma
-                    }
-                    else
-                    {
-                        sqlStatement.append(", ");
-                    }
-                    sqlStatement.append(std::to_string(track.trackId));
-                    trackMap[track.trackId] = &track; 
-                }
-            }
-            sqlStatement.append(");");
-
-            SqliteStatement stmt{m_db, sqlStatement.asString()};
-            if (!stmt.isValid())
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "could not prepare the tag read: " + m_db.getLastError());
-            }
-
-            while (stmt.getNextResult())
-            {
-                if (!stmt.isNull(0))
-                {
-                    TrackId trackId = stmt.getInt64(0);
-                    const auto it = trackMap.find(trackId);
-                    if (it != trackMap.end())
-                    {
-                        TagId tagId = stmt.getInt64(1);
-                        it->second->tag_ids.emplace_back(tagId); // Add tag_id to the corresponding TrackInfo
+                        sqlStatement.append(trackMap.empty() ? "" : ", ");
+                        sqlStatement.append(std::to_string(track.trackId));
+                        trackMap[track.trackId] = &track;
                     }
                 }
-            }
+                sqlStatement.append(");");
+                if (trackMap.empty())
+                {
+                    continue;
+                }
 
-            // Same reason the caller checks its own read: this loop ends the same way on "no more
-            // rows" and on "the step failed", and a read that stopped partway leaves tracks holding
-            // some of their tags. Silently fewer tags is a wrong answer that looks like a right one.
-            if (stmt.hasError())
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "the tag read stopped early: " + m_db.getLastError());
+                SqliteStatement stmt{m_db, sqlStatement.asString()};
+                if (!stmt.isValid())
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "could not prepare the tag read: " + m_db.getLastError());
+                }
+
+                while (stmt.getNextResult())
+                {
+                    if (!stmt.isNull(0))
+                    {
+                        TrackId trackId = stmt.getInt64(0);
+                        const auto it = trackMap.find(trackId);
+                        if (it != trackMap.end())
+                        {
+                            TagId tagId = stmt.getInt64(1);
+                            it->second->tag_ids.emplace_back(tagId); // Add tag_id to the corresponding TrackInfo
+                        }
+                    }
+                }
+
+                // Same reason the caller checks its own read: this loop ends the same way on "no more
+                // rows" and on "the step failed", and a read that stopped partway leaves tracks holding
+                // some of their tags. Silently fewer tags is a wrong answer that looks like a right one.
+                if (stmt.hasError())
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "the tag read stopped early: " + m_db.getLastError());
+                }
             }
 
             return DbResult::success();

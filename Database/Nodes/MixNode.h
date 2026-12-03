@@ -36,6 +36,11 @@ namespace jucyaudio
             {
                 return BaseNode::getRowForTrackId(trackId);
             }
+            /// For the same reason: all of a mix's tracks are its rows, in mix order.
+            TrackInfosForOperationResult getAllTrackInfosForOperation() const override
+            {
+                return BaseNode::getAllTrackInfosForOperation();
+            }
             bool getNumberOfRows(int64_t &outCount) const override;
             bool getAggregateStats(AggregateStats &outStats) const override;
             void refreshCache(bool flushCache) const override;
