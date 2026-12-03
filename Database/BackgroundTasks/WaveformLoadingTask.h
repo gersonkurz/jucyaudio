@@ -119,13 +119,6 @@ namespace jucyaudio
                          CompletionCallback completionCb, 
                          std::atomic<bool>& shouldCancel) override;
 
-                /**
-                 * @brief Load a single waveform from file
-                 * 
-                 * @param request The waveform request to process
-                 * @param progressCb Progress callback for status updates
-                 * @return Empty on success, otherwise a human-readable failure reason
-                 */
                 /// @brief A failure category paired with its human-readable explanation.
                 struct FailureDetail
                 {
@@ -133,20 +126,28 @@ namespace jucyaudio
                     std::string reason;
                 };
 
-                std::optional<FailureDetail> loadWaveformFromFile(const WaveformRequest& request,
-                                                                  ProgressCallback progressCb);
+                /**
+                 * @brief Load a single waveform from file
+                 *
+                 * @param request The waveform request to process
+                 * @param shouldCancel The task's cancel flag, read while the file decodes
+                 * @param cancelled Set when the load was given up because of shouldCancel. Nothing was
+                 *        stored then, and the return value is empty although nothing was loaded.
+                 * @return Empty on success, otherwise the failure
+                 */
+                std::optional<FailureDetail> loadWaveformFromFile(const WaveformRequest &request, const std::atomic<bool> &shouldCancel, bool &cancelled);
 
                 /**
                  * @brief Generate and cache a waveform
-                 * 
+                 *
                  * @param trackId Track ID for caching
                  * @param audioFile File to load
-                 * @param progressCb Progress callback for status updates
-                 * @return Empty on success, otherwise a human-readable failure reason
+                 * @param shouldCancel As for loadWaveformFromFile
+                 * @param cancelled As for loadWaveformFromFile
+                 * @return Empty on success, otherwise the failure
                  */
-                std::optional<FailureDetail> generateAndCacheWaveform(TrackId trackId,
-                                                                      const juce::File& audioFile,
-                                                                      ProgressCallback progressCb);
+                std::optional<FailureDetail> generateAndCacheWaveform(
+                    TrackId trackId, const juce::File &audioFile, const std::atomic<bool> &shouldCancel, bool &cancelled);
 
                 std::string buildFinalMessage(int needLoadingCount) const;
                 std::string buildFailureLabel(const FailedWaveform& failure) const;
@@ -159,9 +160,10 @@ namespace jucyaudio
                 int m_cachedCount{0};
                 std::vector<FailedWaveform> m_failedTracks;
                 
-                // Batch processing settings
-                static constexpr int BATCH_SIZE = 3;  // Process 3 waveforms at a time
-                static constexpr int LOAD_TIMEOUT_MS = 30000;  // 30 seconds per waveform
+                static constexpr int LOAD_TIMEOUT_MS = 30000; // 30 seconds per waveform
+                // How often the wait for the decoder looks at it and at the cancel flag. The decoder runs
+                // on the thumbnail cache's thread; this thread only waits.
+                static constexpr int POLL_INTERVAL_MS = 5;
             };
         } // namespace background_tasks
     } // namespace database

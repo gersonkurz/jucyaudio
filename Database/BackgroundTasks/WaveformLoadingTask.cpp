@@ -63,17 +63,20 @@ namespace jucyaudio
                 // Process each waveform request
                 int processed = 0;
                 int loadedCount = 0;  // Counter for waveforms actually being loaded (not cached)
+                const auto reportCancelled = [&]
+                {
+                    spdlog::info("[WaveformLoadingTask] Cancelled by user after processing {} waveforms", processed);
+                    completionCb(false, std::format("Cancelled. Loaded {} of {} waveforms", m_successCount, needLoadingCount));
+                };
                 for (const auto& request : m_requests)
                 {
                     // Check for cancellation
                     if (shouldCancel.load())
                     {
-                        spdlog::info("[WaveformLoadingTask] Cancelled by user after processing {} waveforms", processed);
-                        completionCb(false, std::format("Cancelled. Loaded {} of {} waveforms", 
-                                                       m_successCount, needLoadingCount));
+                        reportCancelled();
                         return;
                     }
-                    
+
                     // Skip if already cached
                     if (!request.needsLoading)
                     {
@@ -95,7 +98,16 @@ namespace jucyaudio
                     progressCb(progressPercent, statusMessage);
                     
                     // Load the waveform
-                    const auto failure = loadWaveformFromFile(request, progressCb);
+                    bool cancelled{false};
+                    const auto failure = loadWaveformFromFile(request, shouldCancel, cancelled);
+
+                    if (cancelled)
+                    {
+                        // Neither loaded nor failed: the track was not examined to the end, so it goes
+                        // into neither count.
+                        reportCancelled();
+                        return;
+                    }
 
                     if (!failure.has_value())
                     {
@@ -116,10 +128,19 @@ namespace jucyaudio
                     
                     processed++;
                 }
-                
+
+                // A cancel that arrived while the last track was being stored. The run must not report
+                // success then: the caller acts on the failure list of a successful run, and the user
+                // asked for the run to stop. What was stored stays stored and is counted.
+                if (shouldCancel.load())
+                {
+                    reportCancelled();
+                    return;
+                }
+
                 // Final status
                 const auto finalMessage = buildFinalMessage(needLoadingCount);
-                
+
                 spdlog::info("[WaveformLoadingTask] Completed: {}", finalMessage);
                 // The task itself succeeded: it examined every request. Individual failures are reported
                 // through getFailedTracks(), which the caller turns into a readable list. Reporting
@@ -127,40 +148,30 @@ namespace jucyaudio
                 completionCb(true, finalMessage);
             }
 
-            std::optional<WaveformLoadingTask::FailureDetail> WaveformLoadingTask::loadWaveformFromFile(const WaveformRequest& request,
-                                                                                                         ProgressCallback progressCb)
+            std::optional<WaveformLoadingTask::FailureDetail> WaveformLoadingTask::loadWaveformFromFile(
+                const WaveformRequest &request, const std::atomic<bool> &shouldCancel, bool &cancelled)
             {
-                (void) progressCb;
-
-                // Check if file exists
-                if (!std::filesystem::exists(request.filePath))
-                {
-                    spdlog::error("[WaveformLoadingTask] File not found: {}", request.filePath.string());
-                    return FailureDetail{FailureKind::FileMissing, "file not found"};
-                }
-                
+                // One existence check, the one whose answer the decoder below also gets: it opens the
+                // file through JUCE.
                 juce::File audioFile{ui::jucePathFromFs(request.filePath)};
                 if (!audioFile.existsAsFile())
                 {
-                    spdlog::error("[WaveformLoadingTask] JUCE File not found: {}", audioFile.getFullPathName().toStdString());
+                    spdlog::error("[WaveformLoadingTask] File not found: {}", audioFile.getFullPathName().toStdString());
                     return FailureDetail{FailureKind::FileMissing, "file not found"};
                 }
-                
+
                 // Try to generate and cache the waveform
-                return generateAndCacheWaveform(request.trackId, audioFile, progressCb);
+                return generateAndCacheWaveform(request.trackId, audioFile, shouldCancel, cancelled);
             }
 
-            std::optional<WaveformLoadingTask::FailureDetail> WaveformLoadingTask::generateAndCacheWaveform(TrackId trackId,
-                                                                                                             const juce::File& audioFile,
-                                                                                                             ProgressCallback progressCb)
+            std::optional<WaveformLoadingTask::FailureDetail> WaveformLoadingTask::generateAndCacheWaveform(
+                TrackId trackId, const juce::File &audioFile, const std::atomic<bool> &shouldCancel, bool &cancelled)
             {
-                (void) progressCb;
-
                 try
                 {
                     // Create a thumbnail for loading
                     juce::AudioThumbnail thumbnail{512, m_formatManager, m_thumbnailCache};
-                    
+
                     // The return value matters. JUCE hands back false when it could not establish a
                     // sample rate and length, and in that state isFullyLoaded() is immediately true -
                     // the test is numSamplesFinished >= totalSamples - samplesPerThumbSample, which
@@ -173,11 +184,25 @@ namespace jucyaudio
                         spdlog::error("[WaveformLoadingTask] Could not open track {} for reading", trackId);
                         return FailureDetail{FailureKind::SourceOpenFailed, "could not open the file for reading"};
                     }
-                    
-                    // Wait for loading to complete (with timeout)
+
+                    // Wait for loading to complete (with timeout). The cancel flag is read first on every
+                    // pass, so a cancel never waits for the file to finish decoding and never stores a
+                    // waveform the user did not wait for. Leaving here destroys the thumbnail, which takes
+                    // its decoding job off the cache's thread.
                     auto startTime = std::chrono::steady_clock::now();
-                    while (!thumbnail.isFullyLoaded())
+                    while (true)
                     {
+                        if (shouldCancel.load())
+                        {
+                            cancelled = true;
+                            return std::nullopt;
+                        }
+
+                        if (thumbnail.isFullyLoaded())
+                        {
+                            break;
+                        }
+
                         // Check timeout
                         auto elapsed = std::chrono::steady_clock::now() - startTime;
                         if (std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() > LOAD_TIMEOUT_MS)
@@ -185,15 +210,22 @@ namespace jucyaudio
                             spdlog::error("[WaveformLoadingTask] Timeout loading waveform for track {}", trackId);
                             return FailureDetail{FailureKind::Timeout, std::format("timed out after {} seconds", LOAD_TIMEOUT_MS / 1000)};
                         }
-                        
-                        // Small sleep to avoid busy waiting
-                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+                        std::this_thread::sleep_for(std::chrono::milliseconds(POLL_INTERVAL_MS));
                     }
-                    
+
+                    // Once more before the write: the flag can be set between the read above and the
+                    // decoder finishing, and then the loop ends without having seen it.
+                    if (shouldCancel.load())
+                    {
+                        cancelled = true;
+                        return std::nullopt;
+                    }
+
                     // Save to cache
                     juce::MemoryOutputStream stream;
                     thumbnail.saveTo(stream);
-                    
+
                     if (stream.getDataSize() > 0)
                     {
                         const auto* data = static_cast<const unsigned char*>(stream.getData());

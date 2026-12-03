@@ -32,6 +32,7 @@
 #include <Database/BackgroundTasks/MissingFileCheckTask.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
 #include <Database/BackgroundTasks/TransitionCalculator.h>
+#include <Database/BackgroundTasks/WaveformLoadingTask.h>
 #include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/AlbumInfo.h>
 #include <Database/Includes/IAlbumManager.h>
@@ -2693,6 +2694,111 @@ namespace jucyaudio
                 };
             };
 
+            /// @brief What a SlowReadFormat reader does and what it saw; shared with the test that owns it.
+            struct SlowReadState
+            {
+                juce::int64 lengthInSamples{0};
+                std::atomic<bool> *cancelOnFirstRead{nullptr};
+                std::atomic<bool> *cancelWhenDestroyed{nullptr};
+                std::atomic<juce::int64> furthestSampleRead{0};
+                std::atomic<int> readersDestroyed{0};
+            };
+
+            /// @brief A format that reads any file as silence of a chosen length, a millisecond per read call.
+            ///
+            /// For the waveform task: a decode that takes long enough to be interrupted, and that can set the
+            /// task's cancel flag at a known point - on its first read, which is inside the decode, or when
+            /// its reader is destroyed, which is after the task has stored the waveform.
+            class SlowReadFormat final : public juce::AudioFormat
+            {
+            public:
+                explicit SlowReadFormat(SlowReadState &state)
+                    : juce::AudioFormat{juce::StringRef{"Slow read"}, juce::StringRef{".slowread"}},
+                      m_state{state}
+                {
+                }
+
+                juce::Array<int> getPossibleSampleRates() override
+                {
+                    return {44100};
+                }
+
+                juce::Array<int> getPossibleBitDepths() override
+                {
+                    return {16};
+                }
+
+                bool canDoStereo() override
+                {
+                    return false;
+                }
+
+                bool canDoMono() override
+                {
+                    return true;
+                }
+
+                juce::AudioFormatReader *createReaderFor(juce::InputStream *sourceStream, [[maybe_unused]] bool deleteStreamIfOpeningFails) override
+                {
+                    return new Reader{sourceStream, m_state};
+                }
+
+                std::unique_ptr<juce::AudioFormatWriter> createWriterFor(std::unique_ptr<juce::OutputStream> &, const juce::AudioFormatWriterOptions &) override
+                {
+                    return nullptr;
+                }
+
+            private:
+                struct Reader final : juce::AudioFormatReader
+                {
+                    Reader(juce::InputStream *sourceStream, SlowReadState &state)
+                        : juce::AudioFormatReader{sourceStream, "Slow read"},
+                          m_state{state}
+                    {
+                        sampleRate = 44100;
+                        bitsPerSample = 16;
+                        lengthInSamples = state.lengthInSamples;
+                        numChannels = 1;
+                    }
+
+                    ~Reader() override
+                    {
+                        if (m_state.cancelWhenDestroyed != nullptr)
+                        {
+                            *m_state.cancelWhenDestroyed = true;
+                        }
+                        ++m_state.readersDestroyed;
+                    }
+
+                    bool readSamples(
+                        int *const *destChannels, int numDestChannels, int startOffsetInDestBuffer, juce::int64 startSampleInFile, int numSamples) override
+                    {
+                        if (m_state.cancelOnFirstRead != nullptr)
+                        {
+                            *m_state.cancelOnFirstRead = true;
+                        }
+                        for (int channel = 0; channel < numDestChannels; ++channel)
+                        {
+                            if (destChannels[channel] != nullptr)
+                            {
+                                std::fill_n(destChannels[channel] + startOffsetInDestBuffer, numSamples, 0);
+                            }
+                        }
+                        const auto end = startSampleInFile + numSamples;
+                        if (end > m_state.furthestSampleRead.load())
+                        {
+                            m_state.furthestSampleRead = end;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        return true;
+                    }
+
+                    SlowReadState &m_state;
+                };
+
+                SlowReadState &m_state;
+            };
+
             /// @brief Writes frames behind an ID3v2 header that declares less padding than is there.
             ///
             /// The header says its body is @p declaredPadding bytes. After those, @p extraPadding more
@@ -3195,6 +3301,167 @@ namespace jucyaudio
                 std::vector<unsigned char> goodBack;
                 report.check(theTrackLibrary.loadWaveform(victimId, goodBack).isOk() && goodBack == realOne,
                     "a waveform with samples still reads back unchanged");
+            }
+
+            // --- 5b. Cancelling the waveform task stops the track it is decoding (#138) ---
+            //
+            // The task looked at its cancel flag only between tracks. The wait for the decoder did not,
+            // so a cancel took effect after the current file had decoded and its waveform had been stored.
+            {
+                using background_tasks::WaveformLoadingTask;
+
+                juce::AudioFormatManager formats138;
+                formats138.registerBasicFormats();
+                juce::AudioThumbnailCache thumbnails138{16};
+
+                // Two tracks that have no cached waveform yet; the block above staged one for the first.
+                std::vector<WaveformLoadingTask::WaveformRequest> requests138;
+                for (auto it = std::next(originalIds.begin()); it != originalIds.end() && requests138.size() < 2; ++it)
+                {
+                    requests138.push_back({it->second, albumPath / pathFromString(it->first), true, it->first});
+                }
+                std::vector<unsigned char> stored138;
+                const bool fixture138 = requests138.size() == 2 && std::filesystem::exists(requests138[0].filePath) &&
+                                        std::filesystem::exists(requests138[1].filePath) &&
+                                        !theTrackLibrary.loadWaveform(requests138[0].trackId, stored138).isOk() &&
+                                        !theTrackLibrary.loadWaveform(requests138[1].trackId, stored138).isOk();
+                report.check(fixture138, "#138: two tracks with files and no cached waveform to load");
+
+                if (fixture138)
+                {
+                    // Cancelled from the first progress report. The task raises it after its between-tracks
+                    // check and before it starts on the file, so the only place left to notice is the wait.
+                    {
+                        std::atomic<bool> cancel{false};
+                        bool saidSuccess{true};
+                        std::string message;
+                        auto *task = new WaveformLoadingTask{requests138, formats138, thumbnails138};
+                        ILongRunningTask &asTask = *task;
+                        asTask.run(
+                            [&cancel](int, const std::string &)
+                            {
+                                cancel = true;
+                            },
+                            [&saidSuccess, &message](bool success, const std::string &text)
+                            {
+                                saidSuccess = success;
+                                message = text;
+                            },
+                            cancel);
+
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 0 of 2 waveforms",
+                            std::format("#138: a cancel during the first track ends the task there (success {}, \"{}\")", saidSuccess, message));
+                        report.check(task->getSuccessCount() == 0 && task->getFailedTracks().empty(),
+                            std::format("#138: and the track it interrupted is neither loaded nor failed ({} loaded, {} failed)",
+                                task->getSuccessCount(),
+                                task->getFailedTracks().size()));
+                        report.check(!theTrackLibrary.loadWaveform(requests138[0].trackId, stored138).isOk(), "#138: and no waveform was stored for it");
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                    }
+
+                    // The other half: left alone, the same task loads and stores both.
+                    {
+                        std::atomic<bool> noCancel{false};
+                        bool saidSuccess{false};
+                        auto *task = new WaveformLoadingTask{requests138, formats138, thumbnails138};
+                        ILongRunningTask &asTask = *task;
+                        asTask.run([](int, const std::string &) {},
+                            [&saidSuccess](bool success, const std::string &)
+                            {
+                                saidSuccess = success;
+                            },
+                            noCancel);
+
+                        report.check(saidSuccess && task->getSuccessCount() == 2 && task->getFailedTracks().empty(),
+                            std::format("#138: a task that is not cancelled loads both ({} loaded, {} failed)",
+                                task->getSuccessCount(),
+                                task->getFailedTracks().size()));
+                        report.check(theTrackLibrary.loadWaveform(requests138[0].trackId, stored138).isOk() && !stored138.empty() &&
+                                         theTrackLibrary.loadWaveform(requests138[1].trackId, stored138).isOk() && !stored138.empty(),
+                            "#138: and both waveforms read back from the cache");
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                    }
+                }
+
+                // The two cases above cancel before the decoder has a file. These two cancel at a point the
+                // decoder chooses: SlowReadFormat reads the track's file as silence, a millisecond per read.
+                // The last track, which no block above gave a waveform.
+                const auto slowTrack = std::prev(originalIds.end());
+                const std::vector<WaveformLoadingTask::WaveformRequest> slowRequest{
+                    {slowTrack->second, albumPath / pathFromString(slowTrack->first), true, slowTrack->first}};
+                const bool slowFixture = originalIds.size() >= 4 && std::filesystem::exists(slowRequest[0].filePath) &&
+                                         !theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk();
+                report.check(slowFixture, "#138: a third track with a file and no cached waveform, for the slow decoder");
+
+                if (slowFixture)
+                {
+                    const auto runSlow = [&slowRequest](SlowReadState &state, std::atomic<bool> &cancel, bool &saidSuccess, std::string &message)
+                    {
+                        juce::AudioFormatManager slowFormats;
+                        slowFormats.registerFormat(new SlowReadFormat{state}, true);
+                        juce::AudioThumbnailCache slowThumbnails{4};
+                        auto *task = new WaveformLoadingTask{slowRequest, slowFormats, slowThumbnails};
+                        ILongRunningTask &asTask = *task;
+                        asTask.run([](int, const std::string &) {},
+                            [&saidSuccess, &message](bool success, const std::string &text)
+                            {
+                                saidSuccess = success;
+                                message = text;
+                            },
+                            cancel);
+                        const auto counts = std::pair{task->getSuccessCount(), task->getFailedTracks().size()};
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        return counts;
+                    };
+
+                    // Cancelled by the decoder's first read, with eight of the thumbnail's time slices
+                    // (131072 samples each) still to go: 256 reads, a quarter of a second at the least.
+                    {
+                        std::atomic<bool> cancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 8 * 131072;
+                        state.cancelOnFirstRead = &cancel;
+                        bool saidSuccess{true};
+                        std::string message;
+                        const auto counts = runSlow(state, cancel, saidSuccess, message);
+
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 0 of 1 waveforms" && counts.first == 0 && counts.second == 0,
+                            std::format("#138: a cancel inside the decode ends the task (success {}, \"{}\", {} loaded, {} failed)",
+                                saidSuccess,
+                                message,
+                                counts.first,
+                                counts.second));
+                        const auto furthest = state.furthestSampleRead.load();
+                        report.check(furthest > 0 && furthest < state.lengthInSamples,
+                            std::format("#138: and the decoder stops part-way through the file (read up to sample {} of {})", furthest, state.lengthInSamples));
+                        report.check(state.readersDestroyed.load() == 1,
+                            std::format("#138: and its reader is gone when the task returns ({} destroyed)", state.readersDestroyed.load()));
+                        report.check(!theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk(),
+                            "#138: and no waveform was stored for the interrupted track");
+                    }
+
+                    // Cancelled when the reader is destroyed, which is when the task is done with the
+                    // thumbnail: after it stored the waveform. Too late to stop anything, but the run was
+                    // cancelled and must say so, because a caller acts on the failures of a successful run.
+                    {
+                        std::atomic<bool> cancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 131072;
+                        state.cancelWhenDestroyed = &cancel;
+                        bool saidSuccess{true};
+                        std::string message;
+                        const auto counts = runSlow(state, cancel, saidSuccess, message);
+
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 1 of 1 waveforms" && counts.first == 1,
+                            std::format("#138: a cancel after the last waveform was stored is still a cancelled run, and counts the waveform (success {}, "
+                                        "\"{}\", {} loaded)",
+                                saidSuccess,
+                                message,
+                                counts.first));
+                        report.check(theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk() && !stored138.empty(),
+                            "#138: and that waveform is in the cache");
+                    }
+                }
             }
 
             // --- 6. Renaming a genre reaches the vocabulary and every album that uses it. ---
