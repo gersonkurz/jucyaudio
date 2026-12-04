@@ -436,6 +436,12 @@ namespace jucyaudio
                 case PlayerState::TrackPaused:
                 case PlayerState::SilenceTrackLoaded:
                     m_audioTransportSource.setPosition(positionSeconds);
+                    // A paused track reports m_pausedPosition, so a seek while paused moves that too; the player's
+                    // waveform and time showed the old place until playback resumed (#209).
+                    if (m_currentState == PlayerState::TrackPaused)
+                    {
+                        m_pausedPosition = m_audioTransportSource.getCurrentPosition();
+                    }
                     break;
                     
                 case PlayerState::MixPlaying:

@@ -16458,6 +16458,15 @@ namespace jucyaudio
                                 std::format("#207: a cue edit leaves a library track that is playing alone (loaded: {}, still that track: {})",
                                     trackPlaying,
                                     stillTrack));
+
+                            // #209: a seek while the track is paused moves the position it reports, and leaves it paused.
+                            controller.pause();
+                            controller.seek(1.0);
+                            const auto pausedTrackAt = controller.getCurrentPositionSeconds();
+                            const bool trackStillPaused = !controller.isMixMode() && !controller.isPlaying();
+                            report.check(std::abs(pausedTrackAt - 1.0) < 0.01 && trackStillPaused,
+                                std::format(
+                                    "#209: seeking a paused track moves the position it reports (at {:.3f} s, paused: {})", pausedTrackAt, trackStillPaused));
                             controller.stop();
 
                             // The mix loaded: extending its only track's cue end lengthens it by as much.
