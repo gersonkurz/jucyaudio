@@ -12,11 +12,13 @@
 #include <Database/Sqlite/SqliteTrackDatabase.h>
 #include <Database/TrackScanner.h>
 #include <chrono>
-#include <filesystem> // For std::filesystem::path
+#include <filesystem>
+#include <functional> // For std::filesystem::path
 #include <map>
 #include <memory> // For std::unique_ptr
 #include <spdlog/spdlog.h>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Forward declare Juce types if we use them for callbacks to UI,
@@ -46,6 +48,15 @@ namespace jucyaudio
             // Returns true on success, false on failure.
             bool initialise(const std::filesystem::path &databaseFilePath);
             void shutdown(); // Closes DB, cleans up resources
+
+            /// @brief Starts the album pass (IFolderDatabase::discoverAlbums) on a worker thread: at startup, once
+            /// the main window is up (#73). shutdown() waits for it first, so a close and reopen - a restore - never
+            /// overlaps it. Call on the thread that owns the library, as shutdown() is.
+            void startAlbumDiscovery();
+
+            /// @brief Waits for the pass startAlbumDiscovery() started, if any. Part of shutdown(); public for the
+            /// application's own shutdown, which runs before this object's static destruction.
+            void waitForAlbumDiscovery();
 
             /// @brief Writes a copy of @p backup into the open database. The first half of a restore, and the half
             /// that may run on a worker thread: it uses connections of its own and leaves this object alone, which
@@ -238,6 +249,11 @@ namespace jucyaudio
             }
 
         private:
+            std::thread m_albumDiscovery;
+            /// @brief Self test only: runs on the album pass's worker before the pass, to delay its arrival.
+            std::function<void()> m_beforeAlbumDiscoveryForTest;
+            friend struct SqliteDatabaseTestAccess;
+
             TrackScanner *m_scanner{nullptr};
             bool m_isInitialised{false};
             std::filesystem::path m_databaseFilePath;

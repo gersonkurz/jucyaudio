@@ -37,7 +37,17 @@ namespace jucyaudio
         class SqliteTransaction final
         {
         public:
-            explicit SqliteTransaction(SqliteDatabase &db);
+            /// @brief Immediate is the default and the rule (see above). Deferred is for a transaction that reads
+            ///        first and must write only if nothing changed since: its reads see one snapshot, and in WAL
+            ///        mode the upgrade to a write fails with SQLITE_BUSY_SNAPSHOT if another connection
+            ///        committed in between. The album pass is that case (#73).
+            enum class Begin
+            {
+                Immediate,
+                Deferred
+            };
+
+            explicit SqliteTransaction(SqliteDatabase &db, Begin begin = Begin::Immediate);
             ~SqliteTransaction();
 
             bool commit();

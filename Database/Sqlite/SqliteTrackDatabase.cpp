@@ -3511,7 +3511,7 @@ CREATE TABLE MixUndoHistory (
                         // only then is it deleted. Letting it cascade away with its folder instead
                         // would take the user's genres, moods, tags and bandcamp link with it and set
                         // every referencing Tracks.album_id to NULL, which nothing later restores - the
-                        // album pass in buildCacheIfNeeded creates a row where there is none, and there
+                        // album pass (discoverAlbums) creates a row where there is none, and there
                         // would be one.
                         //
                         // Albums of different titles are left alone. A folder is allowed to hold

@@ -88,8 +88,19 @@ namespace jucyaudio
              */
             virtual void invalidateCache() const = 0;
 
-            
-             /**
+            /**
+             * @brief Creates an album for every folder whose tracks all name one artist and one album
+             *        and that holds no album describing them. Writes nothing from a read that did not
+             *        finish.
+             *
+             * Not part of building the folder cache: it reads every track, and startup waited for it
+             * (#73). It runs on a worker once the main window is up, and at the end of every scan.
+             * Holds the database mutex for the whole pass, and only that, so any thread may call it.
+             * @return True if both reads finished and every new album was written.
+             */
+            virtual bool discoverAlbums() const = 0;
+
+            /**
              * @brief Finds a folder by its full path, creating it and its parents if they don't exist.
              * This is the primary method for mapping a filesystem path to a folder ID during scans.
              * @param path The full, absolute path to the folder.

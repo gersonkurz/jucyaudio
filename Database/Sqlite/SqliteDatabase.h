@@ -75,6 +75,20 @@ namespace jucyaudio
                 return sqlite3_limit(m_db, SQLITE_LIMIT_VARIABLE_NUMBER, -1);
             }
 
+            /// @brief How long a statement waits for another connection's lock before it fails with SQLITE_BUSY.
+            static constexpr int kBusyTimeoutMs{60000};
+
+            /// @brief Sets that wait for this connection. A caller that shortens it holds getMutex() and puts
+            ///        kBusyTimeoutMs back before releasing it, so no other statement runs under its value.
+            void setBusyTimeout(int milliseconds)
+            {
+                std::lock_guard lock{m_mutex};
+                if (m_db)
+                {
+                    sqlite3_busy_timeout(m_db, milliseconds);
+                }
+            }
+
             std::recursive_mutex &getMutex()
             {
                 // This mutex is used to ensure thread safety for database operations

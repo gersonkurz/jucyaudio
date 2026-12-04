@@ -161,6 +161,18 @@ namespace jucyaudio
                 return text != nullptr ? std::string{text} : std::string{};
             }
 
+            /// @brief Runs `between` inside discoverAlbums, after its reads and before its writes (#73).
+            static void setAfterAlbumReads(SqliteFolderDatabase &folders, std::function<void()> between)
+            {
+                folders.m_afterAlbumReadsForTest = std::move(between);
+            }
+
+            /// @brief Runs `before` on the library's album worker before its pass (#73).
+            static void setBeforeAlbumDiscovery(TrackLibrary &library, std::function<void()> before)
+            {
+                library.m_beforeAlbumDiscoveryForTest = std::move(before);
+            }
+
             /// @brief The library's own connection, for counting what a node runs on it.
             static SqliteDatabase &connectionOf(SqliteTrackDatabase &tracks)
             {
@@ -9131,6 +9143,15 @@ namespace jucyaudio
                                 text.starts_with("INSERT") || text.starts_with("UPDATE") || text.starts_with("DELETE") || text.starts_with("REPLACE");
                             scanWrites += (writes && sql.find("temp.QueryScopeFolders") == std::string::npos) ? 1 : 0;
                         }
+                        // The album pass runs at the end of every scan, refused or not (#73). Its transaction and its two
+                        // reads are left out here; a write of its would still be counted above.
+                        std::erase_if(scanStatements,
+                            [](const std::string &sql)
+                            {
+                                return sql.starts_with("BEGIN DEFERRED") || sql.starts_with("ROLLBACK") ||
+                                       sql.starts_with("SELECT album_id, album_artist, title, folder_id FROM Albums") ||
+                                       sql.find("FROM Tracks ORDER BY folder_ID ASC") != std::string::npos;
+                            });
                         const bool stoppedAtScopeRead = !scanStatements.empty() && scanStatements.back().find("is_missing FROM Tracks") != std::string::npos;
                         const auto realRowsAfter = scalar("SELECT COUNT(*) FROM Tracks_real");
                         const bool mended = connection.execute("DROP VIEW Tracks;") && connection.execute("ALTER TABLE Tracks_real RENAME TO Tracks;") &&
@@ -10832,6 +10853,8 @@ namespace jucyaudio
                     // worked. Tracked as issue #32.
                     report.check(migrated.getFolderDatabase().getFolderById(10).has_value(),
                         "the migrated folder rows read back through the cache");
+                    // The album pass, which reading through the cache ran until #73.
+                    report.check(migrated.getFolderDatabase().discoverAlbums(), "the album pass over the merged folders runs to the end");
                 }
 
                 SqliteDatabase check;
@@ -11967,6 +11990,100 @@ namespace jucyaudio
                                 version,
                                 indexes,
                                 error));
+                    }
+
+                    // A restored library's albums (#73, round 2). Opening a library ran the album pass as part of
+                    // the folder cache until #73; a restore reopens the library, so it runs the pass itself.
+                    {
+                        const auto albumSource = workRoot / "album-source.db";
+                        const auto albumTarget = workRoot / "album-target.db";
+                        bool seeded = false;
+                        {
+                            SqliteTrackDatabase source;
+                            SqliteDatabase seed;
+                            seeded = source.connect(albumSource).isOk() && seed.open(pathToString(albumSource)) &&
+                                     seed.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES (1, NULL, 'kept', 'c:\\kept');") &&
+                                     seed.execute("INSERT INTO Tracks (track_id, folder_id, filename, artist_name, album_title) VALUES "
+                                                  "(1, 1, 'k1.mp3', 'Kept Artist', 'Kept Album'), "
+                                                  "(2, 1, 'k2.mp3', 'Kept Artist', 'Kept Album');");
+                        }
+                        TrackLibrary target;
+                        std::string albumError;
+                        const bool albumRestored = seeded && target.initialise(albumTarget) && target.restoreFromBackup(albumSource, albumError);
+                        std::string albums{"?"};
+                        {
+                            SqliteDatabase file;
+                            if (file.open(pathToString(albumTarget)))
+                            {
+                                SqliteStatement stmt{file, "SELECT COUNT(*) FROM Albums WHERE album_artist = 'Kept Artist' AND title = 'Kept Album';"};
+                                albums = stmt.isValid() && stmt.getNextResult() ? stmt.getText(0) : std::string{"?"};
+                            }
+                        }
+                        report.check(seeded && albumRestored && target.isInitialised() && albums == "1",
+                            std::format("#73: a restored library has the album of a folder whose tracks name one (seeded: {}, restored: {}, {} album(s), "
+                                        "said '{}')",
+                                seeded,
+                                albumRestored,
+                                albums,
+                                albumError));
+                        target.shutdown();
+                    }
+
+                    // The startup album pass and a reopen (#73, round 3). The pass runs on a worker the library
+                    // starts once the main window is up, and a restore closes and reopens the library on the
+                    // message thread. A pass that arrived in between would run on a connection being closed, or
+                    // reopened and not yet set up: foreign keys are off until connect() turns them on. shutdown()
+                    // waits for the worker first. Forced here: the worker is held until the reopen has begun and
+                    // then a second longer, which without that wait would put its pass after the reopen returned.
+                    {
+                        TrackLibrary raced;
+                        const bool raceStarted = raced.initialise(workRoot / "album-race.db");
+                        const auto testThread = std::this_thread::get_id();
+                        std::atomic<bool> reopening{false};
+                        std::atomic<bool> workerPassRan{false};
+                        bool reopenedRace = false;
+                        std::string raceError;
+                        if (raceStarted)
+                        {
+                            auto &racedFolders = dynamic_cast<SqliteFolderDatabase &>(raced.getFolderDatabase());
+                            SqliteDatabaseTestAccess::setBeforeAlbumDiscovery(raced,
+                                [&reopening]
+                                {
+                                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+                                    while (!reopening && std::chrono::steady_clock::now() < deadline)
+                                    {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                                    }
+                                    std::this_thread::sleep_for(std::chrono::seconds{1});
+                                });
+                            // The reopen runs the pass itself, on this thread; only the worker's counts here.
+                            SqliteDatabaseTestAccess::setAfterAlbumReads(racedFolders,
+                                [&workerPassRan, testThread]
+                                {
+                                    if (std::this_thread::get_id() != testThread)
+                                    {
+                                        workerPassRan = true;
+                                    }
+                                });
+                            raced.startAlbumDiscovery();
+                            reopening = true;
+                            reopenedRace = raced.reopenAfterRestore(raceError);
+                        }
+                        const bool ranBeforeReopenReturned = workerPassRan.load();
+                        raced.waitForAlbumDiscovery();
+                        if (raceStarted)
+                        {
+                            SqliteDatabaseTestAccess::setAfterAlbumReads(dynamic_cast<SqliteFolderDatabase &>(raced.getFolderDatabase()), {});
+                            SqliteDatabaseTestAccess::setBeforeAlbumDiscovery(raced, {});
+                        }
+                        report.check(raceStarted && reopenedRace && ranBeforeReopenReturned,
+                            std::format("#73: a reopen waits for the startup album pass, which therefore runs before the library is closed "
+                                        "(opened: {}, reopened: {}, worker's pass done before the reopen returned: {}, said '{}')",
+                                raceStarted,
+                                reopenedRace,
+                                ranBeforeReopenReturned,
+                                raceError));
+                        raced.shutdown();
                     }
 
                     // The two halves, as the application runs them (#158): the write, which leaves the library
@@ -17770,8 +17887,7 @@ namespace jucyaudio
 
                     // The complete read first, so that "no album" below means the read was refused
                     // rather than that this fixture never had an album in it to invent.
-                    folders.invalidateCache();
-                    std::ignore = folders.getFolderById(1);
+                    report.check(folders.discoverAlbums(), "the album pass over four tracks that disagree runs to the end");
                     report.check(albumCount("after a complete read") == 0,
                         std::format("a complete read of four tracks that disagree creates no album ({} albums)", albumCount("after a complete read")));
 
@@ -17806,8 +17922,12 @@ namespace jucyaudio
                                 prefix.failed));
                     }
 
+                    report.check(!folders.discoverAlbums(), "the album pass reports a track read that stopped partway");
+
+                    // The cache build reads Tracks too, for the counts, and a count that stopped partway must
+                    // not leave a cache marked valid with folders short of tracks.
                     folders.invalidateCache();
-                    std::ignore = folders.getFolderById(1);
+                    report.check(!folders.initialize().isOk(), "#73: a cache build whose track count stopped partway reports that it could not be built");
 
                     const auto afterFailure = albumCount("after a failed read");
                     report.check(afterFailure == 0,
@@ -17825,6 +17945,7 @@ namespace jucyaudio
                     folders.invalidateCache();
                     const auto recovered = folders.getFolderById(1);
                     report.check(recovered.has_value() && recovered->folderId == 1, "the folder reads back once its tracks can be read again");
+                    report.check(folders.discoverAlbums(), "the album pass runs to the end again once the tracks can be read");
                     report.check(albumCount("after the repair") == 0, "and the complete read still creates no album");
                 }
             }
@@ -17890,8 +18011,7 @@ namespace jucyaudio
                         report.check(seeded, std::format("the folders, tracks and albums could be seeded (said: '{}')", seed.getLastError()));
                     }
 
-                    folders.invalidateCache();
-                    std::ignore = folders.getFolderById(1);
+                    report.check(folders.discoverAlbums(), "the album pass over a folder whose album says something else runs to the end");
                     report.check(albumCount("Albums") == 3,
                         std::format("a complete read leaves the folder whose album says something else alone ({} albums)", albumCount("Albums")));
 
@@ -17921,8 +18041,7 @@ namespace jucyaudio
                                 prefix.failed));
                     }
 
-                    folders.invalidateCache();
-                    std::ignore = folders.getFolderById(1);
+                    report.check(!folders.discoverAlbums(), "the album pass reports an album read that stopped partway");
 
                     const auto afterFailure = albumCount("Albums_real");
                     report.check(afterFailure == 3,
@@ -17939,7 +18058,209 @@ namespace jucyaudio
                     folders.invalidateCache();
                     const auto recovered = folders.getFolderById(1);
                     report.check(recovered.has_value() && recovered->folderId == 1, "the folder reads back once its albums can be read again");
+                    report.check(folders.discoverAlbums(), "the album pass runs to the end again once the albums can be read");
                     report.check(albumCount("Albums") == 3, "and the complete read still leaves that folder alone");
+                }
+            }
+
+            // --- Building the folder cache writes no album, and a scan runs the album pass (#73) ---
+            //
+            // The album pass left the cache build so that startup does not wait for it. What it got from
+            // running with every rebuild - albums for the tracks a scan added, in the same session - it
+            // now gets from the scanner calling it. Both halves are checked: a build that still wrote
+            // albums would put the pass back in front of the main window, and a scanner that stopped
+            // calling it would leave new albums until the next start.
+            {
+                const auto discoveryRoot = selfTestRoot / "foldercache-discovery";
+                const auto discoveryDb = discoveryRoot / "jucyaudio.db";
+                std::error_code discoveryEc;
+                std::filesystem::remove_all(discoveryRoot, discoveryEc);
+                std::filesystem::create_directories(discoveryRoot / "scanned", discoveryEc);
+
+                SqliteTrackDatabase scratch;
+                const auto connected = scratch.connect(discoveryDb);
+                report.check(connected.isOk(), std::format("#73: a scratch database for the album pass could be created (said: '{}')", connected.errorMessage));
+
+                if (connected.isOk())
+                {
+                    const auto albumCount = [&discoveryDb]
+                    {
+                        SqliteDatabase counter;
+                        if (!counter.open(pathToString(discoveryDb)))
+                        {
+                            return -1LL;
+                        }
+                        SqliteStatement stmt{counter, "SELECT COUNT(*) FROM Albums;"};
+                        return (stmt.isValid() && stmt.getNextResult()) ? stmt.getInt64(0) : -1LL;
+                    };
+
+                    // Two tracks in folder 1 naming one artist and one album, which the pass turns into an
+                    // album. Seeded rather than scanned, because a silent WAV has no tags, and outside the
+                    // scope of the scan below, so that scan leaves them alone.
+                    {
+                        SqliteDatabase seed;
+                        const bool seeded =
+                            seed.open(pathToString(discoveryDb)) &&
+                            seed.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES (1, NULL, 'seeded', 'c:\\seeded');") &&
+                            seed.execute("INSERT INTO Tracks (track_id, folder_id, filename, artist_name, album_title) VALUES "
+                                         "(1, 1, 'a1.mp3', 'Seed Artist', 'Seed Album'), "
+                                         "(2, 1, 'a2.mp3', 'Seed Artist', 'Seed Album');");
+                        report.check(seeded, std::format("#73: a folder with two tracks of one album could be seeded (said: '{}')", seed.getLastError()));
+                    }
+
+                    auto &folders = scratch.getFolderDatabase();
+                    folders.invalidateCache();
+                    const auto seededFolder = folders.getFolderById(1);
+                    report.check(seededFolder.has_value() && seededFolder->trackCount == 2,
+                        std::format(
+                            "#73: the cache build counts the folder's two tracks (says {})", seededFolder.has_value() ? seededFolder->trackCount : -99));
+                    const auto afterBuild = albumCount();
+                    report.check(afterBuild == 0, std::format("#73: and writes no album for them ({} albums)", afterBuild));
+
+                    const auto scannedId = folders.findOrCreateFolderByPath(discoveryRoot / "scanned");
+                    std::atomic<bool> neverCancel{false};
+                    TrackScanner scanner{scratch};
+                    const bool scanned = scannedId > 0 && scanner.scan({scannedId}, false, true, nullptr, nullptr, &neverCancel);
+                    report.check(scanned, "#73: a scan of another, empty folder succeeds");
+                    const auto afterScan = albumCount();
+                    report.check(afterScan == 1, std::format("#73: and the album pass at its end creates the seeded folder's album ({} albums)", afterScan));
+
+                    // --- A commit on another connection between the pass's reads and its writes (round 2) ---
+                    //
+                    // A restore from backup writes the library through a connection of its own, and the startup
+                    // pass can be between its reads and its writes when it commits. The pass must then write
+                    // nothing: what it decided describes a library that is no longer there. The gap is reached
+                    // through a test hook rather than timing. In the gap, folder 102's second track loses its
+                    // album title, so the albums decided before the gap include one that the library no longer
+                    // supports. The title and not the artist, because the pass does not compare a folder's first
+                    // track (#215).
+                    {
+                        SqliteDatabase seed;
+                        const bool seeded = seed.open(pathToString(discoveryDb)) &&
+                                            seed.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES (102, NULL, 'gap', 'c:\\gap');") &&
+                                            seed.execute("INSERT INTO Tracks (track_id, folder_id, filename, artist_name, album_title) VALUES "
+                                                         "(103, 102, 'g1.mp3', 'Gap Artist', 'Gap Album'), "
+                                                         "(104, 102, 'g2.mp3', 'Gap Artist', 'Gap Album');");
+                        report.check(seeded, std::format("#73: a second folder of one album could be seeded (said: '{}')", seed.getLastError()));
+                    }
+                    auto &sqliteFolders = dynamic_cast<SqliteFolderDatabase &>(folders);
+                    bool changedInTheGap = false;
+                    SqliteDatabaseTestAccess::setAfterAlbumReads(sqliteFolders,
+                        [&]
+                        {
+                            SqliteDatabase other;
+                            changedInTheGap =
+                                other.open(pathToString(discoveryDb)) && other.execute("UPDATE Tracks SET album_title = '' WHERE track_id = 104;");
+                        });
+                    const bool gapPass = folders.discoverAlbums();
+                    SqliteDatabaseTestAccess::setAfterAlbumReads(sqliteFolders, {});
+                    const auto afterGap = albumCount();
+                    report.check(changedInTheGap && !gapPass && afterGap == 1,
+                        std::format("#73: a commit between the album pass's reads and its writes makes the pass write nothing (changed: {}, pass said {}, {} "
+                                    "albums)",
+                            changedInTheGap,
+                            gapPass,
+                            afterGap));
+                    const bool laterPass = folders.discoverAlbums();
+                    const auto afterLaterPass = albumCount();
+                    report.check(laterPass && afterLaterPass == 1,
+                        std::format(
+                            "#73: and the next pass decides from the library as it is now, which has no album for that folder ({} albums)", afterLaterPass));
+
+                    // --- Another process holding the write lock (round 2) ---
+                    //
+                    // The pass holds this connection's mutex, so a wait for the lock would be every other thread's
+                    // wait too, and the connection's busy timeout is a minute. The pass's deferred transaction does
+                    // not wait: in WAL mode its upgrade to a write fails at once while another connection holds
+                    // the lock.
+                    {
+                        SqliteDatabase seed;
+                        const bool seeded =
+                            seed.open(pathToString(discoveryDb)) &&
+                            seed.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES (103, NULL, 'locked', 'c:\\locked');") &&
+                            seed.execute("INSERT INTO Tracks (track_id, folder_id, filename, artist_name, album_title) VALUES "
+                                         "(105, 103, 'l1.mp3', 'Lock Artist', 'Lock Album'), "
+                                         "(106, 103, 'l2.mp3', 'Lock Artist', 'Lock Album');");
+                        report.check(seeded, std::format("#73: a third folder of one album could be seeded (said: '{}')", seed.getLastError()));
+                    }
+                    {
+                        SqliteDatabase holder;
+                        const bool holding = holder.open(pathToString(discoveryDb)) && holder.execute("BEGIN IMMEDIATE;");
+                        const auto started = std::chrono::steady_clock::now();
+                        const bool lockedPass = folders.discoverAlbums();
+                        const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+                        std::ignore = holder.execute("ROLLBACK;");
+                        report.check(holding && !lockedPass && waited < std::chrono::seconds{10} && albumCount() == 1,
+                            std::format("#73: with another connection holding the write lock the pass gives up within seconds and writes nothing "
+                                        "(holding: {}, pass said {}, waited {} ms)",
+                                holding,
+                                lockedPass,
+                                waited.count()));
+                    }
+                    const bool unlockedPass = folders.discoverAlbums();
+                    const auto afterUnlocked = albumCount();
+                    report.check(unlockedPass && afterUnlocked == 2,
+                        std::format("#73: and once the lock is released the next pass writes that folder's album ({} albums)", afterUnlocked));
+
+                    // --- The same on a connection that is not in WAL mode (round 3) ---
+                    //
+                    // connect() goes on without WAL if it cannot switch, and in rollback-journal mode the pass's
+                    // COMMIT waits for every other connection's readers to finish, on the busy handler, holding the
+                    // connection mutex. The pass shortens that wait to a second. A second connection holds a read
+                    // transaction here.
+                    {
+                        const auto journalDb = discoveryRoot / "journal.db";
+                        {
+                            SqliteTrackDatabase creator;
+                            std::ignore = creator.connect(journalDb);
+                        }
+                        SqliteDatabase journal;
+                        const bool journalReady =
+                            journal.open(pathToString(journalDb)) && journal.execute("PRAGMA journal_mode=DELETE;") &&
+                            journal.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES (1, NULL, 'journal', 'c:\\journal');") &&
+                            journal.execute("INSERT INTO Tracks (track_id, folder_id, filename, artist_name, album_title) VALUES "
+                                            "(1, 1, 'j1.mp3', 'Journal Artist', 'Journal Album'), "
+                                            "(2, 1, 'j2.mp3', 'Journal Artist', 'Journal Album');");
+                        std::string journalMode{"?"};
+                        {
+                            SqliteStatement mode{journal, "PRAGMA journal_mode;"};
+                            journalMode = mode.isValid() && mode.getNextResult() ? mode.getText(0) : std::string{"?"};
+                        }
+                        const auto journalAlbums = [&journalDb]
+                        {
+                            SqliteDatabase counter;
+                            if (!counter.open(pathToString(journalDb)))
+                            {
+                                return -1LL;
+                            }
+                            SqliteStatement stmt{counter, "SELECT COUNT(*) FROM Albums;"};
+                            return (stmt.isValid() && stmt.getNextResult()) ? stmt.getInt64(0) : -1LL;
+                        };
+                        SqliteFolderDatabase journalFolders{journal};
+                        {
+                            SqliteDatabase reader;
+                            const bool reading =
+                                reader.open(pathToString(journalDb)) && reader.execute("BEGIN;") && reader.execute("SELECT COUNT(*) FROM Tracks;");
+                            const auto started = std::chrono::steady_clock::now();
+                            const bool journalPass = journalFolders.discoverAlbums();
+                            const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+                            std::ignore = reader.execute("ROLLBACK;");
+                            const auto albumsWhileRead = journalAlbums();
+                            report.check(
+                                journalReady && journalMode == "delete" && reading && !journalPass && waited < std::chrono::seconds{10} && albumsWhileRead == 0,
+                                std::format("#73: in rollback-journal mode, with another connection reading, the pass gives up within seconds and "
+                                            "writes nothing (mode {}, reading: {}, pass said {}, waited {} ms, {} albums)",
+                                    journalMode,
+                                    reading,
+                                    journalPass,
+                                    waited.count(),
+                                    albumsWhileRead));
+                        }
+                        const bool journalPassAfter = journalFolders.discoverAlbums();
+                        const auto albumsAfterRead = journalAlbums();
+                        report.check(journalPassAfter && albumsAfterRead == 1,
+                            std::format("#73: and once the reader is done the next pass writes the album ({} albums)", albumsAfterRead));
+                    }
                 }
             }
 
@@ -17950,9 +18271,9 @@ namespace jucyaudio
             // invalid between the two and then cannot be rebuilt, which is staged here without timing:
             //   - the scanning database's cache is built, and then a folder under the first root is created
             //     through another connection, so the cache is valid but does not have it;
-            //   - Albums loses the column the cache build reads, so every rebuild fails after the folders
-            //     have been read - the maps hold them, so a root's path still resolves, but the cache never
-            //     becomes valid again;
+            //   - a folder row whose parent does not exist is added, so every rebuild fails after the
+            //     folders have been read - the maps hold them, so a root's path still resolves, but the
+            //     cache never becomes valid again;
             //   - walking the first root finds the folder, the insert is refused by the unique index, and
             //     addFolder's recovery branch invalidates the cache.
             // The second root's path then resolves out of the maps, and its folders cannot be determined.
@@ -17986,10 +18307,14 @@ namespace jucyaudio
                 if (behindItsBack > 0)
                 {
                     SqliteDatabase saboteur;
-                    sabotaged = saboteur.open(pathToString(guardDbPath)) && saboteur.execute("ALTER TABLE Albums DROP COLUMN album_artist;");
+                    // Foreign keys off on this connection only, so the orphan can be written at all. Until
+                    // #73 the sabotage was an Albums column the build read; the build reads no album now.
+                    sabotaged = saboteur.open(pathToString(guardDbPath)) && saboteur.execute("PRAGMA foreign_keys = OFF;") &&
+                                saboteur.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES (9001, 9000, 'orphan', 'c:\\orphan');");
                 }
                 report.check(rootAId > 0 && rootBId > 0 && behindItsBack > 0 && sabotaged,
-                    std::format("#43: staged two roots, a folder the scanning cache does not have (id {}) and an album read that fails", behindItsBack));
+                    std::format(
+                        "#43: staged two roots, a folder the scanning cache does not have (id {}) and a folder tree that cannot be completed", behindItsBack));
 
                 if (sabotaged)
                 {

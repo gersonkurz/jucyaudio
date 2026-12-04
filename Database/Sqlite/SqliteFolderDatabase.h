@@ -2,6 +2,7 @@
 
 #include <Database/Includes/IFolderDatabase.h>
 #include <Database/Sqlite/SqliteDatabase.h>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -37,6 +38,7 @@ namespace jucyaudio
             bool removeEmptyFolders() const override;
             bool updateFolder(const FolderInfo &folder) override;
             void invalidateCache() const override;
+            bool discoverAlbums() const override;
             FolderId findOrCreateFolderByPath(const std::filesystem::path &path) override;
             std::unordered_set<FolderId> getAllChildFolders(const std::vector<FolderId> &folderIdsToScan) const override;
             DbResult getAllChildFolders(const std::vector<FolderId> &folderIdsToScan, std::unordered_set<FolderId> &results) const override;
@@ -120,6 +122,11 @@ namespace jucyaudio
             /// buildCacheIfNeeded and the lookup in findOrCreateFolderByPath now reads the maps under
             /// this mutex alone, with no SQL inside.
             mutable std::mutex m_cacheMutex;
+
+            /// @brief Self test only: runs inside discoverAlbums after its reads and before its writes, so a test
+            ///        can commit on another connection in exactly that gap (#73).
+            std::function<void()> m_afterAlbumReadsForTest;
+            friend struct SqliteDatabaseTestAccess;
         };
     } // namespace database
 } // namespace jucyaudio

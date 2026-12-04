@@ -54,6 +54,11 @@ namespace jucyaudio
             // it is lazy: the next access pays for it, not this thread.
             m_db.getFolderDatabase().invalidateCache();
 
+            // The tracks this scan added may make a folder an album. The rebuild above used to find them
+            // as part of building the cache; that pass left the cache build to shorten startup (#73), so
+            // it runs here, on the scan's thread, for the same reasons the invalidation is unconditional.
+            std::ignore = m_db.getFolderDatabase().discoverAlbums();
+
             if (m_completionCb)
             {
                 m_completionCb(success, success ? "Scan completed successfully." : "Scan failed or was cancelled.");

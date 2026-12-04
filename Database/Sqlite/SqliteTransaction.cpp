@@ -8,7 +8,7 @@ namespace jucyaudio
     namespace database
     {
 
-        SqliteTransaction::SqliteTransaction(SqliteDatabase &db)
+        SqliteTransaction::SqliteTransaction(SqliteDatabase &db, Begin begin)
             : m_db{db},
               m_active{false}
         {
@@ -22,7 +22,7 @@ namespace jucyaudio
             // which another thread could run a statement that this transaction would then own.
             m_connectionLock.emplace(m_db.getMutex());
 
-            if (m_db.execute("BEGIN IMMEDIATE;"))
+            if (m_db.execute(begin == Begin::Immediate ? "BEGIN IMMEDIATE;" : "BEGIN DEFERRED;"))
             {
                 m_active = true;
             }

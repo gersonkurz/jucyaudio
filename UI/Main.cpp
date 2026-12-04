@@ -89,6 +89,10 @@ namespace jucyaudio
                 // Before the main window: a task still running in its dialog borrows from components the
                 // main window owns, and this is what waits for its worker (#196).
                 TaskDialog::closeAll();
+                // The album pass writes to the database, which outlives this object only until static
+                // destruction. It takes about a second on a large library, so waiting is cheaper than
+                // making it cancellable.
+                theTrackLibrary.waitForAlbumDiscovery();
                 SingletonComponentDialog::closeDialog("MasterEffects");
                 PluginWindow::closeAllWindows();
                 audio::theMasterPluginChain.clear();
@@ -376,6 +380,11 @@ namespace jucyaudio
                 {
                     spdlog::info("[Startup] The main window is up {} ms after the process started.", *sinceStart);
                 }
+
+                // After the window, not before it: the pass reads every track, and the folder tree does
+                // not need it (#73). It holds the database mutex while it runs, so a view that reads the
+                // database in that second waits for it.
+                theTrackLibrary.startAlbumDiscovery();
             }
         private:
             std::filesystem::path m_configRoot;  // Cached config root path

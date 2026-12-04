@@ -82,8 +82,36 @@ namespace jucyaudio
             return true;
         }
 
+        void TrackLibrary::startAlbumDiscovery()
+        {
+            waitForAlbumDiscovery();
+            if (!m_isInitialised)
+            {
+                return;
+            }
+            m_albumDiscovery = std::thread{[this, &folders = m_builtinDatabase.getFolderDatabase()]
+                {
+                    if (m_beforeAlbumDiscoveryForTest)
+                    {
+                        m_beforeAlbumDiscoveryForTest();
+                    }
+                    std::ignore = folders.discoverAlbums();
+                }};
+        }
+
+        void TrackLibrary::waitForAlbumDiscovery()
+        {
+            if (m_albumDiscovery.joinable())
+            {
+                m_albumDiscovery.join();
+            }
+        }
+
         void TrackLibrary::shutdown()
         {
+            // First, and whether or not the library is open: the pass must not arrive at a connection being
+            // closed, or reopened and not yet set up - foreign keys off until connect() turns them on.
+            waitForAlbumDiscovery();
             if (!m_isInitialised)
             {
                 return;
@@ -115,6 +143,10 @@ namespace jucyaudio
                 spdlog::error("reopenAfterRestore: {}", error);
                 return false;
             }
+            // The restored library's albums, here and not on a worker: opening a library ran this pass as part
+            // of building the folder cache until #73, and a restore is a deliberate wait already. A pass that
+            // fails is logged and leaves the restore standing; the next start or scan runs it again.
+            std::ignore = m_builtinDatabase.getFolderDatabase().discoverAlbums();
             return true;
         }
 

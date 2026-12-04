@@ -70,9 +70,7 @@ namespace jucyaudio
             m_childrenFromParents.clear();
             m_parentsFromChildren.clear();
 
-            // One count for every map sized by the number of folders, including albumFolders and albumsByFolder below,
-            // which are keyed by folder id. It used to be read four times, and albumFolders was sized by
-            // the number of tracks.
+            // One count for every map sized by the number of folders. It used to be read four times.
             size_t folderCount = 0;
             {
                 SqliteStatement countStmt{m_db, "SELECT COUNT(*) FROM Folders"};
@@ -230,7 +228,91 @@ namespace jucyaudio
             {
                 updateRootPathValuesInDatabase(pathUpdates);
             }
-            spdlog::info("BEGIN recursive track count calculation");
+            // Counted by GROUP BY, which SQLite answers from idx_tracks_parent_filename without reading
+            // the rows: about 0.2 s for 1.5 million tracks, where the pass that also read every artist
+            // and album title took about 1 s, all of it before the main window showed (#73). That pass
+            // is discoverAlbums now.
+            SqliteStatement countStmt{m_db, "SELECT folder_id, COUNT(*) FROM Tracks GROUP BY folder_id"};
+            if (!countStmt.isValid())
+            {
+                spdlog::error("buildCacheIfNeeded: could not count the tracks: {}. The cache stays invalid.", m_db.getLastError());
+                return false;
+            }
+
+            while (countStmt.getNextResult())
+            {
+                const FolderId folderId = countStmt.getInt64(0);
+                const int64_t tracks = countStmt.getInt64(1);
+
+                // Recursive: a folder counts the tracks of every folder below it.
+                const auto chain = m_parentsFromChildren.find(folderId);
+                if (chain != m_parentsFromChildren.end())
+                {
+                    for (const auto ancestorId : chain->second)
+                    {
+                        const auto it = m_folderInfoFromId.find(ancestorId);
+                        if (it != m_folderInfoFromId.end())
+                        {
+                            it->second.trackCount += tracks;
+                        }
+                    }
+                }
+            }
+
+            // A count that stopped part way leaves folders short, and a cache marked valid would keep
+            // them short until the next invalidation.
+            if (countStmt.hasError())
+            {
+                spdlog::error("buildCacheIfNeeded: the track count stopped early: {}. The cache stays invalid.", m_db.getLastError());
+                return false;
+            }
+            spdlog::info("buildCacheIfNeeded: tracks counted for {:L} folders", m_folderInfoFromId.size());
+
+            m_isCacheValid = true;
+            return true;
+        }
+
+        bool SqliteFolderDatabase::discoverAlbums() const
+        {
+            // The database mutex for the whole pass, so the albums it reads, the tracks it reads and the
+            // albums it writes are one view of the database. Not the cache mutex: nothing here reads the
+            // cache, and the folder tree is read under that one alone.
+            //
+            // ponytail: one lock for the whole pass, about 1 s on 1.5 million tracks; a statement another
+            // thread runs meanwhile waits for it. Read in folder ranges, releasing in between, if that wait shows.
+            std::lock_guard dbLock{m_db.getMutex()};
+            spdlog::info("discoverAlbums: BEGIN");
+
+            // A wait for another connection's lock of a second at most, for this pass only: it holds the
+            // connection's mutex throughout, so the connection's minute would be a minute in which no other
+            // thread, the message thread included, can use the database. The transaction below makes the
+            // wait moot in WAL mode; this is for a connection that could not switch to WAL (connect() goes on
+            // without it), where COMMIT waits for every other connection's readers to finish.
+            constexpr int kAlbumPassBusyTimeoutMs{1000};
+            m_db.setBusyTimeout(kAlbumPassBusyTimeoutMs);
+            struct RestoreBusyTimeout
+            {
+                SqliteDatabase &db;
+                ~RestoreBusyTimeout()
+                {
+                    db.setBusyTimeout(SqliteDatabase::kBusyTimeoutMs);
+                }
+            } restoreBusyTimeout{m_db};
+
+            // One deferred transaction around the reads and the writes, so the albums written are decided
+            // from one snapshot of the library. If another connection commits in between - a restore from
+            // backup writes the library through its own - the first insert fails with SQLITE_BUSY_SNAPSHOT
+            // and nothing is written, rather than an album of the old library against a folder id of the
+            // new one. It also bounds the wait for another process's write lock: in WAL mode a read
+            // transaction that cannot get the write lock fails at once, without the busy handler, so the
+            // busy timeout above does not apply to it either. Declared after the guard, so it ends - rolling
+            // back if it has to - before the connection's timeout is put back.
+            SqliteTransaction snapshot{m_db, SqliteTransaction::Begin::Deferred};
+            if (!snapshot)
+            {
+                spdlog::error("discoverAlbums: could not begin the transaction: {}", snapshot.beginError());
+                return false;
+            }
 
             struct ExistingAlbumInfo
             {
@@ -253,12 +335,11 @@ namespace jucyaudio
             // layout the database is entitled to hold. Two ways to reach it: an album per disc in one
             // directory, and the v31 folder merge, which moves a loser folder's albums onto the keeper.
             std::unordered_map<FolderId, std::vector<ExistingAlbumInfo>> albumsByFolder;
-            albumsByFolder.reserve(folderCount); // keyed by folder, so never more entries than folders
 
             SqliteStatement albumQuery{m_db, "SELECT album_id, album_artist, title, folder_id FROM Albums"};
             if (!albumQuery.isValid())
             {
-                spdlog::error("buildCacheIfNeeded: could not read the albums: {}. The cache stays invalid.", m_db.getLastError());
+                spdlog::error("discoverAlbums: could not read the albums: {}", m_db.getLastError());
                 return false;
             }
 
@@ -279,7 +360,7 @@ namespace jucyaudio
             // a failure here does not merely lose information, it invents an Albums row.
             if (albumQuery.hasError())
             {
-                spdlog::error("buildCacheIfNeeded: the read of Albums stopped early after {} folder(s): {}. The cache stays invalid.",
+                spdlog::error("discoverAlbums: the read of Albums stopped early after {} folder(s): {}. No album is written.",
                     albumsByFolder.size(),
                     m_db.getLastError());
                 return false;
@@ -293,20 +374,19 @@ namespace jucyaudio
 
             std::vector<NewAlbumInfo> albums;
             std::unordered_set<FolderId> albumFolders;
-            albumFolders.reserve(folderCount);
 
-            SqliteStatement countStmt{m_db, "SELECT folder_id, COALESCE(artist_name, ''), COALESCE(album_title, '') FROM Tracks ORDER BY folder_ID ASC"};
-            if (!countStmt.isValid())
+            SqliteStatement trackStmt{m_db, "SELECT folder_id, COALESCE(artist_name, ''), COALESCE(album_title, '') FROM Tracks ORDER BY folder_ID ASC"};
+            if (!trackStmt.isValid())
             {
-                spdlog::error("buildCacheIfNeeded: could not read the tracks: {}. The cache stays invalid.", m_db.getLastError());
+                spdlog::error("discoverAlbums: could not read the tracks: {}", m_db.getLastError());
                 return false;
             }
 
-            while (countStmt.getNextResult())
+            while (trackStmt.getNextResult())
             {
-                const FolderId folderId = countStmt.getInt64(0);
-                const char *artistRaw = countStmt.getTextRaw(1);
-                const char *albumRaw = countStmt.getTextRaw(2);
+                const FolderId folderId = trackStmt.getInt64(0);
+                const char *artistRaw = trackStmt.getTextRaw(1);
+                const char *albumRaw = trackStmt.getTextRaw(2);
                 const std::string_view artistName{artistRaw ? artistRaw : ""};
                 const std::string_view albumName{albumRaw ? albumRaw : ""};
 
@@ -383,19 +463,6 @@ namespace jucyaudio
                         useThisFolder = false; // Skip this folder for album creation
                     }
                 }
-
-                auto item = m_parentsFromChildren.find(folderId);
-                if (item != m_parentsFromChildren.end())
-                {
-                    for (const auto parentId : item->second)
-                    {
-                        auto it = m_folderInfoFromId.find(parentId);
-                        if (it != m_folderInfoFromId.end())
-                        {
-                            ++(it->second.trackCount);
-                        }
-                    }
-                }
             }
             // Checked before the tail block below, not after it, and this is the half that matters.
             //
@@ -406,14 +473,13 @@ namespace jucyaudio
             // track that would have disqualified that folder, a second artist or an empty album title,
             // was simply never reached.
             //
-            // A wrong track count is corrected by the next rebuild. A wrong Albums row is not: the
-            // rebuild finds an album already there and leaves it alone, so it outlives every later
-            // build. That is why this returns rather than writing what it has.
-            if (countStmt.hasError())
+            // A wrong Albums row is not corrected by a later pass: that pass finds an album already
+            // there and leaves it alone, so it outlives every later one. That is why this returns rather
+            // than writing what it has.
+            if (trackStmt.hasError())
             {
-                spdlog::error("buildCacheIfNeeded: the read of Tracks stopped early: {}. No albums are written from a pass that did not "
-                              "finish, and the cache stays invalid.",
-                    m_db.getLastError());
+                spdlog::error(
+                    "discoverAlbums: the read of Tracks stopped early: {}. No albums are written from a pass that did not finish.", m_db.getLastError());
                 return false;
             }
 
@@ -429,41 +495,37 @@ namespace jucyaudio
                     albums.push_back(nai);
                 }
             }
-            spdlog::info("FINISHED recursive track count calculation for {:L} folders and {:L} new albums", m_folderInfoFromId.size(), albums.size());
+            spdlog::info("discoverAlbums: FINISHED with {:L} new albums", albums.size());
+
+            if (m_afterAlbumReadsForTest)
+            {
+                m_afterAlbumReadsForTest();
+            }
 
             if (!albums.empty())
             {
-                if (SqliteTransaction transaction{m_db})
+                SqliteStatement stmt{m_db, "INSERT INTO Albums (album_artist, title, folder_id) VALUES (?, ?, ?)"};
+                for (const auto &item : albums)
                 {
-                    SqliteStatement stmt{m_db, "INSERT INTO Albums (album_artist, title, folder_id) VALUES (?, ?, ?)"};
-                    for (const auto &item : albums)
+                    stmt.addParam(item.albumArtist);
+                    stmt.addParam(item.title);
+                    stmt.addParam(item.folderId);
+                    if (!stmt.execute())
                     {
-                        stmt.addParam(item.albumArtist);
-                        stmt.addParam(item.title);
-                        stmt.addParam(item.folderId);
-                        if (!stmt.execute())
-                        {
-                            spdlog::error("Failed to update folder with ID: {}", item.folderId);
-                            return transaction.rollback();
-                        }
-                        stmt.reset();
-                    }
-                    if (!transaction.commit())
-                    {
-                        spdlog::error("buildCacheIfNeeded: the albums could not be committed: {}. The cache stays invalid.", m_db.getLastError());
+                        // Also the way out when another connection committed since the reads (SQLITE_BUSY_SNAPSHOT)
+                        // or holds the write lock (SQLITE_BUSY). The transaction rolls back as it goes.
+                        spdlog::error("discoverAlbums: could not write the album for folder {}: {}", item.folderId, m_db.getLastError());
                         return false;
                     }
-                }
-                else
-                {
-                    spdlog::error("buildCacheIfNeeded: could not begin the transaction for {} new album(s): {}. The cache stays invalid.",
-                        albums.size(),
-                        m_db.getLastError());
-                    return false;
+                    stmt.reset();
                 }
             }
+            if (!snapshot.commit())
+            {
+                spdlog::error("discoverAlbums: the albums could not be committed: {}", m_db.getLastError());
+                return false;
+            }
 
-            m_isCacheValid = true;
             return true;
         }
 

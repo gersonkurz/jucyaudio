@@ -91,6 +91,10 @@ namespace jucyaudio
 
         void SqliteDatabase::close()
         {
+            // Under the connection's mutex, so a statement another thread is stepping - the album pass
+            // after startup (#73), a scan - finishes before the handle it uses is closed. Every
+            // SqliteStatement holds this mutex for its lifetime, so once it is free none is open.
+            std::lock_guard lock{m_mutex};
             if (m_db)
             {
                 sqlite3_close(m_db);
@@ -100,6 +104,8 @@ namespace jucyaudio
 
         bool SqliteDatabase::open(std::string_view filename)
         {
+            // For the same reason as close(): the handle is replaced here.
+            std::lock_guard lock{m_mutex};
             close();
             int rc = sqlite3_open_v2(filename.data(), &m_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                                      nullptr);
@@ -110,7 +116,7 @@ namespace jucyaudio
                 m_db = nullptr;
                 return false;
             }
-            sqlite3_busy_timeout(m_db, 60000);
+            sqlite3_busy_timeout(m_db, kBusyTimeoutMs);
             return true;
         }
 
