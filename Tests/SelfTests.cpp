@@ -612,6 +612,23 @@ namespace jucyaudio
             using Waveform = EnhancedPlayerComponent::WaveformDisplay;
         };
 
+        /// @brief Where the marker ruler draws its playback line, for the #205 checks.
+        struct MarkerRulerTestAccess
+        {
+            static std::optional<int> lineX(const MarkerRulerComponent &ruler)
+            {
+                return ruler.playbackLineX(ruler.m_playbackPositionMs);
+            }
+            static std::optional<int> markerX(const MarkerRulerComponent &ruler, std::chrono::milliseconds time)
+            {
+                return ruler.getXForTime(time);
+            }
+            static bool markerAt(const MarkerRulerComponent &ruler, int x)
+            {
+                return ruler.findMarkerAtPosition(x).has_value();
+            }
+        };
+
         /// @brief A VU meter's level and peak, for the #145 checks.
         struct VUMeterTestAccess
         {
@@ -15571,6 +15588,60 @@ namespace jucyaudio
                     std::format(
                         "#146: a playback position far past the ruler's duration draws no line and asks for no repaint (repainted: {})", offRulerRepainted));
 
+                // #205: the line follows a new duration without a new position, which only arrives while the mix
+                // plays. 2 s into a mix of 4 s is half way across 1,000 px; once the mix is 6 s long, a third.
+                ui::MarkerRulerComponent growingRuler;
+                growingRuler.setSize(1000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                growingRuler.setMixDuration(std::chrono::milliseconds{4000});
+                growingRuler.setPlaybackPosition(2000.0);
+                const auto lineBefore = ui::MarkerRulerTestAccess::lineX(growingRuler);
+                growingRuler.setMixDuration(std::chrono::milliseconds{6000});
+                const auto lineAfter = ui::MarkerRulerTestAccess::lineX(growingRuler);
+                report.check(lineBefore == 500 && lineAfter == 333,
+                    std::format("#205: the ruler's playback line moves with a new mix length, without a new position (at {} px, then {} px)",
+                        lineBefore.value_or(-1),
+                        lineAfter.value_or(-1)));
+
+                // #205: the ruler keeps its markers while the mix is shortened under them. A marker at 10 h on a mix of
+                // 20 h is half way across; once the mix is 10 ms long its pixel would be 3,600,000,000, which no int
+                // holds, and with no length at all it used to be 0, where it could still be clicked. Off the mix, it is
+                // neither drawn nor found. Painted in each state.
+                using Ruler = ui::MarkerRulerTestAccess;
+                constexpr std::chrono::milliseconds tenHours{10LL * 3600 * 1000};
+                ui::MarkerRulerComponent shrinkingRuler;
+                shrinkingRuler.setSize(1000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                MixMarker farMarker{};
+                farMarker.marker_id = 1;
+                farMarker.position = tenHours;
+                shrinkingRuler.setMarkers({farMarker});
+                juce::Image shrinkingImage{juce::Image::ARGB, 1000, ui::MarkerRulerComponent::RULER_HEIGHT, true};
+                const auto paintShrinking = [&]
+                {
+                    juce::Graphics shrinkingGraphics{shrinkingImage};
+                    shrinkingRuler.paint(shrinkingGraphics);
+                };
+                shrinkingRuler.setMixDuration(2 * tenHours);
+                paintShrinking();
+                const auto xOnMix = Ruler::markerX(shrinkingRuler, tenHours);
+                const bool foundOnMix = Ruler::markerAt(shrinkingRuler, 500);
+                shrinkingRuler.setMixDuration(std::chrono::milliseconds{10});
+                paintShrinking();
+                const auto xShortened = Ruler::markerX(shrinkingRuler, tenHours);
+                const bool foundShortened = Ruler::markerAt(shrinkingRuler, 0) || Ruler::markerAt(shrinkingRuler, 1000);
+                shrinkingRuler.setMixDuration(std::chrono::milliseconds{0});
+                paintShrinking();
+                const auto xEmpty = Ruler::markerX(shrinkingRuler, tenHours);
+                const bool foundEmpty = Ruler::markerAt(shrinkingRuler, 0);
+                report.check(xOnMix == 500 && foundOnMix && !xShortened && !foundShortened && !xEmpty && !foundEmpty,
+                    std::format("#205: a marker past the end of a shortened mix is neither drawn nor clicked (20 h: {} px, found {}; 10 ms: {}, "
+                                "found {}; empty: {}, found {})",
+                        xOnMix.value_or(-1),
+                        foundOnMix,
+                        xShortened ? std::to_string(*xShortened) + " px" : std::string{"off"},
+                        foundShortened,
+                        xEmpty ? std::to_string(*xEmpty) + " px" : std::string{"off"},
+                        foundEmpty));
+
                 juce::AudioFormatManager formats;
                 juce::AudioThumbnailCache thumbnails{1};
                 ui::EnhancedPlayerTestAccess::Waveform waveform{formats, thumbnails};
@@ -16120,6 +16191,36 @@ namespace jucyaudio
                                 }
                             }
                         }
+                        // #205: an attach-point edit lays the tracks out again, and the ruler, which spans the whole
+                        // mix, follows. It used to get its length only when the mix was loaded. The first row's edit
+                        // moves every later track; the last row's takes the timeline's path for the last track alone.
+                        // The ruler is set to a length nothing would compute before each.
+                        if (loader.getMixTracks().size() >= 3)
+                        {
+                            const auto attachEdit = [&](size_t row, Duration_t attachTo)
+                            {
+                                auto edited = loader.getMixTracks()[row];
+                                edited.attachTo = attachTo;
+                                Editor::setRulerLength(editor, std::chrono::milliseconds{1});
+                                timeline.onCueAttachChanged(edited.orderInMix, edited);
+                                return Editor::rulerLength(editor);
+                            };
+                            const auto lengthBefore = loader.calculateMixDuration();
+                            const auto afterFirst = attachEdit(0, loader.getMixTracks()[0].attachTo + Duration_t{2000});
+                            const auto lengthAfterFirst = loader.calculateMixDuration();
+                            const auto lastRow = loader.getMixTracks().size() - 1;
+                            const auto afterLast = attachEdit(lastRow, loader.getMixTracks()[lastRow].attachTo + Duration_t{1000});
+                            const auto lengthAfterLast = loader.calculateMixDuration();
+                            report.check(lengthAfterFirst != lengthBefore && afterFirst == lengthAfterFirst && afterLast == lengthAfterLast,
+                                std::format("#205: an attach-point edit sets the ruler to the mix's new length (first row: mix {} -> {} ms, ruler {} ms; "
+                                            "last row: mix {} ms, ruler {} ms)",
+                                    lengthBefore.count(),
+                                    lengthAfterFirst.count(),
+                                    afterFirst.count(),
+                                    lengthAfterLast.count(),
+                                    afterLast.count()));
+                        }
+
                         const auto rowsBefore = loader.getMixTracks().size();
                         // A value nothing would compute: the rows here all start at zero, so the mix is as long with
                         // one track as with three, and only a refresh can put the computed length back.
@@ -16147,6 +16248,63 @@ namespace jucyaudio
                             std::format("#85: and the removal is undone once Undo is asked for ({} rows)", theTrackLibrary.getMixManager().getMixTracks(undoMixId).size()));
                     }
                     node->release(REFCOUNT_DEBUG_ARGS);
+                }
+            }
+
+            // --- 14b. Removing a mix's last track sets the ruler to zero (#205) ---
+            //
+            // The timeline lays out no tracks then, and the ruler used to keep the length the mix had before.
+            {
+                MixId soloMixId{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo soloMix{};
+                    soloMix.name = "SelfTest Last Track Removed";
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(soloMix, rows))
+                        {
+                            soloMixId = soloMix.mixId;
+                        }
+                    }
+                }
+                report.check(soloMixId > 0, "#205: a mix of one track was created");
+                if (soloMixId > 0)
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(soloMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(node);
+                        const auto lengthLoaded = ui::MixEditorTestAccess::rulerLength(editor);
+                        // Cut (Ctrl+X) on the only track: what the timeline does with it is remove it from the mix.
+                        auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+                        ui::MixTrackComponent *only = nullptr;
+                        for (int i = 0; only == nullptr && i < timeline.getNumChildComponents(); ++i)
+                        {
+                            only = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                        }
+                        if (only != nullptr)
+                        {
+                            timeline.setSelectedTrack(only);
+                            timeline.cutSelectedTrackToClipboard();
+                        }
+                        const auto lengthAfter = ui::MixEditorTestAccess::rulerLength(editor);
+                        const auto rowsLeft = node->getMixProjectLoader().getMixTracks().size();
+                        report.check(lengthLoaded.count() > 0 && only != nullptr && rowsLeft == 0 && lengthAfter.count() == 0,
+                            std::format("#205: removing a mix's only track sets the ruler's length to zero (loaded {} ms, track shown: {}, {} rows "
+                                        "left, then {} ms)",
+                                lengthLoaded.count(),
+                                only != nullptr,
+                                rowsLeft,
+                                lengthAfter.count()));
+                    }
+                    theTrackLibrary.getMixManager().removeMix(soloMixId);
                 }
             }
 

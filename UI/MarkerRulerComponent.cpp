@@ -88,7 +88,12 @@ namespace jucyaudio
             // Draw markers
             for (const auto &marker : m_markers)
             {
-                const auto x = getXForTime(marker.position);
+                const auto markerX = getXForTime(marker.position);
+                if (!markerX)
+                {
+                    continue;
+                }
+                const auto x = *markerX;
 
                 // Determine marker color
                 juce::Colour markerColor = juce::Colours::orange;
@@ -120,7 +125,7 @@ namespace jucyaudio
             }
 
             // Draw playback position indicator
-            if (const auto lineX = playbackLineX(m_playbackPosition))
+            if (const auto lineX = playbackLineX(m_playbackPositionMs))
             {
                 const auto x = static_cast<float>(*lineX);
                 g.setColour(juce::Colours::red);
@@ -201,9 +206,9 @@ namespace jucyaudio
 
         bool MarkerRulerComponent::setPlaybackPosition(double positionMs)
         {
-            const auto oldX = playbackLineX(m_playbackPosition);
-            m_playbackPosition = m_mixDuration.count() > 0 ? positionMs / static_cast<double>(m_mixDuration.count()) : 0.0;
-            if (playbackLineX(m_playbackPosition) == oldX)
+            const auto oldX = playbackLineX(m_playbackPositionMs);
+            m_playbackPositionMs = positionMs;
+            if (playbackLineX(m_playbackPositionMs) == oldX)
             {
                 return false;
             }
@@ -211,9 +216,14 @@ namespace jucyaudio
             return true;
         }
 
-        std::optional<int> MarkerRulerComponent::playbackLineX(double fraction) const
+        std::optional<int> MarkerRulerComponent::playbackLineX(double positionMs) const
         {
-            if (m_mixDuration.count() <= 0 || !std::isfinite(fraction) || fraction <= 0.0 || fraction >= 1.0)
+            if (m_mixDuration.count() <= 0)
+            {
+                return std::nullopt;
+            }
+            const auto fraction = positionMs / static_cast<double>(m_mixDuration.count());
+            if (!std::isfinite(fraction) || fraction <= 0.0 || fraction >= 1.0)
             {
                 return std::nullopt;
             }
@@ -227,7 +237,7 @@ namespace jucyaudio
             for (const auto &marker : m_markers)
             {
                 const auto markerX = getXForTime(marker.position);
-                if (std::abs(markerX - xPos) <= CLICK_TOLERANCE)
+                if (markerX && std::abs(*markerX - xPos) <= CLICK_TOLERANCE)
                 {
                     return marker;
                 }
@@ -236,10 +246,12 @@ namespace jucyaudio
             return std::nullopt;
         }
 
-        int MarkerRulerComponent::getXForTime(std::chrono::milliseconds time) const
+        std::optional<int> MarkerRulerComponent::getXForTime(std::chrono::milliseconds time) const
         {
-            if (m_mixDuration.count() == 0)
-                return 0;
+            if (m_mixDuration.count() <= 0 || time.count() < 0 || time > m_mixDuration)
+            {
+                return std::nullopt;
+            }
 
             const auto ratio = static_cast<double>(time.count()) / static_cast<double>(m_mixDuration.count());
             return static_cast<int>(ratio * getWidth());

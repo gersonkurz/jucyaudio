@@ -143,6 +143,14 @@ namespace jucyaudio
                 notifyMixSummaryChanged();
             };
 
+            // The ruler spans the whole mix, so it follows every new layout of the tracks - an attach or cue edit,
+            // undo, redo - not only populateTimeline (#205). populateTimeline still sets it, for a mix with no
+            // tracks to lay out.
+            m_timeline.onTrackPositionsChanged = [this](Duration_t mixDuration)
+            {
+                m_markerRuler.setMixDuration(mixDuration);
+            };
+
             m_timeline.onShowTrackInLibraryRequested = [this](TrackId trackId)
             {
                 if (m_onShowTrackInLibrary)

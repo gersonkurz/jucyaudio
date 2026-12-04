@@ -95,7 +95,9 @@ namespace jucyaudio
             std::function<void(TrackId)> onSelectedTrackChanged; // drives the genre cloud's context album
             std::function<void(TrackId)> onPlayingTrackChanged;  // fires when the playhead enters a different track
             std::function<void()> onZoomChanged;
-
+            /// The tracks were laid out again from the mix's rows, which can change how long the mix is. Given that
+            /// length, as calculateMixDuration computes it.
+            std::function<void(Duration_t)> onTrackPositionsChanged;
 
             /**
              * @brief Sets the currently selected track, handling the repainting of components.
@@ -361,6 +363,7 @@ namespace jucyaudio
              * the first track's cueStart changes, which affects the global offset.
              */
             void recalculateTrackPositions();
+            void notifyTrackPositionsChanged();
 
             /**
              * @brief Re-copies each TrackView's mix and track data from the loader.

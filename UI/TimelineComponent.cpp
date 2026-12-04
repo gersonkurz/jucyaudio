@@ -1083,6 +1083,7 @@ namespace jucyaudio
                 // Trigger a layout update to reposition the component
                 resized();
                 repaint();
+                notifyTrackPositionsChanged();
             }
         }
 
@@ -1195,6 +1196,8 @@ namespace jucyaudio
             if (!m_mixLoader || m_trackViews.empty())
             {
                 spdlog::warn("TimelineComponent::recalculateTrackPositions - No loader or tracks");
+                // Nothing to lay out, but the mix still has a length: zero once its last track is gone (#205).
+                notifyTrackPositionsChanged();
                 return;
             }
 
@@ -1254,6 +1257,15 @@ namespace jucyaudio
                 {
                     view.component->updateMixTrackData(view.mixTrackData);
                 }
+            }
+            notifyTrackPositionsChanged();
+        }
+
+        void TimelineComponent::notifyTrackPositionsChanged()
+        {
+            if (onTrackPositionsChanged && m_mixLoader)
+            {
+                onTrackPositionsChanged(m_mixLoader->calculateMixDuration());
             }
         }
 

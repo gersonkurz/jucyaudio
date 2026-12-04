@@ -52,17 +52,21 @@ namespace jucyaudio
             static constexpr int RULER_HEIGHT = 30;
 
         private:
+            friend struct MarkerRulerTestAccess;
             std::optional<database::MixMarker> findMarkerAtPosition(int xPos) const;
-            int getXForTime(std::chrono::milliseconds time) const;
+            /// Where a time in the mix is on the ruler, or none for a time outside the mix - a marker the mix has been
+            /// shortened past, say - and while there is no duration. Inside, the product is at most the width.
+            std::optional<int> getXForTime(std::chrono::milliseconds time) const;
             std::chrono::milliseconds getTimeForX(int xPos) const;
-            /// The pixel the playback line is drawn at for a fraction of the mix, or none: for a fraction that is not
-            /// finite, not above 0, or not below 1 - a position past the end of a duration that is out of date, say -
-            /// and while there is no duration. Below 1, the product is below the width before it is converted.
-            std::optional<int> playbackLineX(double fraction) const;
+            /// The pixel the playback line is drawn at for a position in the mix, or none: while there is no duration,
+            /// and for a position that is not finite, not after the start, or not before the end - past the end of a
+            /// duration that is out of date, say. Inside the mix, the product is below the width before it is converted.
+            /// From the position and the current duration, so a new duration moves the line without a new position.
+            std::optional<int> playbackLineX(double positionMs) const;
 
             std::vector<database::MixMarker> m_markers;
             std::chrono::milliseconds m_mixDuration{0};
-            double m_playbackPosition{0.0};
+            double m_playbackPositionMs{0.0};
             std::optional<MarkerId> m_hoveredMarkerId;
             juce::String m_currentTooltip;
             mutable juce::Image m_tickCache;
