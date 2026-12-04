@@ -416,6 +416,41 @@ namespace jucyaudio
             {
                 return component.m_gainSlider;
             }
+
+            /// The marker a mouse-down took for dragging, by name ("none" if it took none), and a marker's x.
+            static std::string draggedMarker(const MixTrackComponent &component)
+            {
+                using enum MixTrackComponent::MarkerType;
+                switch (component.m_draggedMarker)
+                {
+                case CueStart:
+                    return "cue start";
+                case CueEnd:
+                    return "cue end";
+                case AttachFrom:
+                    return "attach from";
+                case AttachTo:
+                    return "attach to";
+                default:
+                    return "none";
+                }
+            }
+            static int cueStartX(const MixTrackComponent &component)
+            {
+                return component.getMarkerXPosition(MixTrackComponent::MarkerType::CueStart);
+            }
+            static int cueEndX(const MixTrackComponent &component)
+            {
+                return component.getMarkerXPosition(MixTrackComponent::MarkerType::CueEnd);
+            }
+            static int attachFromX(const MixTrackComponent &component)
+            {
+                return component.getMarkerXPosition(MixTrackComponent::MarkerType::AttachFrom);
+            }
+            static int attachToX(const MixTrackComponent &component)
+            {
+                return component.getMarkerXPosition(MixTrackComponent::MarkerType::AttachTo);
+            }
         };
     } // namespace ui
 
@@ -16594,6 +16629,90 @@ namespace jucyaudio
                                         std::format("#208: a cue end dragged with a cue start of 1 s is stored where it was dropped ({} ms, expected {} ms)",
                                             storedCueEnd ? std::to_string(storedCueEnd->count()) : std::string{"none"},
                                             expected.count()));
+                                }
+
+                                // #211: a click takes the nearest marker. An attach marker on top of a cue edge takes the
+                                // click, and with Alt held the cue edge does; a cue edge a few pixels from an attach marker
+                                // takes a click on itself, which the attach marker's wider reach used to take.
+                                {
+                                    auto mixTrack = loader.getMixTracks().front();
+                                    mixTrack.cueStart = Duration_t{0};
+                                    mixTrack.cueEnd = Duration_t{0};
+                                    mixTrack.attachFrom = Duration_t{0};
+                                    // 1,000 px for the track's length: 16 ms are 8 px at 2 s, inside the attach marker's 10 px.
+                                    mixTrack.attachTo = trackInfo->duration - Duration_t{16};
+                                    ui::MixTrackComponent view{mixTrack, *trackInfo, formats, thumbnails};
+                                    view.setSize(1000, ui::MixTrackComponent::TOTAL_COMPONENT_HEIGHT);
+                                    view.onCueAttachChanged = [](int, const MixTrack &) {};
+                                    juce::Component &asComponent = view;
+                                    // The marker a mouse-down at x takes, with or without Alt; released where it was pressed.
+                                    const auto grabbed = [&](int x, bool alt)
+                                    {
+                                        const auto now = juce::Time::getCurrentTime();
+                                        const juce::Point<float> at{static_cast<float>(x), static_cast<float>(view.getHeight() - 10)};
+                                        const auto mods = juce::ModifierKeys{
+                                            juce::ModifierKeys::leftButtonModifier | (alt ? juce::ModifierKeys::altModifier : juce::ModifierKeys::noModifiers)};
+                                        const auto event = [&](bool up)
+                                        {
+                                            return juce::MouseEvent{mouse,
+                                                at,
+                                                up ? juce::ModifierKeys{} : mods,
+                                                juce::MouseInputSource::defaultPressure,
+                                                juce::MouseInputSource::defaultOrientation,
+                                                juce::MouseInputSource::defaultRotation,
+                                                juce::MouseInputSource::defaultTiltX,
+                                                juce::MouseInputSource::defaultTiltY,
+                                                &view,
+                                                &view,
+                                                now,
+                                                at,
+                                                now,
+                                                1,
+                                                false};
+                                        };
+                                        asComponent.mouseDown(event(false));
+                                        const auto name = ui::MixTrackComponentTestAccess::draggedMarker(view);
+                                        asComponent.mouseUp(event(true));
+                                        return name;
+                                    };
+                                    const auto startX = ui::MixTrackComponentTestAccess::cueStartX(view);
+                                    const auto endX = ui::MixTrackComponentTestAccess::cueEndX(view);
+                                    const auto attachFromX = ui::MixTrackComponentTestAccess::attachFromX(view);
+                                    const auto attachToX = ui::MixTrackComponentTestAccess::attachToX(view);
+                                    const auto onStart = grabbed(startX, false);
+                                    const auto onStartAlt = grabbed(startX, true);
+                                    // The cue end's marker is drawn at the view's width, one pixel past the last one a click can
+                                    // land on; that pixel is 1 px from the cue end and 7 px from the attach marker.
+                                    const auto clickEndX = std::min(endX, view.getWidth() - 1);
+                                    const auto onEnd = grabbed(clickEndX, false);
+                                    const auto onAttachTo = grabbed(attachToX, false);
+                                    // Halfway between the attach-to marker and the cue end, 4 px from each: Alt changes nothing,
+                                    // because the two are not on top of each other.
+                                    const auto halfwayX = (attachToX + endX) / 2;
+                                    const auto halfwayAlt = grabbed(halfwayX, true);
+                                    report.check(attachFromX == startX && onStart == "attach from" && onStartAlt == "cue start",
+                                        std::format("#211: where an attach marker lies on a cue edge, a click takes the attach marker and an Alt-click the cue "
+                                                    "edge (both at {} px and {} px: '{}', with Alt: '{}')",
+                                            startX,
+                                            attachFromX,
+                                            onStart,
+                                            onStartAlt));
+                                    report.check(endX - attachToX >= 6 && endX - attachToX <= 10 && onEnd == "cue end" && onAttachTo == "attach to",
+                                        std::format("#211: a cue edge {} px from an attach marker takes a click on itself, and the attach marker one on itself "
+                                                    "(cue end at {} px, clicked at {} px: '{}', attach-to at {} px: '{}')",
+                                            endX - attachToX,
+                                            endX,
+                                            clickEndX,
+                                            onEnd,
+                                            attachToX,
+                                            onAttachTo));
+                                    report.check(halfwayX - attachToX == endX - halfwayX && halfwayAlt == "attach to",
+                                        std::format(
+                                            "#211: Alt takes a cue edge only from an attach marker on top of it, not from one beside it with the pointer "
+                                            "halfway between ({} px from each, at {} px: '{}')",
+                                            halfwayX - attachToX,
+                                            halfwayX,
+                                            halfwayAlt));
                                 }
                             }
                         }

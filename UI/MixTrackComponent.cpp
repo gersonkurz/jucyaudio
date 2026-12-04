@@ -6,6 +6,8 @@
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
 #include <spdlog/spdlog.h>
+#include <array>
+#include <limits>
 
 namespace jucyaudio
 {
@@ -511,7 +513,7 @@ namespace jucyaudio
             return result;
         }
 
-        MixTrackComponent::MarkerType MixTrackComponent::hitTestMarker(juce::Point<int> mousePos) const
+        MixTrackComponent::MarkerType MixTrackComponent::hitTestMarker(juce::Point<int> mousePos, bool preferCueEdge) const
         {
             auto bounds = getLocalBounds();
             auto waveformArea = bounds.removeFromBottom(WAVEFORM_SECTION_HEIGHT);
@@ -520,29 +522,40 @@ namespace jucyaudio
             if (!waveformArea.contains(mousePos))
                 return MarkerType::None;
 
-            const int hitThreshold = 5; // pixels for cue edges
-            const int attachHitThreshold = 10; // larger threshold for attach markers (easier to grab)
-
-            // Test each marker with appropriate threshold
-            auto testMarker = [&](MarkerType type, int threshold) -> bool
+            // The nearest marker within its own reach wins; attach markers reach further, so they are easier to grab.
+            // Where an attach marker and a cue edge are equally near - on top of each other, as a clamped attach point
+            // or the first track's attach-from at its cue start is - the attach marker wins, and with Alt (Option on
+            // macOS) held the cue edge does, so the edge can be moved without moving the transition first (#211).
+            struct Candidate
             {
-                const int markerX = getMarkerXPosition(type);
-                return std::abs(mousePos.x - markerX) <= threshold;
+                MarkerType type;
+                int reach;
+                bool isCueEdge;
             };
-
-            // Test attach markers first with larger threshold (highest priority)
-            if (testMarker(MarkerType::AttachFrom, attachHitThreshold))
-                return MarkerType::AttachFrom;
-            if (testMarker(MarkerType::AttachTo, attachHitThreshold))
-                return MarkerType::AttachTo;
-
-            // Test cue edges with normal threshold
-            if (testMarker(MarkerType::CueStart, hitThreshold))
-                return MarkerType::CueStart;
-            if (testMarker(MarkerType::CueEnd, hitThreshold))
-                return MarkerType::CueEnd;
-
-            return MarkerType::None;
+            constexpr std::array candidates{Candidate{MarkerType::AttachFrom, 10, false},
+                Candidate{MarkerType::AttachTo, 10, false},
+                Candidate{MarkerType::CueStart, 5, true},
+                Candidate{MarkerType::CueEnd, 5, true}};
+            auto best = MarkerType::None;
+            auto bestDistance = std::numeric_limits<int>::max();
+            int bestX = 0;
+            bool bestIsCueEdge = false;
+            for (const auto &candidate : candidates)
+            {
+                const int x = getMarkerXPosition(candidate.type);
+                const int distance = std::abs(mousePos.x - x);
+                // Only for markers drawn at the same x: two markers a few pixels apart with the pointer halfway between
+                // stay with the earlier candidate, Alt or not.
+                const bool tieGoesToIt = preferCueEdge && candidate.isCueEdge && !bestIsCueEdge && best != MarkerType::None && x == bestX;
+                if (distance <= candidate.reach && (distance < bestDistance || tieGoesToIt))
+                {
+                    best = candidate.type;
+                    bestDistance = distance;
+                    bestX = x;
+                    bestIsCueEdge = candidate.isCueEdge;
+                }
+            }
+            return best;
         }
 
         Duration_t MixTrackComponent::xToTime(int x, bool clampToComponentBounds) const
@@ -621,8 +634,8 @@ namespace jucyaudio
                     }
                 }
 
-                // --- Priority 1: Check for ATTACH markers first (most important for mixing workflow) ---
-                const auto markerHit = hitTestMarker(event.position.toInt());
+                // --- Priority 1: the nearest marker; on a tie the attach marker, or the cue edge with Alt held (#211) ---
+                const auto markerHit = hitTestMarker(event.position.toInt(), event.mods.isAltDown());
                 if (markerHit == MarkerType::AttachFrom || markerHit == MarkerType::AttachTo)
                 {
                     m_draggedMarker = markerHit;
@@ -977,8 +990,8 @@ namespace jucyaudio
         {
             bool needsRepaint = false;
 
-            // Check for marker hover first (attach markers have highest priority)
-            const auto hoveredMarker = hitTestMarker(event.position.toInt());
+            // Check for marker hover first: the marker a click here would take (#211)
+            const auto hoveredMarker = hitTestMarker(event.position.toInt(), event.mods.isAltDown());
             if (hoveredMarker != m_hoveredMarker)
             {
                 m_hoveredMarker = hoveredMarker;

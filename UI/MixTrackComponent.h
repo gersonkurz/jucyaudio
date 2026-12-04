@@ -327,14 +327,15 @@ namespace jucyaudio
             /**
              * @brief Tests if the mouse position is over a draggable marker.
              *
-             * This function checks if the mouse is within the hit threshold (5 pixels) of any
-             * marker line (CueStart, CueEnd, AttachFrom, AttachTo). It only tests within the
+             * This function checks if the mouse is within reach of any marker line (5 pixels for
+             * CueStart and CueEnd, 10 for AttachFrom and AttachTo) and takes the nearest. It only tests within the
              * waveform area of the component.
              *
              * @param mousePos The mouse position to test, in component coordinates.
-             * @return The type of marker under the mouse, or MarkerType::None if no hit.
+             * @param preferCueEdge Where a cue edge and an attach marker are equally near, take the cue edge (Alt held).
+             * @return The nearest marker within its reach, or MarkerType::None if no hit.
              */
-            MarkerType hitTestMarker(juce::Point<int> mousePos) const;
+            MarkerType hitTestMarker(juce::Point<int> mousePos, bool preferCueEdge = false) const;
 
             /**
              * @brief Converts a logical marker type into a horizontal pixel coordinate within the component.
