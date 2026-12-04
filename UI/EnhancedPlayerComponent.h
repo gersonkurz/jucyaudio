@@ -98,7 +98,10 @@ namespace jucyaudio
                 }
 
                 void loadFile(const juce::File &file);
-                void setPlaybackPosition(double position);
+                /// Repaints only when what paint() draws from the position changes: the played width or the
+                /// playhead's pixel. It is set at 20 Hz, and a repaint draws the whole thumbnail twice (#146).
+                /// Returns whether it repainted.
+                bool setPlaybackPosition(double position);
                 void setMarkers(const std::vector<database::TrackMarker> &markers);
                 const std::vector<database::TrackMarker> &getMarkers() const
                 {
@@ -181,6 +184,7 @@ namespace jucyaudio
             void playPauseButtonClicked();
             void stopButtonClicked();
 
+            friend struct EnhancedPlayerTestAccess;
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(EnhancedPlayerComponent)
         };
     } // namespace ui

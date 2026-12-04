@@ -20,15 +20,15 @@
 
 #include <Database/Includes/Constants.h>
 #include <Database/Includes/TrackInfo.h>
-#include <nlohmann/json.hpp>
+#include <atomic>
 #include <filesystem>
+#include <nlohmann/json.hpp>
 #include <optional>
 #include <vector>
 
 namespace juce
 {
-    template <typename>
-    class AudioBuffer;
+    class AudioFormatReader;
 }
 
 namespace jucyaudio::database::background_tasks
@@ -45,6 +45,17 @@ namespace jucyaudio::database::background_tasks
     constexpr float OUTRO_SEARCH_RANGE = 0.25f;
     constexpr float FALLBACK_PERCENTAGE = 0.15f;
 
+    /// @brief Why analyzeFile or analyzeReader returned a result that is not valid.
+    enum class EnergyAnalysisFailure
+    {
+        None,        ///< The analysis succeeded, or the result did not come from one.
+        FileMissing, ///< The path is not a file.
+        OpenFailed,  ///< No decoder could open the file.
+        Unsupported, ///< The header's sample rate, channel count or length is outside what is analyzed.
+        ReadFailed,  ///< The decoder reported a failed read part-way.
+        Cancelled    ///< The caller's cancel flag was set.
+    };
+
     struct EnergyAnalysisResult
     {
         int version = ENERGY_ANALYSIS_VERSION;
@@ -54,6 +65,7 @@ namespace jucyaudio::database::background_tasks
         Duration_t introEnd{0};
         Duration_t outroStart{0};
         bool isValid = false;
+        EnergyAnalysisFailure failure{EnergyAnalysisFailure::None}; // not stored with the result
 
         nlohmann::json toJson() const;
         static EnergyAnalysisResult fromJson(const nlohmann::json& j);
@@ -63,26 +75,26 @@ namespace jucyaudio::database::background_tasks
     class EnergyAnalyzer
     {
     public:
-        static EnergyAnalysisResult analyzeFile(const std::filesystem::path& filepath);
-        static EnergyAnalysisResult analyzeFile(const std::filesystem::path& filepath,
-                                                std::vector<unsigned char>* waveformBlobOut);
-        static EnergyAnalysisResult analyzeBuffer(const juce::AudioBuffer<float>& buffer,
-                                                  double sampleRate,
-                                                  Duration_t trackDuration);
-        static bool hasValidCachedData(const TrackInfo& trackInfo);
+        /// @brief Analyzes a file, and builds its waveform in the same pass when asked to.
+        /// @param waveformBlobOut If not null, receives the serialized waveform; empty unless the result is valid.
+        /// @param shouldCancel If not null, read between blocks. Once it is set the analysis stops and the
+        ///        result is not valid; the caller, which owns the flag, knows why.
+        /// @return A result with isValid false if the file could not be opened or decoded, if what it says
+        ///         about itself is outside what is analyzed (see the limits in the .cpp), or on cancel.
+        static EnergyAnalysisResult analyzeFile(
+            const std::filesystem::path &filepath, std::vector<unsigned char> *waveformBlobOut = nullptr, const std::atomic<bool> *shouldCancel = nullptr);
+
+        /// @brief The same, from an open reader. The file is decoded a block at a time, so the memory
+        ///        needed does not depend on its length.
+        static EnergyAnalysisResult analyzeReader(
+            juce::AudioFormatReader &reader, std::vector<unsigned char> *waveformBlobOut = nullptr, const std::atomic<bool> *shouldCancel = nullptr);
+        static bool hasValidCachedData(const TrackInfo &trackInfo);
         static std::optional<EnergyAnalysisResult> getCachedData(const TrackInfo& trackInfo);
 
     private:
-        static std::vector<float> calculateEnergyContour(const juce::AudioBuffer<float>& buffer,
-                                                         double sampleRate);
-        static std::vector<Duration_t> detectPhraseBoundaries(const std::vector<float>& energyContour,
-                                                              int windowSizeMs);
-        static Duration_t calculateIntroEnd(const std::vector<float>& energyContour,
-                                            int windowSizeMs,
-                                            Duration_t trackDuration);
-        static Duration_t calculateOutroStart(const std::vector<float>& energyContour,
-                                              int windowSizeMs,
-                                              Duration_t trackDuration);
+        static std::vector<Duration_t> detectPhraseBoundaries(const std::vector<float> &energyContour, int windowSizeMs);
+        static Duration_t calculateIntroEnd(const std::vector<float> &energyContour, int windowSizeMs, Duration_t trackDuration);
+        static Duration_t calculateOutroStart(const std::vector<float> &energyContour, int windowSizeMs, Duration_t trackDuration);
     };
 
 } // namespace jucyaudio::database::background_tasks

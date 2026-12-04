@@ -250,84 +250,145 @@ namespace jucyaudio
                     tracksSkipped++;
                 };
 
-                // Worker threads pool
+                // Worker threads pool. Reserved, so adding a worker never reallocates: a thread that started is in the
+                // vector before the next one is attempted.
                 std::vector<std::thread> workers;
+                workers.reserve(numWorkerThreads);
+
+                // Whatever leaves this function - the normal end, or an exception from a worker start or from the
+                // coordinator below - finds no joinable thread: destroying one calls std::terminate, before run() can
+                // report anything (#160). On the normal path the explicit joins below have already run and this does
+                // nothing; otherwise the workers stop after their current track and are joined here.
+                std::atomic<bool> stopWorkers{false};
+                struct JoinWorkersOnExit
+                {
+                    std::vector<std::thread> &threads;
+                    std::atomic<bool> &stop;
+                    ~JoinWorkersOnExit()
+                    {
+                        stop = true;
+                        for (auto &thread : threads)
+                        {
+                            if (thread.joinable())
+                            {
+                                thread.join();
+                            }
+                        }
+                    }
+                } joinWorkersOnExit{workers, stopWorkers};
 
                 // --- Worker Threads ---
+                // Starting a thread can fail (std::system_error). That used to unwind past the workers already running
+                // - joinable std::thread objects, whose destructor calls std::terminate (#160). The workers share one
+                // queue, so the ones that did start still analyse every track; only none at all is a failure.
                 for (size_t i = 0; i < numWorkerThreads; ++i)
                 {
-                    workers.emplace_back(
-                        [&]
-                        {
-                            juce::AudioFormatManager formatManager;
-                            formatManager.registerBasicFormats();
-
-                            while (!shouldCancel)
+                    try
+                    {
+                        m_beforeWorkerStart(i);
+                        workers.emplace_back(
+                            [&]
                             {
-                                // Get next track to process
-                                size_t trackIndex = nextTrackIndex.fetch_add(1);
-                                if (trackIndex >= tracksToProcess.size())
-                                {
-                                    break; // No more tracks
-                                }
+                                juce::AudioFormatManager formatManager;
+                                formatManager.registerBasicFormats();
 
-                                const auto trackInfo = tracksToProcess[trackIndex];
-                                // analyzeTrack never throws; resolving the path can, and an exception
-                                // leaving a worker thread would terminate the application.
-                                TrackAnalysis outcome;
-                                try
+                                while (!shouldCancel && !stopWorkers)
                                 {
-                                    const auto trackPath = trackInfo->reconstructFullPath();
-                                    const auto extension = trackPath.extension().string();
-                                    if ((extension == ".mp3" || extension == ".MP3") && !Mp3QuickCheck::checkMp3File(trackPath).has_value())
+                                    // Get next track to process
+                                    size_t trackIndex = nextTrackIndex.fetch_add(1);
+                                    if (trackIndex >= tracksToProcess.size())
                                     {
-                                        // A policy skip: larger than 50 MB, below 64 kbps, or a VBR file over 30 MB.
-                                        // Here rather than in analyzeTrack, which the background analyzer shares
-                                        // and which has never applied it there.
-                                        outcome = TrackAnalysis{std::nullopt, SkipReason::Mp3PreCheck, {}};
+                                        break; // No more tracks
+                                    }
+
+                                    const auto trackInfo = tracksToProcess[trackIndex];
+                                    // analyzeTrack never throws; resolving the path can, and an exception
+                                    // leaving a worker thread would terminate the application.
+                                    TrackAnalysis outcome;
+                                    try
+                                    {
+                                        const auto trackPath = trackInfo->reconstructFullPath();
+                                        const auto extension = trackPath.extension().string();
+                                        if ((extension == ".mp3" || extension == ".MP3") && !Mp3QuickCheck::checkMp3File(trackPath).has_value())
+                                        {
+                                            // A policy skip: larger than 50 MB, below 64 kbps, or a VBR file over 30 MB.
+                                            // Here rather than in analyzeTrack, which the background analyzer shares
+                                            // and which has never applied it there.
+                                            outcome = TrackAnalysis{std::nullopt, SkipReason::Mp3PreCheck, {}};
+                                        }
+                                        else
+                                        {
+                                            outcome = analyzeTrack(formatManager, trackPath);
+                                        }
+                                    }
+                                    catch (const std::exception &e)
+                                    {
+                                        outcome = TrackAnalysis{std::nullopt, SkipReason::ReadError, e.what()};
+                                    }
+                                    catch (...)
+                                    {
+                                        outcome = TrackAnalysis{std::nullopt, SkipReason::ReadError, "unknown exception"};
+                                    }
+
+                                    // A cancel that arrived while this track was being read: drop the result.
+                                    if (shouldCancel)
+                                        break;
+
+                                    if (outcome.metadata.has_value())
+                                    {
+                                        {
+                                            std::lock_guard<std::mutex> lock(resultsMutex);
+                                            resultsQueue.push({trackInfo->trackId, *outcome.metadata});
+                                        }
+                                        tracksAnalyzed++;
                                     }
                                     else
                                     {
-                                        outcome = analyzeTrack(formatManager, trackPath);
+                                        skip(*trackInfo, outcome.reason, std::move(outcome.detail));
                                     }
-                                }
-                                catch (const std::exception &e)
-                                {
-                                    outcome = TrackAnalysis{std::nullopt, SkipReason::ReadError, e.what()};
-                                }
-                                catch (...)
-                                {
-                                    outcome = TrackAnalysis{std::nullopt, SkipReason::ReadError, "unknown exception"};
+
+                                    tracksProcessed++;
                                 }
 
-                                // A cancel that arrived while this track was being read: drop the result.
-                                if (shouldCancel)
-                                    break;
-
-                                if (outcome.metadata.has_value())
-                                {
-                                    {
-                                        std::lock_guard<std::mutex> lock(resultsMutex);
-                                        resultsQueue.push({trackInfo->trackId, *outcome.metadata});
-                                    }
-                                    tracksAnalyzed++;
-                                }
-                                else
-                                {
-                                    skip(*trackInfo, outcome.reason, std::move(outcome.detail));
-                                }
-
-                                tracksProcessed++;
-                            }
-
-                            spdlog::debug("Worker thread exiting (cancel={}, processed={})", shouldCancel.load(), tracksProcessed.load());
-                        });
+                                spdlog::debug("Worker thread exiting (cancel={}, processed={})", shouldCancel.load(), tracksProcessed.load());
+                            });
+                    }
+                    catch (const std::system_error &e)
+                    {
+                        spdlog::warn("BPM Analysis: started {} of {} worker threads: {}", workers.size(), numWorkerThreads, e.what());
+                        break;
+                    }
+                }
+                if (workers.empty())
+                {
+                    completionCb(false, "BPM analysis could not start a worker thread.");
+                    return;
                 }
 
                 // --- Main thread: collect results and commit in batches ---
                 size_t tracksWritten = 0;
                 std::vector<std::pair<TrackId, AudioMetadata>> resultsBatch;
                 resultsBatch.reserve(batchSize);
+
+                // A batch is one transaction: counted as written only when it committed. A failed one is dropped
+                // - its tracks stay unanalysed and are picked up by the next run - and said so at the end, instead
+                // of being counted as saved (#114).
+                size_t tracksNotSaved = 0;
+                std::string saveError;
+                const auto commitBatch = [&]()
+                {
+                    if (const auto result = theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch); result.isOk())
+                    {
+                        tracksWritten += resultsBatch.size();
+                    }
+                    else
+                    {
+                        spdlog::error("BPM Analysis: could not save {} analysed tracks: {}", resultsBatch.size(), result.errorMessage);
+                        tracksNotSaved += resultsBatch.size();
+                        saveError = result.errorMessage;
+                    }
+                    resultsBatch.clear();
+                };
 
                 BatchClock clock{m_now()};
 
@@ -373,9 +434,7 @@ namespace jucyaudio
 
                     if (shouldCommit && !resultsBatch.empty())
                     {
-                        theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch);
-                        tracksWritten += resultsBatch.size();
-                        resultsBatch.clear();
+                        commitBatch();
                         clock.committed(now);
                     }
 
@@ -394,7 +453,7 @@ namespace jucyaudio
                     }
 
                     // Check if we're done
-                    if (allDone && tracksWritten >= tracksAnalyzed)
+                    if (allDone && tracksWritten + tracksNotSaved >= tracksAnalyzed)
                     {
                         spdlog::info("All tracks processed. Processed: {}, Written: {}, Analyzed: {}, Skipped: {}",
                             tracksProcessed.load(),
@@ -428,14 +487,16 @@ namespace jucyaudio
                 if (!resultsBatch.empty() && !shouldCancel)
                 {
                     spdlog::debug("Committing final {} results", resultsBatch.size());
-                    theTrackLibrary.getTrackDatabase().updateTrackBpm(resultsBatch);
-                    tracksWritten += resultsBatch.size();
+                    commitBatch();
                 }
 
                 // The workers are joined, so this is the only thread left touching the list.
                 m_skippedTracks = std::move(skippedTracks);
 
                 // Final status
+                const auto notSavedNote =
+                    tracksNotSaved == 0 ? std::string{}
+                                        : std::format(" {} analysed tracks could not be saved: {}", ui::formatStandardStringNumber(tracksNotSaved), saveError);
                 if (shouldCancel)
                 {
                     std::string finalStatus = std::format("Cancelled. Analyzed {} / {} tracks.",
@@ -445,21 +506,24 @@ namespace jucyaudio
                     {
                         finalStatus += " " + summarizeSkippedTracks(m_skippedTracks);
                     }
+                    finalStatus += notSavedNote;
                     spdlog::info("BPM Analysis cancelled: {} analyzed, {} skipped", tracksWritten, m_skippedTracks.size());
                     completionCb(false, finalStatus);
                 }
                 else
                 {
-                    std::string finalStatus = std::format("Successfully analyzed {} / {} tracks.",
+                    std::string finalStatus = std::format("{} {} / {} tracks.",
+                        tracksNotSaved == 0 ? "Successfully analyzed" : "Analyzed",
                         ui::formatStandardStringNumber(tracksWritten),
                         ui::formatStandardStringNumber(nrTracksToProcess));
                     if (!m_skippedTracks.empty())
                     {
                         finalStatus += " " + summarizeSkippedTracks(m_skippedTracks);
                     }
-                    spdlog::info("BPM Analysis complete: {} analyzed, {} skipped", tracksWritten, m_skippedTracks.size());
+                    finalStatus += notSavedNote;
+                    spdlog::info("BPM Analysis complete: {} analyzed, {} skipped, {} not saved", tracksWritten, m_skippedTracks.size(), tracksNotSaved);
                     progressCb(100, finalStatus);
-                    completionCb(true, finalStatus);
+                    completionCb(tracksNotSaved == 0, finalStatus);
                 }
             }
         } // namespace background_tasks

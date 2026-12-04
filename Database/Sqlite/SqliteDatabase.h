@@ -30,6 +30,9 @@ namespace jucyaudio
             bool open(std::string_view filename);
             void close();
             bool execute(std::string_view statement); //-V1071
+            /// @brief The same, and on failure @p errorOut is this statement's error, read before the connection is
+            ///        released. getLastError() afterwards can already hold another thread's (#169).
+            bool execute(std::string_view statement, std::string &errorOut);
 
             bool isValid() const
             {
@@ -37,6 +40,12 @@ namespace jucyaudio
             }
 
             bool doesTableExist(std::string_view name);
+
+            /// @brief Whether the connection has a transaction open. SQLite ends one by itself on some errors.
+            bool isInTransaction() const
+            {
+                return m_db != nullptr && sqlite3_get_autocommit(m_db) == 0;
+            }
 
             auto getLastInsertRowId() const
             {

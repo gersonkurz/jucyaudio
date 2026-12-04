@@ -19,6 +19,14 @@ namespace jucyaudio
         {
             // Add the overlay as a child component
             addAndMakeVisible(m_dropOverlay);
+
+            m_requestReorder = [this](const std::vector<int> &sourceRows, int targetRow)
+            {
+                if (auto *dataView = findParentComponentOfClass<DataViewComponent>())
+                {
+                    dataView->handleTracksReorder(sourceRows, targetRow);
+                }
+            };
         }
 
         void ScalableTableListBox::mouseWheelMove(const juce::MouseEvent &event, const juce::MouseWheelDetails &wheel)
@@ -71,7 +79,15 @@ namespace jucyaudio
         void ScalableTableListBox::itemDragMove(const SourceDetails &dragSourceDetails)
         {
             auto pos = dragSourceDetails.localPosition.toInt();
-            auto row = getRowContainingPosition(pos.x, pos.y);
+            // Only over the rows themselves: getRowContainingPosition checks x but not y, so just above the first row -
+            // over the column header - integer division makes it row 0, and the viewport's own bounds include its
+            // scrollbars, where a release also found a row (#161). The visible row content is the viewport's area
+            // without them.
+            const auto *viewport = getViewport();
+            const bool overRows =
+                viewport != nullptr &&
+                juce::Rectangle<int>{viewport->getX(), viewport->getY(), viewport->getMaximumVisibleWidth(), viewport->getMaximumVisibleHeight()}.contains(pos);
+            auto row = overRows ? getRowContainingPosition(pos.x, pos.y) : -1;
 
             if (row >= 0)
             {
@@ -79,26 +95,24 @@ namespace jucyaudio
                 auto rowPos = getRowPosition(row, true);
                 auto rowHeight = getRowHeight();
                 auto relativeY = pos.y - rowPos.getY();
-                m_insertAbove = relativeY < rowHeight / 2;
+                const bool insertAbove = relativeY < rowHeight / 2;
 
-                // Check if the position changed
-                bool positionChanged = (row != m_dropTargetRow);
-                bool sideChanged = false;
-
-                if (row == m_dropTargetRow)
-                {
-                    // Same row, check if we switched from above to below or vice versa
-                    bool newInsertAbove = relativeY < rowHeight / 2;
-                    sideChanged = (newInsertAbove != m_insertAbove);
-                    m_insertAbove = newInsertAbove;
-                }
-
-                if (positionChanged || sideChanged)
+                // A new row, or the other half of the same one. Compared before m_insertAbove is updated: it was
+                // assigned first, so crossing the middle of a row never moved the marker while the drop used the
+                // new side (#121).
+                if (row != m_dropTargetRow || insertAbove != m_insertAbove)
                 {
                     m_dropTargetRow = row;
-                    auto y = m_insertAbove ? rowPos.getY() : rowPos.getBottom();
-                    m_dropOverlay.setDropPosition(y);
+                    m_insertAbove = insertAbove;
+                    m_dropOverlay.setDropPosition(insertAbove ? rowPos.getY() : rowPos.getBottom());
                 }
+            }
+            else if (m_dropTargetRow >= 0)
+            {
+                // Over no row - the blank space below the last one. No target: the row the pointer last crossed kept
+                // its marker, and a release here moved the dragged rows there (#161).
+                m_dropTargetRow = -1;
+                m_dropOverlay.clearDropPosition();
             }
         }
 
@@ -111,6 +125,9 @@ namespace jucyaudio
 
         void ScalableTableListBox::itemDropped(const SourceDetails &dragSourceDetails)
         {
+            // The target from where the release is, not from the last move: JUCE calls this directly on mouse-up, and
+            // a release over the blank space below the last row used the row the last move had found (#161).
+            itemDragMove(dragSourceDetails);
             spdlog::info("ScalableTableListBox::itemDropped at row {}", m_dropTargetRow);
 
             if (m_dropTargetRow >= 0)
@@ -152,10 +169,7 @@ namespace jucyaudio
                     spdlog::info("Dropping {} rows at position {}", sourceRows.size(), targetRow);
 
                     // Notify the parent DataViewComponent about the drop
-                    if (auto *dataView = findParentComponentOfClass<DataViewComponent>())
-                    {
-                        dataView->handleTracksReorder(sourceRows, targetRow);
-                    }
+                    m_requestReorder(sourceRows, targetRow);
                 }
             }
 
@@ -869,21 +883,21 @@ namespace jucyaudio
                 return false;
             }
 
-            const int numRows = m_tableListBox.getNumRows();
-            for (int row = 0; row < numRows; ++row)
+            // The node says where the track is. This used to ask the node for the tracks of every row in
+            // turn: a TrackInfo copy per row, every track under a folder for a folder row, and on a paged
+            // view one query per page - on each track that starts playing (#143).
+            const auto found = m_currentNode->getRowForTrackId(trackId);
+            if (!found || *found >= static_cast<RowIndex_t>(m_tableListBox.getNumRows()))
             {
-                const auto trackResult = m_currentNode->getTrackInfosForOperation({static_cast<RowIndex_t>(row)});
-                if (!trackResult.trackInfos.empty() && trackResult.trackInfos[0].trackId == trackId)
-                {
-                    if (shouldSelectRow)
-                        m_tableListBox.selectRow(row);
-                    if (shouldScrollToRow)
-                        m_tableListBox.scrollToEnsureRowIsOnscreen(row);
-                    return true;
-                }
+                return false;
             }
 
-            return false;
+            const int row = static_cast<int>(*found);
+            if (shouldSelectRow)
+                m_tableListBox.selectRow(row);
+            if (shouldScrollToRow)
+                m_tableListBox.scrollToEnsureRowIsOnscreen(row);
+            return true;
         }
 
         void DataViewComponent::clearPlayingTrack()

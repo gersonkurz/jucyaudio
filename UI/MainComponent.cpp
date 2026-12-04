@@ -1,5 +1,7 @@
 #include <Config/toml_backend.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
+#include <Database/BackgroundTasks/MissingFileCheckTask.h>
+#include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/MixInfo.h>
 #include <Database/Nodes/AlbumsNode.h>
 #include <Database/Nodes/MixNode.h>
@@ -13,33 +15,32 @@
 #include <Database/Sqlite/SqliteTrackDatabase.h>
 #include <Database/UndoManager.h>
 #include <UI/AboutDialog.h>
+#include <UI/BatchExportDialog.h>
+#include <UI/BatchExportProgressDialog.h>
 #include <UI/CheckboxLookAndFeel.h>
-#include <UI/ThemeBrowserDialog.h>
-#include <UI/DatabaseMaintenanceDialog.h>
-#include <UI/TrackDetailsDialog.h>
-#include <Database/DatabaseBackupManager.h>
 #include <UI/ColumnConfiguratorDialog.h>
-#include <Database/BackgroundTasks/MissingFileCheckTask.h>
 #include <UI/CreateMixDialogComponent.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
+#include <UI/DatabaseMaintenanceDialog.h>
+#include <UI/DatabaseRestoreTask.h>
 #include <UI/EditMixMetaDataDialog.h>
 #include <UI/EditWorkingSetMetaDataDialog.h>
 #include <UI/EqualizerDialog.h>
-#include <UI/BatchExportDialog.h>
-#include <UI/BatchExportProgressDialog.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/ILongRunningTask.h>
 #include <UI/LibraryRootsComponent.h>
 #include <UI/MainComponent.h>
 #include <UI/MarkerEditDialog.h>
-#include <UI/Plugins/PluginScanDialog.h>
 #include <UI/Plugins/PluginChainEditor.h>
+#include <UI/Plugins/PluginScanDialog.h>
 #include <UI/ReverbDialog.h>
 #include <UI/Settings.h>
 #include <UI/SettingsDialog.h>
 #include <UI/SingletonDialog.h>
 #include <UI/SkippedTracksDialog.h>
 #include <UI/TaskDialog.h>
+#include <UI/ThemeBrowserDialog.h>
+#include <UI/TrackDetailsDialog.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
 #include <algorithm>
@@ -336,6 +337,11 @@ namespace jucyaudio
             // Track change callback for playlist mode - update UI when track changes
             m_playbackController.onCurrentTrackChanged = [this](TrackId trackId, [[maybe_unused]] size_t index)
             {
+                // The controller has just written the track's last_played. Bring the view's rows up to date
+                // before the highlight looks the track up, as playing a single row does; the node holds two
+                // pages and scrolling between them reads neither again (#127).
+                refreshViewAfterTrackPlayed(trackId);
+
                 // Update track highlight in DataView
                 m_dataViewComponent.setPlayingTrackId(trackId);
 
@@ -643,7 +649,7 @@ namespace jucyaudio
                         {
                             if (m_currentMainView == MainViewType::DataView)
                             {
-                                m_dataViewComponent.refreshView();
+                                m_dataViewComponent.refreshView(true); // with the node's rows read again, which is what is being asked for
                             }
                             else if (m_currentMainView == MainViewType::MixEditor)
                             {
@@ -705,8 +711,6 @@ namespace jucyaudio
                 [this]()
                 {
                     m_statusPanel.updateVUMeters();
-                    m_statusPanel.getVUMeterLeft().updateDecay();
-                    m_statusPanel.getVUMeterRight().updateDecay();
                 });
 
             // Register EnhancedPlayer updates at 20Hz (was 50ms timer)
@@ -1248,6 +1252,11 @@ namespace jucyaudio
             }
         }
 
+        void MainComponent::applyMinimumWindowSize(juce::ResizableWindow &window)
+        {
+            window.setResizeLimits(minimumWindowWidth, minimumWindowHeight, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        }
+
         void MainComponent::paint(juce::Graphics &g)
         {
             // Optionally fill the main background if child components don't
@@ -1673,7 +1682,11 @@ namespace jucyaudio
                     searchTerms.push_back(currentFilterText.toStdString());
                 }
                 // Always set search terms (even if empty) to clear any previous filter on the node
-                m_currentNode->setSearchTerms(searchTerms);
+                const bool searched = m_currentNode->setSearchTerms(searchTerms);
+                // The tree's shading follows the filter here too, not only when it is typed (#200). A node whose
+                // search failed still holds the folders of its previous terms, so it hands on none.
+                theTrackLibrary.setFolderFilter(searchTerms, searched ? m_currentNode->getFoldersMatchingSearch() : nullptr);
+                m_navigationPanel.getTreeView().repaint();
 
                 if (m_currentMainView == MainViewType::MixEditor)
                 {
@@ -1774,7 +1787,13 @@ namespace jucyaudio
                     searchTerms.push_back(newFilterText.toStdString());
                 }
 
-                if (m_currentNode->setSearchTerms(searchTerms))
+                // The nodes of the Folders view keep the set of folders that hold a match; no other node does.
+                // setSearchTerms() has just computed it, so it is handed on and not asked for a second time (#148).
+                // Any other node, or a search that failed, clears shading made for other terms (#200).
+                const bool searched = m_currentNode->setSearchTerms(searchTerms);
+                theTrackLibrary.setFolderFilter(searchTerms, searched ? m_currentNode->getFoldersMatchingSearch() : nullptr);
+                m_navigationPanel.getTreeView().repaint();
+                if (searched)
                 {
                     if (m_currentMainView == MainViewType::MixEditor)
                     {
@@ -1784,20 +1803,6 @@ namespace jucyaudio
                     {
                         m_dataViewComponent.refreshView(); // Tell DataView data has changed due to filter
                         updateTrackCountStatus();
-
-                        // Check if we're in the Folders view by checking the node type
-                        const bool isInFoldersView =
-                            dynamic_cast<database::VirtualFoldersOverview*>(m_currentNode) != nullptr ||
-                            dynamic_cast<database::VirtualFolderNode*>(m_currentNode) != nullptr;
-
-                        if (isInFoldersView)
-                        {
-                            // Update the shared folder filter state in TrackLibrary
-                            theTrackLibrary.setFolderFilter(searchTerms);
-
-                            // Trigger navigation panel repaint so all folder nodes pick up the new state
-                            m_navigationPanel.getTreeView().repaint();
-                        }
                     }
                 }
             }
@@ -1949,10 +1954,15 @@ namespace jucyaudio
             auto *task = new background_tasks::BpmAnalysisTask{std::move(trackResult.trackInfos)};
             TaskDialog::launch("BPM Analysis",
                 task,
-                TaskDialog::AutoCloseMode::NoAutoClose, 500, this,
+                TaskDialog::AutoCloseMode::NoAutoClose,
+                500,
+                this,
                 [this, task, workingSetId, workingSetName](bool /*success*/)
                 {
-                    m_dataViewComponent.refreshView();
+                    // With the node's rows read again: the analysis wrote BPM values, and in a view sorted
+                    // or filtered by BPM that moves rows. The node holds two pages, and neither is read
+                    // again by scrolling between them (#127).
+                    m_dataViewComponent.refreshView(true);
                     if (!task->getSkippedTracks().empty())
                     {
                         showSkippedTracksReport(task->getSkippedTracks(), workingSetId, workingSetName);
@@ -2039,10 +2049,12 @@ namespace jucyaudio
             auto *task = new RemoveDuplicatesFromWorkingSet{workingSetId};
             TaskDialog::launch("Removing Duplicates",
                 task,
-                TaskDialog::AutoCloseMode::NoAutoClose, 500, this,
+                TaskDialog::AutoCloseMode::NoAutoClose,
+                500,
+                this,
                 [this](bool /*success*/)
                 {
-                    m_dataViewComponent.refreshView();
+                    m_dataViewComponent.refreshView(true); // rows were removed; the node's pages are read again
                 });
             task->release(REFCOUNT_DEBUG_ARGS);
         }
@@ -2118,8 +2130,8 @@ namespace jucyaudio
             const auto trackCount = items.size();
 
             // Refreshing is driven by the task rather than by the dialog's completion callback, because
-            // that callback is discarded if the window is closed with its title-bar button - and tracks
-            // are committed one at a time, so an abandoned run still leaves rows corrected in the
+            // that callback is discarded if the window is closed with its title-bar button - and changes
+            // are committed as the check goes, so an abandoned run still leaves rows corrected in the
             // database and stale on screen.
             juce::Component::SafePointer<MainComponent> safeThis{this};
             auto *task = new background_tasks::MissingFileCheckTask{std::move(items),
@@ -2153,12 +2165,16 @@ namespace jucyaudio
                     const auto recovered = task->getRecoveredCount();
                     const auto newlyMissing = task->getNewlyMissingCount();
                     const auto stillMissing = task->getStillMissingCount();
+                    // Files the check could not ask about are said in every message: their flags were not touched.
+                    const auto unchecked = task->getUncheckedCount();
+                    const auto uncheckedNote = unchecked > 0 ? std::format(" {} track(s) could not be checked; see the log.", unchecked) : std::string{};
 
                     if (recovered == 0 && newlyMissing == 0)
                     {
-                        m_statusPanel.getStatusBar().postMessage(
-                            stillMissing > 0 ? std::format("Nothing changed; {} track(s) are still missing.", stillMissing) : "All files are where they should be.",
-                            stillMissing > 0);
+                        const std::string nothingChanged = stillMissing > 0 ? std::format("Nothing changed; {} track(s) are still missing.", stillMissing)
+                                                           : unchecked > 0  ? "Nothing changed."
+                                                                            : "All files are where they should be.";
+                        m_statusPanel.getStatusBar().postMessage(nothingChanged + uncheckedNote, stillMissing > 0 || unchecked > 0);
                         return;
                     }
 
@@ -2172,7 +2188,7 @@ namespace jucyaudio
                         message += message.empty() ? "" : ", ";
                         message += std::format("{} track(s) now missing", newlyMissing);
                     }
-                    m_statusPanel.getStatusBar().postMessage(message + ".", newlyMissing > 0);
+                    m_statusPanel.getStatusBar().postMessage(message + "." + uncheckedNote, newlyMissing > 0 || unchecked > 0);
                 });
 
             task->release(REFCOUNT_DEBUG_ARGS);
@@ -2220,11 +2236,14 @@ namespace jucyaudio
             TaskDialog::launch("BPM Analysis",
                 task,
                 TaskDialog::AutoCloseMode::WithDelay,
-                500,  // Show success briefly
+                500, // Show success briefly
                 this,
                 [this, task, workingSetId, workingSetName](bool /*success*/)
                 {
-                    m_dataViewComponent.refreshView();
+                    // With the node's rows read again: the analysis wrote BPM values, and in a view sorted
+                    // or filtered by BPM that moves rows. The node holds two pages, and neither is read
+                    // again by scrolling between them (#127).
+                    m_dataViewComponent.refreshView(true);
                     if (!task->getSkippedTracks().empty())
                     {
                         showSkippedTracksReport(task->getSkippedTracks(), workingSetId, workingSetName);
@@ -2305,6 +2324,24 @@ namespace jucyaudio
                 });
         }
 
+        void MainComponent::refreshViewAfterTrackPlayed(TrackId trackId)
+        {
+            if (!m_currentNode)
+            {
+                return;
+            }
+            // A node that only replaced the track's row has the same rows in the same order, and the same
+            // totals: the view paints again and reads nothing (#144).
+            if (m_currentNode->refreshAfterTrackPlayed(trackId))
+            {
+                m_dataViewComponent.refreshView();
+            }
+            else
+            {
+                m_dataViewComponent.repaint();
+            }
+        }
+
         // --- Action Execution Method Stubs ---
         void MainComponent::playDataRow(RowIndex_t rowIndex)
         {
@@ -2369,11 +2406,7 @@ namespace jucyaudio
                     theTrackLibrary.getTrackDatabase().incrementTrackPlayCount(track.trackId);
 
                     // Refresh the data view so play count / last_played are visible immediately
-                    if (m_currentNode)
-                    {
-                        m_currentNode->refreshCache(true);
-                        m_dataViewComponent.refreshView();
-                    }
+                    refreshViewAfterTrackPlayed(track.trackId);
 
                     // Load waveform when playback starts successfully
                     m_enhancedPlayer.loadFile(audioFile, std::format("{} / {} / {}", track.artist_name, track.album_title, track.title), track.trackId);
@@ -2639,7 +2672,8 @@ namespace jucyaudio
                             stopMixPlayback();
 
                             // Call the node's deletion method
-                            const bool success = node->deleteTracksFromLibrary(trackIds, deleteFiles);
+                            size_t filesNotDeleted = 0;
+                            const bool success = node->deleteTracksFromLibrary(trackIds, deleteFiles, filesNotDeleted);
 
                             if (success)
                             {
@@ -2651,10 +2685,22 @@ namespace jucyaudio
                                 // updated the status line, but from the totals held from before (#94).
                                 updateTrackCountStatus();
 
-                                // Show success message
-                                const std::string fileInfo = deleteFiles ? " and files" : "";
-                                m_statusPanel.getStatusBar().postMessage(
-                                    std::format("Deleted {} track(s) from library{}", trackIds.size(), fileInfo), false);
+                                // The tracks are gone from the library either way; files that are still on disk are
+                                // said so, as an error, rather than reported as deleted (#177).
+                                if (filesNotDeleted > 0)
+                                {
+                                    m_statusPanel.getStatusBar().postMessage(
+                                        std::format("Deleted {} track(s) from library. {} file(s) could not be deleted - see the log.",
+                                            trackIds.size(),
+                                            filesNotDeleted),
+                                        true);
+                                }
+                                else
+                                {
+                                    const std::string fileInfo = deleteFiles ? " and files" : "";
+                                    m_statusPanel.getStatusBar().postMessage(
+                                        std::format("Deleted {} track(s) from library{}", trackIds.size(), fileInfo), false);
+                                }
                             }
                             else
                             {
@@ -4239,89 +4285,34 @@ namespace jucyaudio
 
         void MainComponent::performDatabaseRestore(const std::filesystem::path& backupPath)
         {
-            class DatabaseRestoreTask final : public ILongRunningTask
-            {
-            public:
-                DatabaseRestoreTask(const std::filesystem::path& backup)
-                    : ILongRunningTask{"Restoring Database from Backup", false}
-                    , m_backupPath{backup}
-                {
-                }
+            // Nothing may resolve a next track through the library while it is being replaced and reopened: the
+            // transport's end-of-track callback would, on this thread, between the worker's write and the reopen
+            // (#158). With playback stopped and no playlist there is nothing for it to advance to.
+            m_playbackController.stop();
+            m_playbackController.clearPlaylist();
 
-                void run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool>& /*shouldCancel*/) override
-                {
-                    progressCb(10, "Closing database...");
-                    spdlog::info("Restoring database from backup: {}", m_backupPath.string());
-
-                    // Get current database path
-                    auto dbPath = expandPath(config::theSettings.database.filename.get());
-
-                    progressCb(30, "Copying backup file...");
-
-                    try
-                    {
-                        // Close the database first
-                        theTrackLibrary.shutdown();
-
-                        // Copy backup over current database
-                        std::filesystem::copy_file(m_backupPath, dbPath,
-                            std::filesystem::copy_options::overwrite_existing);
-
-                        progressCb(70, "Reopening database...");
-
-                        // Reopen the database
-                        if (theTrackLibrary.initialise(dbPath))
-                        {
-                            progressCb(100, "Restore complete.");
-                            completionCb(true, "Database restored successfully.");
-                        }
-                        else
-                        {
-                            completionCb(false, "Failed to reopen database after restore.");
-                        }
-                    }
-                    catch (const std::exception& e)
-                    {
-                        spdlog::error("Database restore failed: {}", e.what());
-                        completionCb(false, std::string("Restore failed: ") + e.what());
-                    }
-                }
-
-            private:
-                std::filesystem::path m_backupPath;
-            };
-
-            auto* task = new DatabaseRestoreTask{backupPath};
+            // The reopen and the UI reinitialization follow the write whether or not the dialog is still there.
             juce::Component::SafePointer<MainComponent> safeThis = this;
-            TaskDialog::launch("Database Restore", task, TaskDialog::AutoCloseMode::NoAutoClose, 400, this,
-                [safeThis](bool success)
+            auto *task = new DatabaseRestoreTask{theTrackLibrary,
+                backupPath,
+                [safeThis]()
                 {
-                    if (!success)
-                        return;
-                    // Schedule UI reinitialization on the message thread
-                    // This is called after dialog closes (on success or close button)
-                    juce::MessageManager::callAsync([safeThis]()
+                    if (safeThis)
                     {
-                        if (safeThis)
-                            safeThis->reinitializeAfterRestore();
-                    });
-                });
+                        safeThis->reinitializeAfterRestore();
+                    }
+                }};
+            TaskDialog::launch("Database Restore", task, TaskDialog::AutoCloseMode::NoAutoClose, 400, this);
             task->release(REFCOUNT_DEBUG_ARGS);
         }
 
         void MainComponent::reinitializeAfterRestore()
         {
-            // Only reinitialize if the database was successfully restored
-            if (!theTrackLibrary.isInitialised())
-            {
-                spdlog::warn("Database not initialized after restore - UI not reinitialized");
-                return;
-            }
-
-            spdlog::info("Reinitializing UI after database restore...");
+            spdlog::info("Reopening the library and reinitializing the UI after database restore...");
 
             // 1. Stop any playback
             m_playbackController.stop();
+            m_playbackController.clearPlaylist();
 
             // 2. Clear the current node reference
             if (m_currentNode)
@@ -4333,7 +4324,15 @@ namespace jucyaudio
             // 3. Clear the DataViewComponent's current node
             m_dataViewComponent.setCurrentNode(nullptr);
 
-            // 4. Reinitialize the navigation tree (this releases old root and creates new one)
+            // 4. Reopen the library, whose caches still describe the database it had. Here, on the message
+            // thread and after the UI has let go of its nodes, not on the restore's worker thread (#158).
+            if (std::string error; !theTrackLibrary.reopenAfterRestore(error))
+            {
+                m_statusPanel.getStatusBar().postMessage(error + " Please restart.", true);
+                return;
+            }
+
+            // 5. Reinitialize the navigation tree (this releases old root and creates new one)
             if (!m_navigationTree.initialize())
             {
                 spdlog::error("Failed to reinitialize navigation tree after restore");
@@ -4341,10 +4340,10 @@ namespace jucyaudio
                 return;
             }
 
-            // 5. Update track count status
+            // 6. Update track count status
             updateTrackCountStatus();
 
-            // 6. Post success message
+            // 7. Post success message
             m_statusPanel.getStatusBar().postMessage("Database restored successfully", false);
             spdlog::info("UI reinitialized after database restore");
         }

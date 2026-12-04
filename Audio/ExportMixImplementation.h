@@ -32,6 +32,18 @@ namespace jucyaudio
             juce::int64 trackFileEffectiveDurationSamples{0};
         };
 
+        /// The source samples the last block of a resampled track was made from: samples [start, end) of
+        /// the file, at the front of `samples`. Kept from block to block so that every read continues where
+        /// the last one ended. A block needs the sample its predecessor ended on, and reading that sample
+        /// again is a read that goes back, which a compressed format's reader answers by seeking - and
+        /// JUCE's MP3 reader does not return the same samples after a seek (#197).
+        struct ResampleWindow
+        {
+            juce::AudioBuffer<float> samples;
+            juce::int64 start{0};
+            juce::int64 end{0}; ///< Equal to start while nothing has been read.
+        };
+
         // Inside Implementation class
         struct ActiveTrackSource
         {
@@ -43,6 +55,7 @@ namespace jucyaudio
             std::unique_ptr<juce::AudioFormatReaderSource> readerSource;
             // Optional: std::unique_ptr<juce::ResamplingAudioSource> resamplerSource;
             // Add other state needed per active track, e.g., current read position in source file
+            ResampleWindow resampleWindow; ///< Used only when the track's sample rate is not the output's.
 
             // Constructor to open reader, setup sources
             ActiveTrackSource(TrackId id, const TrackInfo *ti, const MixTrack *mtd, juce::AudioFormatManager &formatManager,
@@ -115,6 +128,14 @@ namespace jucyaudio
             /// Once refused it stays refused. A caller that says stop has said it.
             bool reportProgress(float progress, const std::string &message);
 
+            /// @brief Whether the mixing loop should report the block it has just written (#153).
+            ///
+            /// A report per 4096-sample block is about 38,760 an hour of audio, each one a formatted
+            /// string and a message posted to the UI. The loop reports its first block, its last
+            /// block, and otherwise at most once every 50 ms. The report is also the cancel button,
+            /// so a cancel is noticed within 50 ms plus one block.
+            bool blockReportDue(bool lastBlock);
+
             /// @brief Whether a report was ever refused. See reportProgress.
             bool cancelRequested() const
             {
@@ -157,6 +178,7 @@ namespace jucyaudio
 
             // dynamic members
             bool m_cancelRequested{false};
+            std::optional<std::chrono::steady_clock::time_point> m_lastBlockReport; // empty until a block has been reported
             std::filesystem::path m_renderTargetPath;
             Duration_t m_totalMixDurationMs;
             juce::int64 m_totalOutputSamples;

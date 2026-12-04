@@ -26,33 +26,35 @@ namespace jucyaudio
         {
         public:
             PlayheadOverlay() { setInterceptsMouseClicks(false, false); }
-            
-            void setPlayheadPosition(double positionSeconds, double pixelsPerSecond)
+
+            /// Moves the playhead. Repaints only when it moves to another pixel, or appears or disappears: the
+            /// overlay is transparent, so each repaint also repaints the timeline under it, and the playhead is
+            /// updated at 30 Hz while it may move one pixel a second at a low zoom (#146). Returns whether it
+            /// repainted.
+            bool setPlayheadPosition(double positionSeconds, double pixelsPerSecond)
             {
-                constexpr double epsilon = 1e-9;
-                if (std::abs(m_positionSeconds - positionSeconds) > epsilon || std::abs(m_pixelsPerSecond - pixelsPerSecond) > epsilon)
+                const int oldX = (m_positionSeconds >= 0) ? static_cast<int>(m_positionSeconds * m_pixelsPerSecond) : -1;
+                const int newX = (positionSeconds >= 0) ? static_cast<int>(positionSeconds * pixelsPerSecond) : -1;
+                m_positionSeconds = positionSeconds;
+                m_pixelsPerSecond = pixelsPerSecond;
+                if (oldX == newX)
                 {
-                    // Calculate old and new x positions
-                    const int oldX = (m_positionSeconds >= 0) ? static_cast<int>(m_positionSeconds * m_pixelsPerSecond) : -1;
-                    const int newX = (positionSeconds >= 0) ? static_cast<int>(positionSeconds * pixelsPerSecond) : -1;
-                    
-                    m_positionSeconds = positionSeconds;
-                    m_pixelsPerSecond = pixelsPerSecond;
-                    
-                    // Only repaint the areas that changed
-                    if (oldX >= 0)
-                        repaint(oldX - 7, 0, 14, getHeight());
-                    if (newX >= 0)
-                        repaint(newX - 7, 0, 14, getHeight());
+                    return false;
                 }
+                if (oldX >= 0)
+                    repaint(oldX - 7, 0, 14, getHeight());
+                if (newX >= 0)
+                    repaint(newX - 7, 0, 14, getHeight());
+                return true;
             }
             
             void paint(juce::Graphics& g) override
             {
                 if (m_positionSeconds >= 0.0 && m_pixelsPerSecond > 0)
                 {
-                    const float playheadX = static_cast<float>(m_positionSeconds * m_pixelsPerSecond);
-                    
+                    // At the pixel the repaints are decided by, not between pixels.
+                    const float playheadX = static_cast<float>(static_cast<int>(m_positionSeconds * m_pixelsPerSecond));
+
                     // Draw the red playhead line
                     g.setColour(juce::Colours::red);
                     g.fillRect(playheadX - 1.0f, 0.0f, 2.0f, static_cast<float>(getHeight()));
@@ -141,8 +143,6 @@ namespace jucyaudio
             }
 
             // Playback is now handled by PlaybackController
-
-            void handleDeleteSelectedTrack();
 
             /// @brief Rebuilds the timeline from `loader` the way the editor does it: the views, the ruler's length, the
             ///        markers, and keyboard focus back on the timeline. Public so the timeline's own edits that rebuild

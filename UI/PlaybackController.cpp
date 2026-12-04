@@ -436,6 +436,12 @@ namespace jucyaudio
                 case PlayerState::TrackPaused:
                 case PlayerState::SilenceTrackLoaded:
                     m_audioTransportSource.setPosition(positionSeconds);
+                    // A paused track reports m_pausedPosition, so a seek while paused moves that too; the player's
+                    // waveform and time showed the old place until playback resumed (#209).
+                    if (m_currentState == PlayerState::TrackPaused)
+                    {
+                        m_pausedPosition = m_audioTransportSource.getCurrentPosition();
+                    }
                     break;
                     
                 case PlayerState::MixPlaying:
@@ -443,7 +449,15 @@ namespace jucyaudio
                 case PlayerState::SilenceMixLoaded:
                     if (m_mixPlaybackEngine)
                     {
+                        // Never past the mix's end, which is where the engine would stop anyway. The engine applies a
+                        // seek in its audio callback, and a paused mix reports m_pausedPosition, so a seek while
+                        // paused moves that too: a mix shortened under a paused playhead reported the old place (#207).
+                        positionSeconds = std::clamp(positionSeconds, 0.0, std::max(0.0, getLengthInSeconds()));
                         m_mixPlaybackEngine->setPosition(std::chrono::milliseconds(static_cast<int64_t>(positionSeconds * 1000)));
+                        if (m_currentState == PlayerState::MixPaused)
+                        {
+                            m_pausedPosition = positionSeconds;
+                        }
                     }
                     break;
                     
@@ -505,6 +519,11 @@ namespace jucyaudio
             return m_currentState == PlayerState::SilenceMixLoaded || 
                    m_currentState == PlayerState::MixPlaying || 
                    m_currentState == PlayerState::MixPaused;
+        }
+
+        bool PlaybackController::isMixLoaded(const audio::MixProjectLoader *mixLoader) const
+        {
+            return mixLoader != nullptr && isMixMode() && m_currentMixLoader == mixLoader;
         }
 
         bool PlaybackController::isEffectivelyPlaying() const

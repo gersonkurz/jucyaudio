@@ -40,7 +40,9 @@ namespace jucyaudio
             }
 
             // Set the current playback position (for visual feedback)
-            void setPlaybackPosition(double positionMs);
+            /// Repaints only when the position line moves to another pixel, or appears or disappears; it is set at
+            /// 30 Hz (#146). Returns whether it repainted.
+            bool setPlaybackPosition(double positionMs);
 
             // Callbacks
             std::function<void(std::chrono::milliseconds position)> onMarkerAdded;
@@ -50,13 +52,21 @@ namespace jucyaudio
             static constexpr int RULER_HEIGHT = 30;
 
         private:
+            friend struct MarkerRulerTestAccess;
             std::optional<database::MixMarker> findMarkerAtPosition(int xPos) const;
-            int getXForTime(std::chrono::milliseconds time) const;
+            /// Where a time in the mix is on the ruler, or none for a time outside the mix - a marker the mix has been
+            /// shortened past, say - and while there is no duration. Inside, the product is at most the width.
+            std::optional<int> getXForTime(std::chrono::milliseconds time) const;
             std::chrono::milliseconds getTimeForX(int xPos) const;
+            /// The pixel the playback line is drawn at for a position in the mix, or none: while there is no duration,
+            /// and for a position that is not finite, not after the start, or not before the end - past the end of a
+            /// duration that is out of date, say. Inside the mix, the product is below the width before it is converted.
+            /// From the position and the current duration, so a new duration moves the line without a new position.
+            std::optional<int> playbackLineX(double positionMs) const;
 
             std::vector<database::MixMarker> m_markers;
             std::chrono::milliseconds m_mixDuration{0};
-            double m_playbackPosition{0.0};
+            double m_playbackPositionMs{0.0};
             std::optional<MarkerId> m_hoveredMarkerId;
             juce::String m_currentTooltip;
             mutable juce::Image m_tickCache;

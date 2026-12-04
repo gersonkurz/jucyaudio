@@ -188,6 +188,17 @@ namespace jucyaudio
             return !m_cancelRequested;
         }
 
+        bool ExportMixImplementation::blockReportDue(bool lastBlock)
+        {
+            const auto now{std::chrono::steady_clock::now()};
+            if (!lastBlock && m_lastBlockReport && now - *m_lastBlockReport < std::chrono::milliseconds{50})
+            {
+                return false;
+            }
+            m_lastBlockReport = now;
+            return true;
+        }
+
         bool ExportMixImplementation::commitRenderTarget()
         {
             // JUCE rather than std::filesystem::rename, and the same reason MixRecoveryM3U gives for
@@ -416,6 +427,116 @@ namespace jucyaudio
             return true;
         }
 
+        namespace
+        {
+            /// @brief Reads a track whose sample rate is not the output's, resampled by linear interpolation.
+            ///
+            /// Output sample i is the source at (firstOutputSampleInTrack + i) * sourceRate / outputRate, plus
+            /// the cue start in source samples. The position comes from where the sample is in the track, not from where the
+            /// export's blocks fall: deriving it per block, from a whole number of source samples and a start
+            /// rounded down, left it wrong by up to a sample and set it again every 4096 samples (#197).
+            ///
+            /// The source is read in sequence. What a block needs from before the end of the last read is
+            /// taken from the window, and a few samples between that end and the block's first are read and
+            /// not used, so a block that follows the last one never makes the reader seek.
+            ///
+            /// @param window The track's source samples from the last call; updated.
+            /// @param destination Filled from destStart for count samples, in every channel. Silence where
+            ///        the position is before the file starts (a negative cue start) or past its end.
+            /// @return false when the reader failed.
+            bool readResampled(juce::AudioFormatReader &reader,
+                ResampleWindow &window,
+                juce::AudioBuffer<float> &destination,
+                int destStart,
+                int count,
+                juce::int64 firstOutputSampleInTrack,
+                double outputRate,
+                Duration_t cueStart)
+            {
+                // In whole numbers up to the one division, so that a position that is exactly a source sample
+                // comes out as exactly that - the file's first sample under a negative cue start, which the
+                // silence check below decides on. A product and a sum that are each exact are the same with
+                // and without a fused multiply-add, which arm64 compilers emit for this; multiplying by a
+                // rounded ratio and then adding the cue start is not, and came out a hair below zero there.
+                const double cueOffset = static_cast<double>(cueStart.count()) * reader.sampleRate * outputRate / 1000.0;
+                const auto positionOf = [&](int i)
+                {
+                    return (static_cast<double>(firstOutputSampleInTrack + i) * reader.sampleRate + cueOffset) / outputRate;
+                };
+
+                // Every source sample from the one under the first position to the one after the last.
+                const auto firstNeeded = static_cast<juce::int64>(std::floor(positionOf(0)));
+                const auto endNeeded = static_cast<juce::int64>(std::floor(positionOf(count - 1))) + 2;
+
+                // Does this block follow the last one? Then it starts in the window or a little after it -
+                // after it when the source has more than two samples for each output sample.
+                constexpr juce::int64 largestSkip = 64;
+                const bool continues = window.end > window.start && firstNeeded >= window.start && firstNeeded - window.end <= largestSkip;
+                const auto newStart = continues ? juce::jmin(firstNeeded, window.end) : firstNeeded;
+                const auto readFrom = continues ? window.end : firstNeeded;
+                const auto newEnd = juce::jmax(endNeeded, readFrom);
+                const auto kept = static_cast<int>(readFrom - newStart);
+                const auto total = static_cast<int>(newEnd - newStart);
+
+                // As wide as the source, although only its first two channels are used: a reader may write
+                // through its own channel map, which is not limited to the channels it was asked for.
+                const int sourceChannels = juce::jmax(1, static_cast<int>(reader.numChannels));
+                const int usedChannels = juce::jmin(sourceChannels, 2);
+                if (window.samples.getNumChannels() < sourceChannels || window.samples.getNumSamples() < total)
+                {
+                    window.samples.setSize(sourceChannels, juce::jmax(total, window.samples.getNumSamples()), true, false, true);
+                }
+                for (int channel = 0; channel < window.samples.getNumChannels(); ++channel)
+                {
+                    // The end of the last read moves to the front, and what is read now goes behind it.
+                    float *samples = window.samples.getWritePointer(channel);
+                    if (kept > 0)
+                    {
+                        // Nothing to move when what is kept is already at the front, and std::copy must not
+                        // be given a destination inside its source range.
+                        if (const auto from = static_cast<int>(newStart - window.start); from > 0)
+                        {
+                            std::copy(samples + from, samples + from + kept, samples);
+                        }
+                    }
+                    std::fill(samples + kept, samples + total, 0.0f);
+                }
+
+                // The reader gives silence for what lies before the file. It is not asked for what lies
+                // past the end: the cleared samples are that silence.
+                const auto available = juce::jmin(newEnd, reader.lengthInSamples) - readFrom;
+                if (available > 0 && !reader.read(&window.samples, kept, static_cast<int>(available), readFrom, true, sourceChannels > 1))
+                {
+                    window.start = window.end = 0;
+                    return false;
+                }
+                window.start = newStart;
+                window.end = newEnd;
+
+                for (int channel = 0; channel < destination.getNumChannels(); ++channel)
+                {
+                    // A mono source goes to every output channel.
+                    const float *source = window.samples.getReadPointer(juce::jmin(channel, usedChannels - 1));
+                    float *out = destination.getWritePointer(channel, destStart);
+                    for (int i = 0; i < count; ++i)
+                    {
+                        // Before the file starts there is silence, right up to its first sample: nothing of
+                        // that sample is interpolated into the output samples in front of it.
+                        if (positionOf(i) < 0.0)
+                        {
+                            out[i] = 0.0f;
+                            continue;
+                        }
+                        const double position = positionOf(i) - static_cast<double>(newStart);
+                        const auto index = static_cast<int>(position);
+                        const auto fraction = static_cast<float>(position - index);
+                        out[i] = source[index] + fraction * (source[index + 1] - source[index]);
+                    }
+                }
+                return true;
+            }
+        } // namespace
+
         // Renamed and takes an ActiveTrackSource
         bool ExportMixImplementation::contributeFromActiveSource(size_t trackIndex, const SampleContext &overallContext,
                                                                  juce::AudioBuffer<float> &masterOutputBlock)
@@ -472,15 +593,8 @@ namespace jucyaudio
             }
             
             // Create buffers with the ACTUAL number of samples we'll read, not the full block size
-            // If the source sample rate is different, we need to adjust the number of samples to read
-            juce::int64 samplesToReadFromFile = numSamplesToReadForThisTrackInBlock;
-            constexpr double epsilon = 1e-9;
-            if (std::abs(reader->sampleRate - outputSampleRate()) > epsilon)
-            {
-                // Adjust for sample rate difference
-                samplesToReadFromFile = (numSamplesToReadForThisTrackInBlock * reader->sampleRate) / outputSampleRate();
-            }
-            
+            const juce::int64 samplesToReadFromFile = numSamplesToReadForThisTrackInBlock;
+
             // Resize reusable buffers only if needed (avoids per-block heap allocation)
             if (m_tempReadBuffer.getNumChannels() < readerChannels || m_tempReadBuffer.getNumSamples() < (int)samplesToReadFromFile)
             {
@@ -495,6 +609,34 @@ namespace jucyaudio
                 m_sourceTrackBlock.setSize(outputNumChannels(), neededSamples, false, false, true);
             }
             m_sourceTrackBlock.clear();
+
+            // SampleContext for this specific track's contribution within the block
+            SampleContext trackContext = overallContext;
+            trackContext.numSamplesToReadFromSource = numSamplesToReadForThisTrackInBlock;
+            trackContext.readStartInOutputTimeline = readStartInOutputTimeline;
+            trackContext.trackMixStartSamples = trackMixStartSamples;
+            trackContext.trackFileEffectiveDurationSamples = trackFileEffectiveDurationSamples;
+
+            // A track at another sample rate is resampled, and takes its own way through. Everything from
+            // here to the end of the function is the track whose samples are the output's samples.
+            constexpr double epsilon = 1e-9;
+            if (std::abs(reader->sampleRate - outputSampleRate()) > epsilon)
+            {
+                if (!readResampled(*reader,
+                        activeSource.resampleWindow,
+                        m_sourceTrackBlock,
+                        static_cast<int>(readStartInOutputTimeline - overallContext.currentBlockStartTimeSamples),
+                        static_cast<int>(numSamplesToReadForThisTrackInBlock),
+                        readStartInOutputTimeline - trackMixStartSamples,
+                        outputSampleRate(),
+                        mixTrackDef.cueStart))
+                {
+                    spdlog::error(
+                        "MTE: Failed to read samples for track ID {} from source file: {}", mixTrackDef.trackId, pathToString(trackInfo.reconstructFullPath()));
+                    return false;
+                }
+                return applyMixTrackSpecs(mixTrackDef, trackContext, masterOutputBlock, m_sourceTrackBlock);
+            }
 
             // Account for cueStart when reading from file
             // If cueStart > 0, we skip that portion of the file
@@ -558,49 +700,8 @@ namespace jucyaudio
             
             if (readSuccess)
             {
-                // If we need to resample, do it now
-                juce::AudioBuffer<float> resampledBuffer;
                 const float* sourceData0 = m_tempReadBuffer.getReadPointer(0);
                 const float* sourceData1 = (readerChannels > 1) ? m_tempReadBuffer.getReadPointer(1) : nullptr;
-
-                if (actualSamplesToReadFromFile != actualSamplesToOutputForThisTrack)
-                {
-                    // Need to resample - create a resampled buffer
-                    resampledBuffer.setSize(readerChannels, (int)actualSamplesToOutputForThisTrack);
-
-                    // Simple linear interpolation resampling
-                    const double ratio = (double)actualSamplesToReadFromFile / (double)actualSamplesToOutputForThisTrack;
-
-                    for (int ch = 0; ch < readerChannels; ++ch)
-                    {
-                        const float* src = m_tempReadBuffer.getReadPointer(ch);
-                        float* dst = resampledBuffer.getWritePointer(ch);
-
-                        for (int i = 0; i < actualSamplesToOutputForThisTrack; ++i)
-                        {
-                            const double srcPos = i * ratio;
-                            const int srcIdx = (int)srcPos;
-                            const float frac = (float)(srcPos - srcIdx);
-
-                            if (srcIdx + 1 < actualSamplesToReadFromFile)
-                            {
-                                dst[i] = src[srcIdx] * (1.0f - frac) + src[srcIdx + 1] * frac;
-                            }
-                            else if (srcIdx < actualSamplesToReadFromFile)
-                            {
-                                dst[i] = src[srcIdx];
-                            }
-                            else
-                            {
-                                dst[i] = 0.0f;
-                            }
-                        }
-                    }
-
-                    // Update pointers to use resampled data
-                    sourceData0 = resampledBuffer.getReadPointer(0);
-                    sourceData1 = (readerChannels > 1) ? resampledBuffer.getReadPointer(1) : nullptr;
-                }
 
                 // Copy/convert from temp buffer to stereo output (outputNumChannels() is always 2)
                 if (readerChannels == 1)
@@ -631,13 +732,6 @@ namespace jucyaudio
                 spdlog::error("MTE: Failed to read samples for track ID {} from source file: {}", mixTrackDef.trackId, pathToString(trackPath));
                 return false;
             }
-
-            // SampleContext for this specific track's contribution within the block
-            SampleContext trackContext = overallContext;
-            trackContext.numSamplesToReadFromSource = numSamplesToReadForThisTrackInBlock;
-            trackContext.readStartInOutputTimeline = readStartInOutputTimeline;
-            trackContext.trackMixStartSamples = trackMixStartSamples;
-            trackContext.trackFileEffectiveDurationSamples = trackFileEffectiveDurationSamples;
 
             return applyMixTrackSpecs(mixTrackDef, trackContext, masterOutputBlock, m_sourceTrackBlock);
         }

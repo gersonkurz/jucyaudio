@@ -9,6 +9,31 @@ namespace jucyaudio
 {
     namespace database
     {
+        namespace
+        {
+            /// A key under which two tag names are equal exactly when COLLATE NOCASE says they are. SQLite's
+            /// nocaseCollatingFunc folds ASCII letters only, compares up to the first NUL, and then compares the total byte
+            /// lengths: "Rock\0A" and "rock\0b" are the same name to it. So the key is the folded text before the first
+            /// NUL, and for a name that has one, a NUL and the total length.
+            std::string nocaseKey(std::string_view name)
+            {
+                const auto nul = name.find('\0');
+                std::string key{name.substr(0, nul)};
+                for (auto &c : key)
+                {
+                    if (c >= 'A' && c <= 'Z')
+                    {
+                        c = static_cast<char>(c - 'A' + 'a');
+                    }
+                }
+                if (nul != std::string_view::npos)
+                {
+                    key.push_back('\0');
+                    key += std::to_string(name.size());
+                }
+                return key;
+            }
+        } // namespace
 
         std::optional<TagId> SqliteTagManager::getOrCreateTagId(const std::string &tagName, bool createIfMissing)
         {
@@ -19,7 +44,7 @@ namespace jucyaudio
             }
             buildCacheIfNeeded();
             // Check if tag already exists in cache
-            auto it = m_tagNameToId.find(tagName);
+            auto it = m_tagNameToId.find(nocaseKey(tagName));
             if (it != m_tagNameToId.end())
             {
                 spdlog::debug("SqliteTagManager::getOrCreateTagId: Found tag '{}' in cache with ID {}.", tagName, it->second);
@@ -38,18 +63,28 @@ namespace jucyaudio
                 {
                     SqliteStatement stmt{m_db};
                     std::optional<TagId> result{std::nullopt};
+                    std::string storedName;
                     if (stmt.query(
-                            [this, &tagName, &stmt, &result]() -> bool
+                            [&stmt, &result, &storedName]() -> bool
                             {
-                                const auto updatedTagId = stmt.getInt64(0);
-                                m_tagNameToId[tagName] = updatedTagId; // Cache the tag name to ID mapping
-                                m_tagIdToName[updatedTagId] = tagName; // Cache the tag ID to name mapping
-                                result = updatedTagId;
+                                // The name as stored, which is not tagName when the tag already existed under another
+                                // case: INSERT OR IGNORE kept the existing row.
+                                result = stmt.getInt64(0);
+                                storedName = stmt.getText(1);
                                 return true;
                             },
-                            "SELECT tag_id FROM Tags WHERE name = ?1 COLLATE NOCASE;", tagName))
+                            "SELECT tag_id, name FROM Tags WHERE name = ?1 COLLATE NOCASE;",
+                            tagName))
                     {
-                        transaction.commit(); // Commit the transaction if successful
+                        // Cached and returned only once the row is committed. If the commit fails the transaction rolls
+                        // back, and an id cached before it would name a tag that does not exist (#179).
+                        if (!result || !transaction.commit())
+                        {
+                            spdlog::error("SqliteTagManager::getOrCreateTagId: could not create tag '{}'. DB error: {}", tagName, m_db.getLastError());
+                            return std::nullopt;
+                        }
+                        m_tagNameToId[nocaseKey(storedName)] = *result;
+                        m_tagIdToName[*result] = storedName;
                         return result;
                     }
                 }
@@ -59,21 +94,46 @@ namespace jucyaudio
 
         void SqliteTagManager::buildCacheIfNeeded() const
         {
-            if (m_tagIdToName.empty() && m_tagNameToId.empty())
+            if (!m_cacheBuilt)
             {
-                // Build cache from existing tags
-                const std::vector<TagInfo> allTags{getAllTags()};
-                for (const auto &tag : allTags)
+                // Read into locals and publish only a read that succeeded. A failed one leaves the cache unbuilt, so the
+                // next lookup reads again; marking it built would hide every existing tag from lookups until restart.
+                std::unordered_map<TagId, std::string> idToName;
+                std::unordered_map<std::string, TagId> nameToId;
+                SqliteStatement stmt{m_db, "SELECT tag_id, name FROM Tags;"};
+                if (!stmt.isValid())
                 {
-                    m_tagIdToName[tag.id] = tag.name;
-                    m_tagNameToId[tag.name] = tag.id;
+                    spdlog::warn("SqliteTagManager::buildCacheIfNeeded: could not read the tags; will try again. DB error: {}", m_db.getLastError());
+                    return;
                 }
-                spdlog::debug("SqliteTagManager::buildCacheIfNeeded: Cache built with {} tags.", allTags.size());
+                while (stmt.getNextResult())
+                {
+                    const TagId id = stmt.getInt64(0);
+                    auto name = stmt.getText(1);
+                    nameToId[nocaseKey(name)] = id;
+                    idToName[id] = std::move(name);
+                }
+                if (stmt.hasError())
+                {
+                    spdlog::warn("SqliteTagManager::buildCacheIfNeeded: reading the tags failed part way; will try again. DB error: {}", m_db.getLastError());
+                    return;
+                }
+                m_tagIdToName = std::move(idToName);
+                m_tagNameToId = std::move(nameToId);
+                m_cacheBuilt = true;
+                spdlog::debug("SqliteTagManager::buildCacheIfNeeded: Cache built with {} tags.", m_tagIdToName.size());
             }
             else
             {
                 spdlog::debug("SqliteTagManager::buildCacheIfNeeded: Cache already built, skipping.");
             }
+        }
+
+        void SqliteTagManager::invalidateCache()
+        {
+            m_tagIdToName.clear();
+            m_tagNameToId.clear();
+            m_cacheBuilt = false;
         }
 
         std::optional<std::string> SqliteTagManager::getTagNameById(TagId tagId) const
@@ -97,7 +157,7 @@ namespace jucyaudio
         std::vector<TagInfo> SqliteTagManager::getAllTags(const std::optional<std::string> &nameFilter) const
         {
             std::vector<TagInfo> tags;
-            if (!m_tagIdToName.empty() && !m_tagNameToId.empty())
+            if (m_cacheBuilt)
             {
                 // we can just return all tags from the cache
                 for (const auto &[id, name] : m_tagIdToName)

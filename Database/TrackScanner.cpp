@@ -73,7 +73,6 @@ namespace jucyaudio
 
             // this is a lookup of existing folders and their tracks by name.
             std::unordered_map<FolderId, std::unordered_map<std::string, TrackId>> existingTrackCache;
-            std::unordered_set<std::string> existingFolders;
 
             // Tracks that were already flagged is_missing when this scan started. The cache above maps a
             // name to a bare TrackId and carries no other fields, so the flag has to be remembered here
@@ -114,7 +113,6 @@ namespace jucyaudio
             spdlog::debug("Building cache of existing tracks for scan scope...");
 
             const auto &folderDatabase{m_db.getFolderDatabase()};
-            TrackQueryArgs args{};
 
             // The scan scope. A partial answer here does not destroy anything - existingTrackCache
             // holds what this set selects, every file found on disk is erased from it, and what is
@@ -133,45 +131,56 @@ namespace jucyaudio
                 spdlog::error("Scan refused: the scan scope could not be determined - {}", scopeResult.errorMessage);
                 return false;
             }
-            args.folderIds = std::vector<FolderId>{folderSet.begin(), folderSet.end()};
-            args.recursive = true;
-            args.usePaging = false;
 
+            // What the library already holds in those folders: the five fields used below, not whole rows with
+            // their tags (#136). And refused when it cannot be read. A track this does not list looks like a new
+            // file further down, so going on from a short answer inserts rows the library already has - each
+            // refused by the unique index, after its file has been read for nothing.
+            //
+            // In a block of its own: the list is only needed to fill the maps, and the walk that follows can take
+            // hours.
             spdlog::info("Determining tracks in scope for the scan...");
-            const auto tracksInScope{m_db.getTracks(args)};
-            spdlog::info("Found {} tracks in the database for the scan scope.", tracksInScope.size());
-            //uint64_t index = 0;
-            for (const auto &track : tracksInScope)
             {
-                // Every track in scope goes into the cache, missing ones included. They are needed here
-                // for two different reasons: so they can be collected for removal when the user asked
-                // for that, and so that a file which has come back is recognised as the track it always
-                // was instead of looking like a new one - which is how a missing track used to become
-                // permanently missing.
-                if (track.is_missing)
+                std::vector<ScanIndexEntry> tracksInScope;
+                if (const auto scopeRead = m_db.getTracksForScan(std::vector<FolderId>{folderSet.begin(), folderSet.end()}, tracksInScope); !scopeRead.isOk())
                 {
-                    previouslyMissing.insert(track.trackId);
+                    spdlog::error("Scan refused: the tracks in scope could not be read - {}", scopeRead.errorMessage);
+                    return false;
+                }
+                spdlog::info("Found {} tracks in the database for the scan scope.", tracksInScope.size());
+                // uint64_t index = 0;
+                for (const auto &track : tracksInScope)
+                {
+                    // Every track in scope goes into the cache, missing ones included. They are needed here
+                    // for two different reasons: so they can be collected for removal when the user asked
+                    // for that, and so that a file which has come back is recognised as the track it always
+                    // was instead of looking like a new one - which is how a missing track used to become
+                    // permanently missing.
+                    if (track.is_missing)
+                    {
+                        previouslyMissing.insert(track.trackId);
+                    }
+
+                    // register this folder as existing
+                    auto item = existingTrackCache.find(track.folderId);
+                    if (item == existingTrackCache.end())
+                    {
+                        existingTrackCache[track.folderId] = {};
+                        item = existingTrackCache.find(track.folderId);
+                    }
+                    assert(item != existingTrackCache.end() && "Track folder ID should exist in the cache now.");
+                    const auto key{normalizeForCache(track.filename)};
+                    item->second[key] = track.trackId;
+                    byNameAndSize[std::format("{}|{}", key, track.filesize_bytes)].push_back(track.trackId);
+
+                    // The name as it is actually spelled on disk, which the cache key is not. Needed to go
+                    // back and look at where a candidate used to be before believing it moved.
+                    filenameById[track.trackId] = track.filename;
+                    //++index;
                 }
 
-                // register this folder as existing
-                auto item = existingTrackCache.find(track.folderId);
-                if (item == existingTrackCache.end())
-                {
-                    existingTrackCache[track.folderId] = {};
-                    item = existingTrackCache.find(track.folderId);
-                }
-                assert(item != existingTrackCache.end() && "Track folder ID should exist in the cache now.");
-                const auto key{normalizeForCache(track.filename)};
-                item->second[key] = track.trackId;
-                byNameAndSize[std::format("{}|{}", key, track.filesize_bytes)].push_back(track.trackId);
-
-                // The name as it is actually spelled on disk, which the cache key is not. Needed to go
-                // back and look at where a candidate used to be before believing it moved.
-                filenameById[track.trackId] = track.filename;
-                //++index;
+                spdlog::debug("Cache built with {} folders and {} tracks.", existingTrackCache.size(), tracksInScope.size());
             }
-
-            spdlog::debug("Cache built with {} folders and {} tracks.", existingTrackCache.size(), tracksInScope.size());
 
             // Files already handled in THIS scan run, keyed by (folderId, normalized filename).
             // Overlapping roots (e.g. D:\MP3 and D:\MP3\DARKGAZE) reach the same physical folder
@@ -208,11 +217,89 @@ namespace jucyaudio
             // was the report, and the report was not looking.
             int writeFailures = 0;
 
+            // One file's row, written on its own: a new row, or the scan's columns over the row it already has.
+            const auto writeOne = [this, &writeFailures](ScannedTrack &track)
+            {
+                if (track.info.trackId > 0)
+                {
+                    // A forced rescan of a row that is already there. saveTrackInfo would take the
+                    // INSERT branch, because it decides on the track id and this TrackInfo was built
+                    // from the file rather than read from the database - and the insert then collides
+                    // with UNIQUE(folder_id, filename), which is how a forced rescan came to fail on
+                    // every file it was supposed to refresh. Setting the id instead is not enough
+                    // either: that UPDATE writes every column, and the columns a file cannot answer
+                    // for would go back to defaults.
+                    const auto result{m_db.updateScannedTrackData(track.info, track.fields)};
+                    if (!result.isOk())
+                    {
+                        spdlog::error("Failed to refresh track {} ({}): {}", track.info.trackId, track.info.filename, result.errorMessage);
+                        ++writeFailures;
+                    }
+                    return;
+                }
+
+                if (!m_db.saveTrackInfo(track.info).isOk())
+                {
+                    spdlog::error("Failed to save track info for {}", track.info.filename);
+                    ++writeFailures;
+                }
+            };
+
+            // What the walk has read and not yet written (#134).
+            //
+            // Each write used to be its own transaction, and a commit waits for the disk: about a millisecond a
+            // track, 27 minutes of a first scan of 1.5 million. The rows wait here instead and go to the database
+            // a batch at a time, in one transaction each. The files are read before that, never inside it, so the
+            // connection is held only for as long as writing rows from memory takes.
+            //
+            // A batch is all or nothing. When one fails - one row colliding is enough - its tracks are written
+            // one at a time, as they all used to be, and the track that cannot be written is the one that is
+            // reported and counted.
+            //
+            // Flushed when it is full, when the walk ends, and on every way out of the walk before that - a
+            // cancellation, a root whose folders cannot be determined, a missing flag that cannot be cleared. So
+            // everything that was read is in the database before anything below looks there, and a scan that
+            // stops early has written what it read, as it did when each track was written on the spot.
+            //
+            // Fifty, from two measurements: per track, a commit costs 1.06 ms alone and 0.03 ms shared among
+            // fifty, and little less beyond that; and with the schema's triggers a batch holds the connection
+            // for about 0.17 ms per track with three genres, so fifty keep everyone else waiting about 9 ms.
+            constexpr size_t writeBatchSize{50};
+            std::vector<ScannedTrack> pendingWrites;
+            const auto flushPendingWrites = [this, &pendingWrites, &writeOne]()
+            {
+                if (pendingWrites.empty())
+                {
+                    return;
+                }
+                if (const auto batch{m_db.saveScannedTracks(pendingWrites)}; !batch.isOk())
+                {
+                    spdlog::warn("Could not write {} scanned track(s) together ({}); writing them one at a time.", pendingWrites.size(), batch.errorMessage);
+                    for (auto &track : pendingWrites)
+                    {
+                        writeOne(track);
+                    }
+                }
+                pendingWrites.clear();
+            };
+
+            // Every library root, to find the ones that lie below a root this scan walks. Refused without the
+            // whole list: a root that is not in it is not protected below.
+            std::vector<std::string> libraryRootPaths;
+            if (const auto rootsRead = m_db.getLibraryRootManager().getRootPaths(libraryRootPaths); !rootsRead.isOk())
+            {
+                spdlog::error("Scan refused: {}", rootsRead.errorMessage);
+                return false;
+            }
+
             int filesProcessedThisSession = 0;
             for (const auto &rootFolderId : folderIdsToScan)
             {
                 if (m_pShouldCancel && *m_pShouldCancel)
+                {
+                    flushPendingWrites();
                     return false;
+                }
 
                 auto rootFolderPath = m_db.reconstructFullPath(rootFolderId);
                 if (rootFolderPath.empty())
@@ -253,7 +340,51 @@ namespace jucyaudio
                 {
                     spdlog::error(
                         "Scan refused: the folders under root {} could not be determined - {}", pathToString(rootFolderPath), rootResult.errorMessage);
+                    flushPendingWrites();
                     return false;
+                }
+
+                // A library root of its own below this one that is not there or cannot be listed: a second drive
+                // mounted inside the first and now unplugged. The walk of this root yields nothing for it, as it
+                // does for a folder that was deleted, and the difference is that the user said this folder is a
+                // root: its absence is a drive that is away, and what is under it has not been looked at. Without
+                // this its tracks reach the leftovers and are marked missing, or removed from the library and
+                // from every mix (#184). The same probe as for the root above.
+                for (const auto &libraryRootPath : libraryRootPaths)
+                {
+                    // Two paths from one string. For the folder row, libraryRootFolderPath, which is what
+                    // rebuildOfflineFoldersTable and the library-folders dialog use and reads the string the way
+                    // the walk below does, so that this finds the folder the root's tracks are filed under. For
+                    // the disk, the string as the
+                    // UTF-8 it is, which is the directory the user registered. The two are the same path unless the
+                    // process's narrow code page is not UTF-8.
+                    const auto nestedId = m_db.getFolderDatabase().findOrCreateFolderByPath(libraryRootFolderPath(libraryRootPath));
+                    if (nestedId <= 0 || nestedId == rootFolderId || !foldersInRoot.contains(nestedId))
+                    {
+                        continue;
+                    }
+                    std::error_code nestedEc;
+                    const std::filesystem::directory_iterator nestedProbe{pathFromString(libraryRootPath), nestedEc};
+                    if (!nestedEc)
+                    {
+                        continue;
+                    }
+                    std::unordered_set<FolderId> foldersInNested;
+                    if (const auto nestedResult = folderDatabase.getAllChildFolders({nestedId}, foldersInNested); !nestedResult.isOk())
+                    {
+                        spdlog::error("Scan refused: the folders under root {} could not be determined - {}", libraryRootPath, nestedResult.errorMessage);
+                        flushPendingWrites();
+                        return false;
+                    }
+                    spdlog::warn("Root {}, which is below {}, is not there or cannot be listed ({}); nothing under it counts as looked at.",
+                        libraryRootPath,
+                        pathToString(rootFolderPath),
+                        nestedEc.message());
+                    foldersInRoot.erase(nestedId);
+                    for (const auto folderId : foldersInNested)
+                    {
+                        foldersInRoot.erase(folderId);
+                    }
                 }
                 inspectedFolders.insert(foldersInRoot.begin(), foldersInRoot.end());
 
@@ -271,7 +402,10 @@ namespace jucyaudio
                 for (const auto &entry : iter)
                 {
                     if (m_pShouldCancel && *m_pShouldCancel)
+                    {
+                        flushPendingWrites();
                         return false;
+                    }
 
                     const juce::File &file = entry.getFile();
                     const auto fullPathStr = file.getFullPathName().toStdString();
@@ -306,13 +440,8 @@ namespace jucyaudio
                     auto item = existingTrackCache.find(parentFolderId);
                     if (item == existingTrackCache.end())
                     {
-                        const auto pathToStore{pathToString(fullPath.parent_path())};
-                        const auto pathItem{existingFolders.find(pathToStore)};
-                        if (pathItem != existingFolders.end())
-                        {
-                            spdlog::info("Folder {} is new - did not exist before", pathToStore);
-                        }
-                        spdlog::info("File {} is new in {}, processing.", file.getFileName().toStdString(), pathToStore);
+                        // debug, not info: on a first scan this is every file.
+                        spdlog::debug("File {} is new in {}, processing.", filename, pathToString(fullPath.parent_path()));
                     }
                     else
                     {
@@ -334,6 +463,7 @@ namespace jucyaudio
                                 if (!result.isOk())
                                 {
                                     spdlog::error("Failed to clear missing flag for track {} ({}): {}", existingTrackId, filename, result.errorMessage);
+                                    flushPendingWrites();
                                     return false;
                                 }
                                 spdlog::info("Track {} ({}) is back on disk; cleared its missing flag.", existingTrackId, filename);
@@ -380,42 +510,31 @@ namespace jucyaudio
                         spdlog::warn("Nothing could be read from {}; its stored metadata is left as it is.", pathToString(fullPath));
                     }
 
-                    if (existingTrackId > 0)
-                    {
-                        // A forced rescan of a row that is already there. saveTrackInfo would take the
-                        // INSERT branch, because it decides on the track id and this TrackInfo was built
-                        // from the file rather than read from the database - and the insert then collides
-                        // with UNIQUE(folder_id, filename), which is how a forced rescan came to fail on
-                        // every file it was supposed to refresh. Setting the id instead is not enough
-                        // either: that UPDATE writes every column, and the columns a file cannot answer
-                        // for would go back to defaults.
-                        const auto result{m_db.updateScannedTrackData(currentTrackInfo, readFields)};
-                        if (!result.isOk())
-                        {
-                            spdlog::error("Failed to refresh track {} ({}): {}", existingTrackId, filename, result.errorMessage);
-                            ++writeFailures;
-                        }
-                        continue;
-                    }
-
                     // Nothing under this name in this folder. Before inserting: is this a file that moved
                     // here from somewhere else in scope? Decided after the walk - see possiblyMoved.
-                    auto groupKey{std::format("{}|{}", normalizedFilename, currentTrackInfo.filesize_bytes)};
-                    if (byNameAndSize.contains(groupKey))
+                    if (existingTrackId <= 0)
                     {
-                        // The key is carried along rather than rebuilt later. Two places composing the
-                        // same key is two places to get it wrong.
-                        possiblyMoved.push_back({std::move(currentTrackInfo), std::move(groupKey), readFields});
-                        continue;
+                        auto groupKey{std::format("{}|{}", normalizedFilename, currentTrackInfo.filesize_bytes)};
+                        if (byNameAndSize.contains(groupKey))
+                        {
+                            // The key is carried along rather than rebuilt later. Two places composing the
+                            // same key is two places to get it wrong.
+                            possiblyMoved.push_back({std::move(currentTrackInfo), std::move(groupKey), readFields});
+                            continue;
+                        }
                     }
 
-                    if (!m_db.saveTrackInfo(currentTrackInfo).isOk())
+                    // A new row, or - on a forced rescan - the row this file already has. Written with the batch.
+                    pendingWrites.push_back({std::move(currentTrackInfo), readFields});
+                    if (pendingWrites.size() >= writeBatchSize)
                     {
-                        spdlog::error("Failed to save track info for {}", filename);
-                        ++writeFailures;
+                        flushPendingWrites();
                     }
                 }
             }
+
+            // Before the leftovers are looked at: the phases below read the database and write to it themselves.
+            flushPendingWrites();
 
             // The walk is over, so the leftovers in existingTrackCache are exactly the tracks whose files
             // were not found. A held-back file matching one of those is a file that moved.

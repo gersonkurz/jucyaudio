@@ -17,58 +17,38 @@
  */
 
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
+#include <UI/Settings.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
-#include <UI/Settings.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
 #include <juce_audio_basics/juce_audio_basics.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_audio_utils/juce_audio_utils.h>
+#include <optional>
 #include <spdlog/spdlog.h>
-#include <cmath>
-#include <chrono>
-#include <future>
-#include <limits>
 
 namespace jucyaudio::database::background_tasks
 {
-    // Maximum samples per channel we'll load (~45 minutes at 48kHz, ~1GB for stereo)
-    constexpr int64_t MAX_SAMPLES_FOR_ANALYSIS = 200'000'000;
+    // How much of a file is decoded at a time. A multiple of the 512 samples one waveform point covers, so
+    // the waveform does not depend on where the blocks fall.
+    constexpr int STREAM_BLOCK_SAMPLES = 32768;
 
-    namespace
-    {
-        std::vector<unsigned char> createWaveformBlobFromBuffer(const juce::AudioBuffer<float>& audioBuffer,
-                                                                double sampleRate)
-        {
-            std::vector<unsigned char> blob;
-            if (audioBuffer.getNumChannels() <= 0 || audioBuffer.getNumSamples() <= 0)
-                return blob;
-
-            juce::AudioFormatManager formatManager;
-            formatManager.registerBasicFormats();
-
-            juce::AudioThumbnailCache thumbnailCache{1};
-            juce::AudioThumbnail thumbnail{512, formatManager, thumbnailCache};
-            thumbnail.reset(audioBuffer.getNumChannels(),
-                            sampleRate,
-                            static_cast<juce::int64>(audioBuffer.getNumSamples()));
-
-            constexpr int blockSize = 32768;
-            for (int start = 0; start < audioBuffer.getNumSamples(); start += blockSize)
-            {
-                const int numToAdd = std::min(blockSize, audioBuffer.getNumSamples() - start);
-                thumbnail.addBlock(static_cast<juce::int64>(start), audioBuffer, start, numToAdd);
-            }
-
-            juce::MemoryOutputStream stream;
-            thumbnail.saveTo(stream);
-            if (stream.getDataSize() == 0)
-                return blob;
-
-            const auto* data = static_cast<const unsigned char*>(stream.getData());
-            blob.assign(data, data + stream.getDataSize());
-            return blob;
-        }
-    } // namespace
+    // What a file may say about itself and still be analyzed. Sample rate, channel count and length come
+    // from the file's header, and each of them sizes something here before a sample has been read: the
+    // window, the block, the contour and the waveform. A header is not evidence that the audio exists - an
+    // RF64 file states its length in a chunk of its own - so each is checked before it is used.
+    constexpr double MIN_SAMPLE_RATE = 1000.0;
+    constexpr double MAX_SAMPLE_RATE = 400'000.0;
+    constexpr unsigned int MAX_CHANNELS = 16;
+    // The contour has one value per second, so this bounds it at 28800 values.
+    constexpr int64_t MAX_ANALYSIS_SECONDS = 8 * 3600;
+    // The waveform has two bytes per channel for every 512 samples: about 10 MB for eight hours of stereo
+    // at 44.1 kHz. While it is serialized it exists three times over.
+    constexpr int64_t MAX_WAVEFORM_BYTES = 64 * 1024 * 1024;
+    constexpr int WAVEFORM_SAMPLES_PER_POINT = 512;
 
     // --- EnergyAnalysisResult JSON serialization ---
 
@@ -146,61 +126,6 @@ namespace jucyaudio::database::background_tasks
     }
 
     // --- EnergyAnalyzer implementation ---
-
-    std::vector<float> EnergyAnalyzer::calculateEnergyContour(const juce::AudioBuffer<float>& buffer,
-                                                              double sampleRate)
-    {
-        std::vector<float> contour;
-
-        const int samplesPerWindow = static_cast<int>(sampleRate * WINDOW_SIZE_SECONDS);
-        const int numSamples = buffer.getNumSamples();
-        const int numChannels = buffer.getNumChannels();
-
-        if (numSamples == 0 || samplesPerWindow == 0)
-            return contour;
-
-        const int numWindows = (numSamples + samplesPerWindow - 1) / samplesPerWindow;
-        contour.reserve(numWindows);
-
-        float maxRms = 0.0f;
-
-        // First pass: calculate RMS for each window
-        for (int window = 0; window < numWindows; ++window)
-        {
-            const int startSample = window * samplesPerWindow;
-            const int endSample = std::min(startSample + samplesPerWindow, numSamples);
-            const int windowLength = endSample - startSample;
-
-            double sumSquared = 0.0;
-
-            for (int ch = 0; ch < numChannels; ++ch)
-            {
-                const float* channelData = buffer.getReadPointer(ch);
-                for (int i = startSample; i < endSample; ++i)
-                {
-                    const float sample = channelData[i];
-                    sumSquared += sample * sample;
-                }
-            }
-
-            const float rms = static_cast<float>(std::sqrt(sumSquared / (windowLength * numChannels)));
-            contour.push_back(rms);
-
-            if (rms > maxRms)
-                maxRms = rms;
-        }
-
-        // Second pass: normalize by peak RMS
-        if (maxRms > 0.0f)
-        {
-            for (float& value : contour)
-            {
-                value /= maxRms;
-            }
-        }
-
-        return contour;
-    }
 
     std::vector<Duration_t> EnergyAnalyzer::detectPhraseBoundaries(const std::vector<float>& energyContour,
                                                                    int windowSizeMs)
@@ -356,134 +281,197 @@ namespace jucyaudio::database::background_tasks
         return Duration_t{static_cast<int64_t>(trackDuration.count() * (1.0f - FALLBACK_PERCENTAGE))};
     }
 
-    EnergyAnalysisResult EnergyAnalyzer::analyzeBuffer(const juce::AudioBuffer<float>& buffer,
-                                                       double sampleRate,
-                                                       Duration_t trackDuration)
+    namespace
+    {
+        EnergyAnalysisResult failedWith(EnergyAnalysisFailure failure)
+        {
+            EnergyAnalysisResult result;
+            result.failure = failure;
+            return result;
+        }
+    } // namespace
+
+    EnergyAnalysisResult EnergyAnalyzer::analyzeReader(
+        juce::AudioFormatReader &reader, std::vector<unsigned char> *waveformBlobOut, const std::atomic<bool> *shouldCancel)
     {
         EnergyAnalysisResult result;
-
-        if (buffer.getNumSamples() == 0)
+        if (waveformBlobOut != nullptr)
         {
-            spdlog::warn("EnergyAnalyzer: Empty audio buffer");
-            return result;
+            waveformBlobOut->clear();
         }
 
-        // Calculate energy contour (1 value per second)
-        result.energyContour = calculateEnergyContour(buffer, sampleRate);
-
-        if (result.energyContour.empty())
+        // The header's numbers, checked as the types the reader holds them in, before any of them is
+        // converted or multiplied. Written so that a rate that is not a number fails the first test.
+        const int64_t numSamples = reader.lengthInSamples;
+        const double sampleRate = reader.sampleRate;
+        if (!(sampleRate >= MIN_SAMPLE_RATE && sampleRate <= MAX_SAMPLE_RATE) || reader.numChannels < 1 || reader.numChannels > MAX_CHANNELS ||
+            numSamples <= 0 || static_cast<double>(numSamples) > sampleRate * MAX_ANALYSIS_SECONDS)
         {
-            spdlog::warn("EnergyAnalyzer: Failed to calculate energy contour");
-            return result;
+            spdlog::warn(
+                "EnergyAnalyzer: Not analyzed, outside the supported range ({} samples, {} channels, {} Hz)", numSamples, reader.numChannels, sampleRate);
+            return failedWith(EnergyAnalysisFailure::Unsupported);
         }
+        const int numChannels = static_cast<int>(reader.numChannels);
+        const int samplesPerWindow = static_cast<int>(sampleRate * WINDOW_SIZE_SECONDS);
+
+        const Duration_t trackDuration{static_cast<int64_t>((numSamples * 1000.0) / sampleRate)};
+
+        // The waveform is built from the same blocks the energy is summed from. The thumbnail takes a
+        // format manager and a cache because its constructor wants them; fed by addBlock, it uses neither.
+        // Only built when a waveform is wanted: the cache starts a thread of its own.
+        struct WaveformBuilder
+        {
+            juce::AudioFormatManager unusedFormats;
+            juce::AudioThumbnailCache unusedCache{1};
+            juce::AudioThumbnail thumbnail{WAVEFORM_SAMPLES_PER_POINT, unusedFormats, unusedCache};
+        };
+        std::optional<WaveformBuilder> waveform;
+        if (waveformBlobOut != nullptr)
+        {
+            // reset() allocates the whole waveform at once, from the length the header states.
+            const int64_t waveformBytes = (numSamples / WAVEFORM_SAMPLES_PER_POINT + 1) * numChannels * 2;
+            if (waveformBytes > MAX_WAVEFORM_BYTES)
+            {
+                spdlog::warn(
+                    "EnergyAnalyzer: Not analyzed, its waveform would take {} bytes ({} samples, {} channels)", waveformBytes, numSamples, numChannels);
+                return failedWith(EnergyAnalysisFailure::Unsupported);
+            }
+            waveform.emplace();
+            waveform->thumbnail.reset(numChannels, sampleRate, static_cast<juce::int64>(numSamples));
+        }
+
+        // One RMS value per window of WINDOW_SIZE_SECONDS; the last window may be shorter.
+        std::vector<float> contour;
+        contour.reserve(static_cast<size_t>((numSamples + samplesPerWindow - 1) / samplesPerWindow));
+        double windowSumSquared = 0.0;
+        int windowFill = 0;
+        const auto closeWindow = [&]
+        {
+            contour.push_back(static_cast<float>(std::sqrt(windowSumSquared / (static_cast<double>(windowFill) * numChannels))));
+            windowSumSquared = 0.0;
+            windowFill = 0;
+        };
+
+        // One block at a time: the memory this needs does not grow with the length of the file.
+        juce::AudioBuffer<float> block{numChannels, STREAM_BLOCK_SAMPLES};
+        for (int64_t position = 0; position < numSamples; position += STREAM_BLOCK_SAMPLES)
+        {
+            if (shouldCancel != nullptr && shouldCancel->load())
+            {
+                return failedWith(EnergyAnalysisFailure::Cancelled);
+            }
+
+            const int count = static_cast<int>(std::min<int64_t>(STREAM_BLOCK_SAMPLES, numSamples - position));
+            // Cleared first, because the block is reused: a reader that reaches the end of the audio
+            // before the length it advertised can report success and leave the rest of the block as it
+            // was (JUCE's CoreAudio reader does), and that rest would be the previous block's samples.
+            block.clear(0, count);
+            // A reader can open a file and still fail to decode it. Summing the block anyway would store
+            // an analysis of whatever the buffer held.
+            if (!reader.read(&block, 0, count, position, true, true))
+            {
+                spdlog::warn("EnergyAnalyzer: Decoding failed at sample {} of {}", position, numSamples);
+                return failedWith(EnergyAnalysisFailure::ReadFailed);
+            }
+
+            if (waveform.has_value())
+            {
+                waveform->thumbnail.addBlock(static_cast<juce::int64>(position), block, 0, count);
+            }
+
+            for (int offset = 0; offset < count;)
+            {
+                const int take = std::min(count - offset, samplesPerWindow - windowFill);
+                for (int ch = 0; ch < numChannels; ++ch)
+                {
+                    const float *channelData = block.getReadPointer(ch) + offset;
+                    for (int i = 0; i < take; ++i)
+                    {
+                        const float sample = channelData[i];
+                        windowSumSquared += sample * sample;
+                    }
+                }
+                windowFill += take;
+                offset += take;
+                if (windowFill == samplesPerWindow)
+                {
+                    closeWindow();
+                }
+            }
+        }
+        if (windowFill > 0)
+        {
+            closeWindow();
+        }
+
+        // A cancel during the last block's read, which the check at the top of the loop does not see.
+        if (shouldCancel != nullptr && shouldCancel->load())
+        {
+            return failedWith(EnergyAnalysisFailure::Cancelled);
+        }
+
+        // Normalize by peak RMS
+        const float maxRms = *std::max_element(contour.begin(), contour.end());
+        if (maxRms > 0.0f)
+        {
+            for (float &value : contour)
+            {
+                value /= maxRms;
+            }
+        }
+        result.energyContour = std::move(contour);
 
         const int windowSizeMs = WINDOW_SIZE_SECONDS * 1000;
-
-        // Detect phrase boundaries
         result.phraseBoundaries = detectPhraseBoundaries(result.energyContour, windowSizeMs);
-
-        // Calculate intro end and outro start
         result.introEnd = calculateIntroEnd(result.energyContour, windowSizeMs, trackDuration);
         result.outroStart = calculateOutroStart(result.energyContour, windowSizeMs, trackDuration);
-
-        // Set analysis timestamp
-        result.analysisTimestamp = std::chrono::duration_cast<std::chrono::seconds>(
-                                       std::chrono::system_clock::now().time_since_epoch())
-                                       .count();
-
+        result.analysisTimestamp = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
         result.isValid = true;
 
         spdlog::debug("EnergyAnalyzer: contour size={}, phrases={}, intro_end={}ms, outro_start={}ms",
-                      result.energyContour.size(),
-                      result.phraseBoundaries.size(),
-                      result.introEnd.count(),
-                      result.outroStart.count());
+            result.energyContour.size(),
+            result.phraseBoundaries.size(),
+            result.introEnd.count(),
+            result.outroStart.count());
+
+        if (waveform.has_value())
+        {
+            juce::MemoryOutputStream stream;
+            waveform->thumbnail.saveTo(stream);
+            const auto *data = static_cast<const unsigned char *>(stream.getData());
+            waveformBlobOut->assign(data, data + stream.getDataSize());
+        }
 
         return result;
     }
 
-    EnergyAnalysisResult EnergyAnalyzer::analyzeFile(const std::filesystem::path& filepath)
+    EnergyAnalysisResult EnergyAnalyzer::analyzeFile(
+        const std::filesystem::path &filepath, std::vector<unsigned char> *waveformBlobOut, const std::atomic<bool> *shouldCancel)
     {
-        return analyzeFile(filepath, nullptr);
-    }
+        if (waveformBlobOut != nullptr)
+        {
+            waveformBlobOut->clear();
+        }
 
-    EnergyAnalysisResult EnergyAnalyzer::analyzeFile(const std::filesystem::path& filepath,
-                                                     std::vector<unsigned char>* waveformBlobOut)
-    {
-        EnergyAnalysisResult result;
-
-        // Initialize JUCE audio format manager
         juce::AudioFormatManager formatManager;
         formatManager.registerBasicFormats();
 
-        // Load the audio file
         juce::File audioFile{ui::jucePathFromFs(filepath)};
         if (!audioFile.existsAsFile())
         {
             spdlog::error("EnergyAnalyzer: Audio file does not exist: {}", pathToString(filepath));
-            return result;
+            return failedWith(EnergyAnalysisFailure::FileMissing);
         }
 
         std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(audioFile));
         if (!reader)
         {
             spdlog::error("EnergyAnalyzer: Could not create audio format reader for: {}", pathToString(filepath));
-            return result;
+            return failedWith(EnergyAnalysisFailure::OpenFailed);
         }
 
-        const int64_t numSamples = reader->lengthInSamples;
-        const double sampleRate = reader->sampleRate;
-        const int numChannels = static_cast<int>(reader->numChannels);
-
-        // Guard against overflow and excessive memory usage
-        if (numSamples > MAX_SAMPLES_FOR_ANALYSIS)
-        {
-            spdlog::warn("EnergyAnalyzer: File '{}' too long ({} samples, max {}). Skipping.",
-                         filepath.filename().string(), numSamples, MAX_SAMPLES_FOR_ANALYSIS);
-            return result;
-        }
-
-        if (numSamples > std::numeric_limits<int>::max())
-        {
-            spdlog::error("EnergyAnalyzer: File '{}' exceeds int max samples ({}). Skipping.",
-                          filepath.filename().string(), numSamples);
-            return result;
-        }
-
-        // Calculate track duration
-        const auto trackDurationMs = static_cast<int64_t>((numSamples * 1000.0) / sampleRate);
-        const Duration_t trackDuration{trackDurationMs};
-
-        spdlog::info("EnergyAnalyzer: Reading full file '{}' ({} samples, {:.1f}s)",
-                     filepath.filename().string(),
-                     numSamples,
-                     trackDurationMs / 1000.0);
-
-        juce::AudioBuffer<float> audioBuffer(numChannels, static_cast<int>(numSamples));
-        reader->read(&audioBuffer, 0, static_cast<int>(numSamples), 0, true, true);
-
-        if (waveformBlobOut)
-        {
-            auto energyFuture = std::async(std::launch::async, [&audioBuffer, sampleRate, trackDuration]()
-            {
-                return analyzeBuffer(audioBuffer, sampleRate, trackDuration);
-            });
-
-            auto waveformFuture = std::async(std::launch::async, [&audioBuffer, sampleRate]()
-            {
-                return createWaveformBlobFromBuffer(audioBuffer, sampleRate);
-            });
-
-            result = energyFuture.get();
-            *waveformBlobOut = waveformFuture.get();
-        }
-        else
-        {
-            // Perform energy analysis
-            result = analyzeBuffer(audioBuffer, sampleRate, trackDuration);
-        }
-
-        return result;
+        spdlog::info("EnergyAnalyzer: Analyzing '{}' ({} samples)", pathToString(filepath.filename()), reader->lengthInSamples);
+        return analyzeReader(*reader, waveformBlobOut, shouldCancel);
     }
 
     bool EnergyAnalyzer::hasValidCachedData(const TrackInfo& trackInfo)

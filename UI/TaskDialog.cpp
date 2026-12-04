@@ -2,6 +2,8 @@
 #include "ILongRunningTask.h"
 #include <UI/MainComponent.h>
 #include <spdlog/spdlog.h> // For logging, if using spdlog
+#include <algorithm>
+#include <vector>
 
 using namespace jucyaudio::database; // For easier access to database types
 
@@ -16,6 +18,52 @@ namespace jucyaudio
             const int DEFAULT_DIALOG_WIDTH = 900;
             const int DEFAULT_DIALOG_HEIGHT = 180;
         } // namespace
+
+        namespace
+        {
+            /// Every TaskDialog that exists, for closeAll(). Touched on the message thread only: dialogs are
+            /// created, and destroyed, there.
+            std::vector<TaskDialog *> &openTaskDialogs()
+            {
+                static std::vector<TaskDialog *> dialogs;
+                return dialogs;
+            }
+        } // namespace
+
+        TaskDialog::Registration::Registration(TaskDialog &dialog)
+            : m_dialog{dialog}
+        {
+            openTaskDialogs().push_back(&m_dialog);
+        }
+
+        TaskDialog::Registration::~Registration()
+        {
+            std::erase(openTaskDialogs(), &m_dialog);
+        }
+
+        void TaskDialog::closeAll()
+        {
+            // A copy: every dialog destroyed here takes itself off the list.
+            const auto dialogs = openTaskDialogs();
+            for (auto *dialog : dialogs)
+            {
+                if (std::ranges::find(openTaskDialogs(), dialog) == openTaskDialogs().end())
+                {
+                    continue;
+                }
+                // launch() hands the dialog to a DialogWindow that owns it, so the window is what is
+                // deleted. A dialog without one was not made by launch(), and is somebody else's to delete.
+                if (auto *window = dialog->findParentComponentOfClass<juce::DialogWindow>())
+                {
+                    spdlog::info("TaskDialog::closeAll: closing the dialog of task '{}'", dialog->m_task ? dialog->m_task->m_taskName : "none");
+                    delete window;
+                }
+                else
+                {
+                    spdlog::warn("TaskDialog::closeAll: a task dialog without a window is left alone");
+                }
+            }
+        }
 
         // New constructor with AutoCloseMode for clearer API
         TaskDialog::TaskDialog(ILongRunningTask *task,
@@ -74,7 +122,31 @@ namespace jucyaudio
 
             if (m_task)
             {
-                startTask();
+                // std::thread throws when the system cannot give it a thread. Let out of this constructor, that
+                // would skip the destructor and with it the release of the reference taken above, and skip the
+                // release every caller does after launch() (#198). The dialog stays instead and reports a task
+                // that failed, through the same path a worker's own failure takes.
+                try
+                {
+                    if (failNextWorkerStartForTesting.exchange(false))
+                    {
+                        throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again)};
+                    }
+                    startTask();
+                }
+                catch (const std::system_error &e)
+                {
+                    spdlog::error("TaskDialog: no worker thread for task '{}': {}", m_task->m_taskName, e.what());
+                    m_taskIsRunning = false;
+                    juce::MessageManager::callAsync(
+                        [safeThis = juce::Component::SafePointer<TaskDialog>{this}, message = std::format("The task could not be started: {}", e.what())]
+                        {
+                            if (safeThis)
+                            {
+                                safeThis->handleTaskCompleted(false, message);
+                            }
+                        });
+                }
             }
             else
             {
@@ -173,12 +245,20 @@ namespace jucyaudio
                 {
                     bool cb_called_by_task = false;
 
-                    ProgressCallback progressCbWrapper = [safeThis, currentTaskName = taskPtr->m_taskName](int progressPercent, const std::string &statusMsg)
+                    // Shared with the posted messages, which can outlive this thread and the dialog.
+                    const auto latestProgress = std::make_shared<LatestProgress>();
+                    ProgressCallback progressCbWrapper = [safeThis, latestProgress, currentTaskName = taskPtr->m_taskName](
+                                                             int progressPercent, const std::string &statusMsg)
                     {
-                        std::string msgCopy(statusMsg);
+                        if (!latestProgress->store(progressPercent, statusMsg))
+                        {
+                            return; // a message is on its way and will take this report
+                        }
                         juce::MessageManager::callAsync(
-                            [safeThis, progressPercent, message = std::move(msgCopy), taskName = currentTaskName]()
+                            [safeThis, latestProgress, taskName = currentTaskName]()
                             {
+                                // Taken first, whatever happens next: the next report has to post again.
+                                const auto [progressPercent, message] = latestProgress->take();
                                 // Check if dialog still exists before accessing any members
                                 if (!safeThis)
                                     return;

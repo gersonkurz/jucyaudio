@@ -94,6 +94,23 @@ namespace jucyaudio
             return nullptr;
         }
 
+        std::optional<RowIndex_t> BaseNode::getRowForTrackId(TrackId trackId) const
+        {
+            int64_t rows{0};
+            if (trackId < 0 || !getNumberOfRows(rows))
+            {
+                return std::nullopt;
+            }
+            for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(rows); ++row)
+            {
+                if (getTrackIdForRow(row) == trackId)
+                {
+                    return row;
+                }
+            }
+            return std::nullopt;
+        }
+
         TrackId BaseNode::getTrackIdForRow(RowIndex_t rowIndex) const
         {
             const auto *track = getTrackInfoForRow(rowIndex);

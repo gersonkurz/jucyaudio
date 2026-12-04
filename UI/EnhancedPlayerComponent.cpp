@@ -744,14 +744,23 @@ namespace jucyaudio
             repaint();
         }
 
-        void EnhancedPlayerComponent::WaveformDisplay::setPlaybackPosition(double position)
+        bool EnhancedPlayerComponent::WaveformDisplay::setPlaybackPosition(double position)
         {
-            constexpr double epsilon = 1e-9;
-            if (std::abs(m_playbackPosition - position) > epsilon)
+            // What paint() draws from the position: the played width, whether the played part is drawn at all
+            // (above 0), and whether the playhead line is (between 0 and 1).
+            const auto drawnFrom = [width = getLocalBounds().reduced(2).getWidth()](double fraction)
             {
-                m_playbackPosition = juce::jlimit(0.0, 1.0, position);
-                repaint();
+                return std::tuple{static_cast<int>(width * fraction), fraction > 0.0, fraction < 1.0};
+            };
+            const auto clamped = juce::jlimit(0.0, 1.0, position);
+            const auto before = drawnFrom(m_playbackPosition);
+            m_playbackPosition = clamped;
+            if (drawnFrom(clamped) == before)
+            {
+                return false;
             }
+            repaint();
+            return true;
         }
 
         void EnhancedPlayerComponent::WaveformDisplay::changeListenerCallback(juce::ChangeBroadcaster *source)

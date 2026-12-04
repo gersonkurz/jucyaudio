@@ -26,6 +26,10 @@ namespace jucyaudio
             std::vector<FolderId> folderIds;        ///< Filter tracks by a list of parent folder IDs.
             bool recursive{false};                   ///< If true, also include tracks in all subfolders of folderIds.
 
+            /// @brief If true, tracks of offline folders are part of the answer whatever the "show offline tracks"
+            /// setting says. For a read that is about the library, not about what a view shows: a scan.
+            bool includeOffline{false};
+
             /// @brief Structured filter criteria extracted from search string
             /// @details These filters are applied as SQL WHERE conditions in addition to FTS5 search
             std::vector<utils::FilterCriterion> filterCriteria;

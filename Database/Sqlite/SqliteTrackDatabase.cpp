@@ -17,6 +17,7 @@
 #include <cstring>  // For std::memcmp/std::memcpy
 #include <format>   // For the per-column album merge statements in the v31 migration
 #include <ranges>
+#include <span>
 #include <spdlog/spdlog.h>
 #include <unordered_map>
 
@@ -515,6 +516,8 @@ namespace
             FOREIGN KEY (folder_id) REFERENCES Folders(folder_id) ON DELETE CASCADE
         );)SQL",
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_albums_title_folder ON Albums(title, folder_id);",
+        // Leading on folder_id, for getAlbumsInFolder and the cascade from Folders (v36).
+        "CREATE INDEX IF NOT EXISTS idx_albums_folder ON Albums(folder_id);",
         R"SQL(
         CREATE TABLE IF NOT EXISTS Tracks (
             track_id            INTEGER PRIMARY KEY,
@@ -561,6 +564,8 @@ namespace
         "CREATE INDEX IF NOT EXISTS idx_tracks_bpm ON Tracks (bpm);",
         // Note: idx_tracks_rating and idx_tracks_liked_status removed in v22 (unused)
         "CREATE INDEX IF NOT EXISTS idx_tracks_album_id ON Tracks(album_id);",
+        // Covers the unfiltered count/size/duration aggregate, which otherwise reads every Tracks row (v36).
+        "CREATE INDEX IF NOT EXISTS idx_tracks_stats ON Tracks(filesize_bytes, duration);",
         R"SQL(CREATE TABLE IF NOT EXISTS Tags (tag_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);)SQL",
         R"SQL(
         CREATE TABLE IF NOT EXISTS TrackTags (
@@ -583,6 +588,8 @@ namespace
             FOREIGN KEY(track_id) REFERENCES Tracks(track_id) ON DELETE CASCADE
         );)SQL",
         "CREATE INDEX IF NOT EXISTS idx_workingsettracks_position ON WorkingSetTracks(ws_id, position);",
+        // Leading on track_id, for the cascade from Tracks: the primary key leads on ws_id (v36).
+        "CREATE INDEX IF NOT EXISTS idx_workingsettracks_track ON WorkingSetTracks(track_id);",
         R"SQL(
         CREATE TABLE IF NOT EXISTS Mixes(
             mix_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, timestamp INTEGER,
@@ -742,7 +749,7 @@ namespace
         col++;
         col++; // Skip rating (unused)
         col++; // Skip liked_status (unused)
-        col++; // Skip play_count (unused)
+        info.play_count = stmt.getInt32(col++);
         info.last_played = timestampFromInt64(stmt.getInt64(col++));
         if (!stmt.isNull(col))
             info.internal_content_hash = stmt.getText(col);
@@ -797,7 +804,7 @@ namespace
         ok &= stmt.addParam(info.beat_locations_json);
         ok &= stmt.addParam(0); // rating (unused, kept in DB for compatibility)
         ok &= stmt.addParam(0); // liked_status (unused, kept in DB for compatibility)
-        ok &= stmt.addParam(0); // play_count (unused, kept in DB for compatibility)
+        ok &= stmt.addParam(info.play_count);
         ok &= stmt.addParam(timestampToInt64(info.last_played));
         ok &= stmt.addParam(info.internal_content_hash);
         ok &= stmt.addParam(std::string{}); // user_notes (unused, kept in DB for compatibility)
@@ -851,9 +858,7 @@ namespace jucyaudio
               m_reverbPresetManager{m_db},
               m_masterPluginChainManager{m_db},
               m_databaseFilePath{},
-              m_lastErrorMessage{},
-              m_cachedTotalTrackCount{0},
-              m_cachedTotalTrackCountValid{false}
+              m_lastErrorMessage{}
 
         {
             spdlog::debug("SqliteTrackDatabase created.");
@@ -956,13 +961,14 @@ namespace jucyaudio
             return m_albumManager;
         }
 
-        void SqliteTrackDatabase::setLastError(std::string message) const
+        std::string SqliteTrackDatabase::setLastError(std::string message) const
         {
             // Its own lock, not the connection's: BPM workers and the coordinator report errors from several
             // threads at once, and this string used to be written by all of them unguarded (#115). The
             // connection's mutex would also do, but would hold up database work to write a message.
             std::lock_guard<std::mutex> lock{m_lastErrorMutex};
-            m_lastErrorMessage = std::move(message);
+            m_lastErrorMessage = message;
+            return message;
         }
 
         std::string SqliteTrackDatabase::lastError() const
@@ -988,6 +994,11 @@ namespace jucyaudio
                 spdlog::info("Closing SQLite database: {}", pathToString(m_databaseFilePath));
             }
             m_db.close();
+            // The tag cache describes the database just closed; the next connect may open another (#133).
+            m_tagManager.invalidateCache();
+            // So does the folder cache, and it stays valid until told otherwise: a library reopened on a
+            // restored backup went on answering with the folders of the database it replaced (#113).
+            m_folderDatabase.invalidateCache();
             m_databaseFilePath.clear(); // Clear path only if close was
                                         // intentional by this class
         }
@@ -1008,22 +1019,22 @@ namespace jucyaudio
                 {
                     if (!std::filesystem::create_directories(parentDir))
                     {
-                        setLastError("Could not create parent directory: " + pathToString(parentDir));
-                        return DbResult::failure(DbResultStatus::ErrorIO, lastError());
+                        const auto failureMessage = setLastError("Could not create parent directory: " + pathToString(parentDir));
+                        return DbResult::failure(DbResultStatus::ErrorIO, failureMessage);
                     }
                 }
                 catch (const std::filesystem::filesystem_error &e)
                 {
-                    setLastError("Filesystem error creating parent directory " + pathToString(parentDir) + ": " + e.what());
-                    return DbResult::failure(DbResultStatus::ErrorIO, lastError());
+                    const auto failureMessage = setLastError("Filesystem error creating parent directory " + pathToString(parentDir) + ": " + e.what());
+                    return DbResult::failure(DbResultStatus::ErrorIO, failureMessage);
                 }
             }
 
             if (!m_db.open(pathToString(databaseFilePath)))
             {                                             // Use u8string for cross-platform path safety
-                setLastError(m_db.getLastError());        // SqliteDatabase::open should set its
-                                                          // error
-                return DbResult::failure(DbResultStatus::ErrorConnection, lastError());
+                const auto failureMessage = setLastError(m_db.getLastError()); // SqliteDatabase::open should set its
+                                                                               // error
+                return DbResult::failure(DbResultStatus::ErrorConnection, failureMessage);
             }
             spdlog::info("SQLite database opened: {}", pathToString(databaseFilePath));
 
@@ -1033,19 +1044,22 @@ namespace jucyaudio
             }
             if (!m_db.execute("PRAGMA foreign_keys=ON;"))
             {
-                setLastError("Failed to enable foreign keys: " + m_db.getLastError());
+                const auto failureMessage = setLastError("Failed to enable foreign keys: " + m_db.getLastError());
                 m_db.close(); // Close on critical pragma failure
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
-            
-            // Check auto_vacuum setting
-            SqliteStatement checkVacuum{m_db, "PRAGMA auto_vacuum;"};
-            if (checkVacuum.getNextResult())
+
+            // Check auto_vacuum setting. In its own scope: a statement still alive when a failure below closes
+            // the connection makes sqlite3_close fail, which leaves the file open (#113).
             {
-                const auto mode = checkVacuum.getInt32(0);
-                if (mode == 0) // NONE - database will bloat
+                SqliteStatement checkVacuum{m_db, "PRAGMA auto_vacuum;"};
+                if (checkVacuum.getNextResult())
                 {
-                    spdlog::warn("Database has auto_vacuum=NONE. Consider running VACUUM to enable incremental vacuum.");
+                    const auto mode = checkVacuum.getInt32(0);
+                    if (mode == 0) // NONE - database will bloat
+                    {
+                        spdlog::warn("Database has auto_vacuum=NONE. Consider running VACUUM to enable incremental vacuum.");
+                    }
                 }
             }
             
@@ -1095,7 +1109,24 @@ namespace jucyaudio
             
             const int totalSteps = 5; // 4 SQL operations + 1 WAV enrichment
             int currentStep = 0;
-            
+
+            // Whether the search index exists: true, false, or nullopt when the lookup itself failed. Not
+            // doesTableExist, which says false for a failed lookup too, and compares the name with its case while
+            // SQLite resolves table names without it (#172).
+            const auto searchIndexExists = [this]() -> std::optional<bool>
+            {
+                SqliteStatement lookup{m_db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'TracksSearchFTS' COLLATE NOCASE;"};
+                if (!lookup.isValid())
+                {
+                    return std::nullopt;
+                }
+                if (lookup.getNextResult())
+                {
+                    return true;
+                }
+                return lookup.hasError() ? std::nullopt : std::optional<bool>{false};
+            };
+
             for (const auto *sql : maintenanceSqlStatements)
             {
                 if (shouldCancel)
@@ -1134,19 +1165,22 @@ namespace jucyaudio
                 {
                     progressCb((currentStep * 100) / totalSteps, statusMessage);
                 }
-                
-                if (!m_db.execute(sql))
+
+                // The statement's own error: the connection's, read after execute returns, can be another thread's (#169).
+                if (std::string statementError; !m_db.execute(sql, statementError))
                 {
-                    // FTS5 optimize might fail if the table doesn't exist yet (pre-migration databases)
-                    if (std::string(sql).find("TracksSearchFTS") != std::string::npos)
+                    // The search index is skipped only where it does not exist yet (pre-migration databases). Any
+                    // other failure of its rebuild or optimize is a failed maintenance: skipping those too reported
+                    // success over a search index left stale (#172).
+                    if (std::string(sql).find("TracksSearchFTS") != std::string::npos && searchIndexExists() == false)
                     {
-                        spdlog::warn("FTS5 maintenance skipped (table may not exist): {}", m_db.getLastError());
+                        spdlog::warn("FTS5 maintenance skipped (table may not exist): {}", statementError);
                         currentStep++;  // Still count this as a completed step
                         continue;  // Don't fail the whole maintenance for this
                     }
 
-                    setLastError("Maintenance statement failed [" + std::string(sql) + "] Error: " + m_db.getLastError());
-                    spdlog::error("Maintenance task failed: {}", lastError());
+                    spdlog::error(
+                        "Maintenance task failed: {}", setLastError("Maintenance statement failed [" + std::string(sql) + "] Error: " + statementError));
                     return false;
                 }
                 
@@ -1178,7 +1212,7 @@ namespace jucyaudio
 
             spdlog::info("Verifying/Creating database schema...");
             int currentVersion = getDBSchemaVersion();
-            const int latestSchemaVersion = 35;
+            const int latestSchemaVersion = 36;
 
             if (currentVersion == 0)
             {
@@ -1194,9 +1228,9 @@ namespace jucyaudio
                     {
                         if (!m_db.execute(sql))
                         {
-                            setLastError("Schema creation failed on SQL: [" + std::string(sql) + "] Error: " + m_db.getLastError());
+                            const auto failureMessage = setLastError("Schema creation failed on SQL: [" + std::string(sql) + "] Error: " + m_db.getLastError());
                             transaction.rollback();
-                            return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                            return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                         }
                     }
 
@@ -1204,9 +1238,9 @@ namespace jucyaudio
                     {
                         if (!m_db.execute(sql))
                         {
-                            setLastError("Schema creation failed on SQL: [" + std::string(sql) + "] Error: " + m_db.getLastError());
+                            const auto failureMessage = setLastError("Schema creation failed on SQL: [" + std::string(sql) + "] Error: " + m_db.getLastError());
                             transaction.rollback();
-                            return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                            return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                         }
                     }
 
@@ -1233,9 +1267,9 @@ namespace jucyaudio
                     stmt.addParam(std::to_string(latestSchemaVersion));
                     if (!stmt.execute())
                     {
-                        setLastError("Failed to set initial schema version: " + m_db.getLastError());
+                        const auto failureMessage = setLastError("Failed to set initial schema version: " + m_db.getLastError());
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
 
                     if (!transaction.commit())
@@ -1264,11 +1298,6 @@ namespace jucyaudio
 
         std::filesystem::path SqliteTrackDatabase::reconstructFullPath(FolderId folderId) const
         {
-            if (folderId == m_lastKnownFolderId)
-            {
-                return m_lastKnownFolderPath;
-            }
-
             auto folderOpt = m_folderDatabase.getFolderById(folderId);
             if (!folderOpt)
             {
@@ -1286,9 +1315,10 @@ namespace jucyaudio
 
         std::filesystem::path SqliteTrackDatabase::reconstructFullPath(const TrackInfo &trackInfo) const
         {
-            if (trackInfo.folderId == -1)
-                return {};
-            return reconstructFullPath(trackInfo.folderId) / trackInfo.filename;
+            // One definition of a track's path, and it answers nothing when the folder cannot be resolved. This
+            // one used to append the filename to the empty path it got back, which names a file of that name in
+            // the working directory - and deleting a track with its file deleted that file (#181).
+            return trackInfo.reconstructFullPath(*this);
         }
 
         int SqliteTrackDatabase::getDBSchemaVersion() const
@@ -1647,16 +1677,16 @@ namespace jucyaudio
                         !m_db.execute("ALTER TABLE Mixes ADD COLUMN status TEXT DEFAULT 'New';") ||
                         !m_db.execute("ALTER TABLE MixTracks ADD COLUMN is_active INTEGER DEFAULT 1;"))
                     {
-                        setLastError("Failed to alter tables for V2 schema: " + m_db.getLastError());
+                        const auto failureMessage = setLastError("Failed to alter tables for V2 schema: " + m_db.getLastError());
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
 
                     if (auto result = setDBSchemaVersion(2); !result.isOk())
                     {
-                        setLastError("Failed to update schema version to 2: " + result.errorMessage);
+                        const auto failureMessage = setLastError("Failed to update schema version to 2: " + result.errorMessage);
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
 
                     if (!transaction.commit())
@@ -1681,16 +1711,16 @@ namespace jucyaudio
                     // Add sort_order column to WorkingSets table for persistent sort configuration
                     if (!m_db.execute("ALTER TABLE WorkingSets ADD COLUMN sort_order TEXT;"))
                     {
-                        setLastError("Failed to add sort_order column to WorkingSets table: " + m_db.getLastError());
+                        const auto failureMessage = setLastError("Failed to add sort_order column to WorkingSets table: " + m_db.getLastError());
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
 
                     if (auto result = setDBSchemaVersion(3); !result.isOk())
                     {
-                        setLastError("Failed to update schema version to 3: " + result.errorMessage);
+                        const auto failureMessage = setLastError("Failed to update schema version to 3: " + result.errorMessage);
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
 
                     if (!transaction.commit())
@@ -3890,6 +3920,48 @@ CREATE TABLE MixUndoHistory (
                 currentVersion = 35;
             }
 
+            if (currentVersion < 36)
+            {
+                spdlog::info("Migrating database from version 35 to 36 - indexes for track deletion, albums by folder and library totals...");
+                // Three indexes, the same statements a new database gets (#124):
+                // - WorkingSetTracks(track_id): its primary key leads on ws_id, so every DELETE FROM Tracks
+                //   scanned the whole table through the cascading foreign key.
+                // - Albums(folder_id): the unique index leads on title, so getAlbumsInFolder and the cascade
+                //   from Folders scanned the table.
+                // - Tracks(filesize_bytes, duration): covers the unfiltered count/size/duration aggregate.
+                if (SqliteTransaction transaction{m_db})
+                {
+                    for (const auto *statement : {"CREATE INDEX IF NOT EXISTS idx_workingsettracks_track ON WorkingSetTracks(track_id);",
+                             "CREATE INDEX IF NOT EXISTS idx_albums_folder ON Albums(folder_id);",
+                             "CREATE INDEX IF NOT EXISTS idx_tracks_stats ON Tracks(filesize_bytes, duration);"})
+                    {
+                        if (!m_db.execute(statement))
+                        {
+                            const auto error{m_db.getLastError()};
+                            transaction.rollback();
+                            return DbResult::failure(DbResultStatus::ErrorDB, std::format("v36 '{}' failed: {}", statement, error));
+                        }
+                    }
+
+                    if (auto result = setDBSchemaVersion(36); !result.isOk())
+                    {
+                        transaction.rollback();
+                        return DbResult::failure(DbResultStatus::ErrorDB, "Failed to update schema version to 36.");
+                    }
+
+                    if (!transaction.commit())
+                    {
+                        return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit migration transaction.");
+                    }
+                    spdlog::info("Successfully migrated to version 36 - three indexes added.");
+                }
+                else
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
+                }
+                currentVersion = 36;
+            }
+
             return DbResult::success();
         }
 
@@ -3901,21 +3973,42 @@ CREATE TABLE MixUndoHistory (
             }
             setLastError({});
 
-            if (trackInfo.filename.empty())
-            {
-                return DbResult::failure(DbResultStatus::ErrorGeneric, "Filename cannot be empty.");
-            }
-
             // One transaction for the row and its tags. Through SqliteTransaction, not a hand-written
             // BEGIN: this runs from the scanner and from the UI at once, and a transaction that does not
             // own the connection is joined by whatever the other thread runs meanwhile.
             SqliteTransaction transaction{m_db};
             if (!transaction)
             {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+
+            // The id the row has, handed to the caller only once the transaction committed: a new row that is rolled
+            // back has no id, and a caller holding one would retry as an UPDATE of nothing (#171).
+            TrackId savedId = trackInfo.trackId;
+            if (const auto written = writeTrackInsideTransaction(trackInfo, savedId); !written.isOk())
+            {
+                transaction.rollback();
+                return written;
+            }
+            if (!transaction.commit())
+            {
+                // The transaction is still open and still owns the connection; its destructor rolls back.
+                const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
+            }
+            trackInfo.trackId = savedId;
+            return DbResult::success();
+        }
+
+        DbResult SqliteTrackDatabase::writeTrackInsideTransaction(const TrackInfo &trackInfo, TrackId &savedId)
+        {
+            if (trackInfo.filename.empty())
+            {
+                return DbResult::failure(DbResultStatus::ErrorGeneric, "Filename cannot be empty.");
             }
 
             bool success = false;
+            savedId = trackInfo.trackId;
             if (trackInfo.trackId == -1)
             { // INSERT
                 const std::string sql = R"SQL(
@@ -3931,11 +4024,10 @@ CREATE TABLE MixUndoHistory (
                 SqliteStatement stmt{m_db, sql};
                 if (stmt.isValid() && bindTrackInfoToStatement(stmt, trackInfo, false) && stmt.execute())
                 {
-                    trackInfo.trackId = m_db.getLastInsertRowId();
-                    spdlog::debug("Inserted track ID: {}, Path: {}", trackInfo.trackId, pathToString(trackInfo.reconstructFullPath()));
+                    savedId = m_db.getLastInsertRowId();
+                    spdlog::debug("Inserted track ID: {}, Path: {}", savedId, pathToString(trackInfo.reconstructFullPath()));
                     success = true;
                 }
-                m_cachedTotalTrackCount = 0;
             }
             else
             { // UPDATE
@@ -3959,18 +4051,66 @@ CREATE TABLE MixUndoHistory (
 
             if (!success)
             {
-                setLastError("SaveTrackInfo failed: " + m_db.getLastError()); // Get last error from SqliteDatabase
-                transaction.rollback();
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("SaveTrackInfo failed: " + m_db.getLastError()); // Get last error from SqliteDatabase
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
-            updateTrackTagsFromInsideTransaction(trackInfo.trackId,
-                trackInfo.tag_ids); // Update tags after insert
+            // The tags replace the track's old ones - deleted first, then inserted - so a failure part way leaves the
+            // track with fewer tags than either. It fails the save and rolls back with it, instead of committing that
+            // and reporting success (#171). The error is read while the transaction still holds the connection.
+            if (!updateTrackTagsFromInsideTransaction(savedId, trackInfo.tag_ids))
+            {
+                const auto failureMessage = setLastError("SaveTrackInfo could not write the track's tags: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
+            }
+            return DbResult::success();
+        }
+
+        DbResult SqliteTrackDatabase::saveScannedTracks(std::span<const ScannedTrack> tracks)
+        {
+            if (!isOpen())
+            {
+                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for saveScannedTracks.");
+            }
+            setLastError({});
+            if (tracks.empty())
+            {
+                return DbResult::success();
+            }
+
+            // One transaction for all of them, and so one wait for the disk. It holds the connection for as long
+            // as it takes to write rows that are already in memory; the caller reads its files before it gets here.
+            SqliteTransaction transaction{m_db};
+            if (!transaction)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+
+            for (const auto &track : tracks)
+            {
+                // -1 is a new row and a track id is an existing one. Anything else is neither, and the single
+                // form would run an UPDATE that matches nothing and call it a success.
+                const auto id = track.info.trackId;
+                if (id <= 0 && id != -1)
+                {
+                    return DbResult::failure(DbResultStatus::ErrorGeneric, std::format("{} is not a track id and not -1 ({})", id, track.info.filename));
+                }
+
+                // Returning leaves the transaction to its destructor, which rolls back everything written so far.
+                TrackId unused{-1};
+                const auto written =
+                    id > 0 ? updateScannedTrackDataInsideTransaction(track.info, track.fields) : writeTrackInsideTransaction(track.info, unused);
+                if (!written.isOk())
+                {
+                    return written;
+                }
+            }
+
             if (!transaction.commit())
             {
                 // The transaction is still open and still owns the connection; its destructor rolls back.
-                setLastError("Failed to commit transaction: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
             return DbResult::success();
         }
@@ -3983,6 +4123,31 @@ CREATE TABLE MixUndoHistory (
             }
             setLastError({});
 
+            // One transaction, because the row is read back through getChangesCount below and the tag
+            // insert depends on the update having landed.
+            SqliteTransaction transaction{m_db};
+            if (!transaction)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+
+            // A failure returns with the transaction still open; its destructor rolls back.
+            if (const auto written = updateScannedTrackDataInsideTransaction(trackInfo, fields); !written.isOk())
+            {
+                return written;
+            }
+
+            if (!transaction.commit())
+            {
+                const auto failureMessage = setLastError("Failed to commit transaction: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
+            }
+
+            return DbResult::success();
+        }
+
+        DbResult SqliteTrackDatabase::updateScannedTrackDataInsideTransaction(const TrackInfo &trackInfo, ScannedFields fields)
+        {
             if (trackInfo.trackId <= 0)
             {
                 return DbResult::failure(DbResultStatus::ErrorGeneric, "updateScannedTrackData needs an existing track id.");
@@ -3993,14 +4158,6 @@ CREATE TABLE MixUndoHistory (
                 // Both are half of the unique index, so writing a default over either would move the row
                 // to a name no file has.
                 return DbResult::failure(DbResultStatus::ErrorGeneric, "updateScannedTrackData needs a folder and a filename.");
-            }
-
-            // One transaction, because the row is read back through getChangesCount below and the tag
-            // insert depends on the update having landed.
-            SqliteTransaction transaction{m_db};
-            if (!transaction)
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + m_db.getLastError());
             }
 
             // The columns a scan owns, and no others.
@@ -4056,14 +4213,14 @@ CREATE TABLE MixUndoHistory (
             ok = ok && stmt.addParam(trackInfo.trackId);
             if (!ok || !stmt.execute())
             {
-                setLastError("updateScannedTrackData failed: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("updateScannedTrackData failed: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             if (m_db.getChangesCount() != 1)
             {
-                setLastError(std::format("no track {} to update", trackInfo.trackId));
-                return DbResult::failure(DbResultStatus::ErrorNotFound, lastError());
+                const auto failureMessage = setLastError(std::format("no track {} to update", trackInfo.trackId));
+                return DbResult::failure(DbResultStatus::ErrorNotFound, failureMessage);
             }
 
             // Added, not replaced. See the interface for why: a rescan may learn a genre, and may not
@@ -4078,15 +4235,9 @@ CREATE TABLE MixUndoHistory (
                 SqliteStatement tagStmt{m_db, "INSERT OR IGNORE INTO TrackTags (track_id, tag_id) VALUES (?,?);"};
                 if (!tagStmt.isValid() || !tagStmt.addParam(trackInfo.trackId) || !tagStmt.addParam(tagId) || !tagStmt.execute())
                 {
-                    setLastError("updateScannedTrackData could not add a genre: " + m_db.getLastError());
-                    return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                    const auto failureMessage = setLastError("updateScannedTrackData could not add a genre: " + m_db.getLastError());
+                    return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                 }
-            }
-
-            if (!transaction.commit())
-            {
-                setLastError("Failed to commit transaction: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
             }
 
             return DbResult::success();
@@ -4135,13 +4286,13 @@ CREATE TABLE MixUndoHistory (
 
             if (!stmt.isValid())
             {
-                setLastError("Prepare failed for " + columnName + " update: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Prepare failed for " + columnName + " update: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
             if (!binder(stmt, value))
             { // Call custom binder
-                setLastError("Bind failed for " + columnName + " update: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Bind failed for " + columnName + " update: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
             stmt.addParam(trackId);
 
@@ -4152,8 +4303,8 @@ CREATE TABLE MixUndoHistory (
                 spdlog::debug("Updated {} for track_id: {}", columnName, trackId);
                 return DbResult::success();
             }
-            setLastError("Execute failed for " + columnName + " update: " + m_db.getLastError());
-            return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+            const auto failureMessage = setLastError("Execute failed for " + columnName + " update: " + m_db.getLastError());
+            return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
         }
 
         DbResult SqliteTrackDatabase::updateTrackBpm(TrackId trackId, const AudioMetadata &am)
@@ -4193,9 +4344,9 @@ CREATE TABLE MixUndoHistory (
                     " status='ok' WHERE track_id = ?;"};
                 if (!stmt.isValid())
                 {
-                    setLastError("Prepare failed for updateTrackBpm(): " + m_db.getLastError());
+                    const auto failureMessage = setLastError("Prepare failed for updateTrackBpm(): " + m_db.getLastError());
                     transaction.rollback();
-                    return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                    return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                 }
 
                 for (const auto &[trackId, am] : results)
@@ -4206,16 +4357,17 @@ CREATE TABLE MixUndoHistory (
 
                     if (!stmt.execute())
                     {
-                        setLastError("Execute failed for updateTrackBpm() on track " + std::to_string(trackId) + ": " + m_db.getLastError());
+                        const auto failureMessage =
+                            setLastError("Execute failed for updateTrackBpm() on track " + std::to_string(trackId) + ": " + m_db.getLastError());
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
                 }
 
                 if (!transaction.commit())
                 {
-                    setLastError("Failed to commit transaction for batch BPM update: " + m_db.getLastError());
-                    return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                    const auto failureMessage = setLastError("Failed to commit transaction for batch BPM update: " + m_db.getLastError());
+                    return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                 }
 
                 spdlog::debug("Batch updated BPM for {} tracks.", results.size());
@@ -4223,8 +4375,8 @@ CREATE TABLE MixUndoHistory (
             }
             else
             {
-                setLastError("Failed to begin transaction for batch BPM update: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Failed to begin transaction for batch BPM update: " + transaction.beginError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
         }
 
@@ -4255,9 +4407,9 @@ CREATE TABLE MixUndoHistory (
                     "UPDATE Tracks SET intro_end=?, outro_start=?, beat_locations_json=? WHERE track_id=?;"};
                 if (!stmt.isValid())
                 {
-                    setLastError("Prepare failed for updateTrackEnergyData(): " + m_db.getLastError());
+                    const auto failureMessage = setLastError("Prepare failed for updateTrackEnergyData(): " + m_db.getLastError());
                     transaction.rollback();
-                    return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                    return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                 }
 
                 for (const auto& [trackId, introEnd, outroStart, json] : results)
@@ -4270,16 +4422,17 @@ CREATE TABLE MixUndoHistory (
 
                     if (!stmt.execute())
                     {
-                        setLastError("Execute failed for updateTrackEnergyData() on track " + std::to_string(trackId) + ": " + m_db.getLastError());
+                        const auto failureMessage =
+                            setLastError("Execute failed for updateTrackEnergyData() on track " + std::to_string(trackId) + ": " + m_db.getLastError());
                         transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                        return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                     }
                 }
 
                 if (!transaction.commit())
                 {
-                    setLastError("Failed to commit transaction for energy data update: " + m_db.getLastError());
-                    return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                    const auto failureMessage = setLastError("Failed to commit transaction for energy data update: " + m_db.getLastError());
+                    return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
                 }
 
                 spdlog::debug("Updated energy data for {} tracks.", results.size());
@@ -4287,8 +4440,8 @@ CREATE TABLE MixUndoHistory (
             }
             else
             {
-                setLastError("Failed to begin transaction for energy data update: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Failed to begin transaction for energy data update: " + transaction.beginError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
         }
 
@@ -4362,8 +4515,8 @@ CREATE TABLE MixUndoHistory (
             SqliteStatement stmt{m_db, sql};
             if (!stmt.isValid())
             {
-                setLastError("Prepare failed for incrementPlayCount: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Prepare failed for incrementPlayCount: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             stmt.addParam(timestampToInt64(std::chrono::system_clock::now()));
@@ -4373,8 +4526,8 @@ CREATE TABLE MixUndoHistory (
             {
                 return DbResult::success();
             }
-            setLastError("Execute failed for incrementPlayCount: " + m_db.getLastError());
-            return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+            const auto failureMessage = setLastError("Execute failed for incrementPlayCount: " + m_db.getLastError());
+            return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
         }
 
         DbResult SqliteTrackDatabase::updateTrackFilesystemInfo(TrackId trackId, Timestamp_t lastModified, std::uintmax_t filesize)
@@ -4389,8 +4542,8 @@ CREATE TABLE MixUndoHistory (
             SqliteStatement stmt{m_db, sql};
             if (!stmt.isValid())
             {
-                setLastError("Prepare failed for updateFSInfo: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Prepare failed for updateFSInfo: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             stmt.addParam(timestampToInt64(lastModified));
@@ -4401,8 +4554,8 @@ CREATE TABLE MixUndoHistory (
             {
                 return DbResult::success();
             }
-            setLastError("Execute failed for updateFSInfo: " + m_db.getLastError());
-            return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+            const auto failureMessage = setLastError("Execute failed for updateFSInfo: " + m_db.getLastError());
+            return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
         }
 
         DbResult SqliteTrackDatabase::setTrackPathMissing(TrackId trackId, bool isMissing)
@@ -4414,6 +4567,47 @@ CREATE TABLE MixUndoHistory (
                 {
                     return s.addParam(val);
                 });
+        }
+
+        DbResult SqliteTrackDatabase::setTrackPathsMissing(std::span<const std::pair<TrackId, bool>> changes)
+        {
+            if (!isOpen())
+            {
+                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for update.");
+            }
+            setLastError({});
+            if (changes.empty())
+            {
+                return DbResult::success();
+            }
+
+            // Returning from anywhere below leaves the transaction to its destructor, which rolls back.
+            SqliteTransaction transaction{m_db};
+            if (!transaction)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin transaction: " + transaction.beginError());
+            }
+            SqliteStatement stmt{m_db, "UPDATE Tracks SET is_missing = ? WHERE track_id = ?;"};
+            if (!stmt.isValid())
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Prepare failed for is_missing update: " + m_db.getLastError()));
+            }
+            for (const auto &[trackId, isMissing] : changes)
+            {
+                stmt.reset();
+                stmt.addParam(isMissing ? 1 : 0);
+                stmt.addParam(trackId);
+                if (!stmt.execute())
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB,
+                        setLastError("Execute failed for is_missing update on track " + std::to_string(trackId) + ": " + m_db.getLastError()));
+                }
+            }
+            if (!transaction.commit())
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Failed to commit the is_missing updates: " + m_db.getLastError()));
+            }
+            return DbResult::success();
         }
 
         DbResult SqliteTrackDatabase::removeTracks(const std::vector<TrackId> &trackIds)
@@ -4468,94 +4662,16 @@ CREATE TABLE MixUndoHistory (
             }
             else
             {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
+                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin the transaction to delete tracks.");
             }
         }
 
         DbResult SqliteTrackDatabase::deleteTracksFromLibrary(const std::vector<TrackId> &trackIds)
         {
-            if (trackIds.empty())
-            {
-                return DbResult::success();
-            }
-
-            // One transaction, for the same reason as removeTracks above: a read that decides what to write.
-            if (SqliteTransaction transaction{m_db})
-            {
-                // Which mixes are about to change, captured before the rows go. MixTracks.track_id
-                // cascades, so once the tracks are deleted there is nothing left to say which mixes
-                // were affected - and their stored length would go on describing tracks they no longer
-                // contain. Deleting a track is a mix mutation, even though nothing here mentions mixes.
-                std::vector<MixId> affectedMixes;
-                if (!findMixesContainingTracks(m_db, trackIds, affectedMixes).isOk())
-                {
-                    transaction.rollback();
-                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to find the mixes affected by the deletion.");
-                }
-
-                // Step 1: Delete from MixTracks table
-                SqliteStatement stmtMixTracks{m_db, "DELETE FROM MixTracks WHERE track_id = ?"};
-                for (const auto &trackId : trackIds)
-                {
-                    stmtMixTracks.addParam(trackId);
-                    if (!stmtMixTracks.execute())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to delete track {} from MixTracks", trackId));
-                    }
-                    stmtMixTracks.reset();
-                }
-
-                // Step 2: Delete from WorkingSetTracks table
-                SqliteStatement stmtWorkingSetTracks{m_db, "DELETE FROM WorkingSetTracks WHERE track_id = ?"};
-                for (const auto &trackId : trackIds)
-                {
-                    stmtWorkingSetTracks.addParam(trackId);
-                    if (!stmtWorkingSetTracks.execute())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to delete track {} from WorkingSetTracks", trackId));
-                    }
-                    stmtWorkingSetTracks.reset();
-                }
-
-                // Step 3: Delete from Tracks table
-                SqliteStatement stmtTracks{m_db, "DELETE FROM Tracks WHERE track_id = ?"};
-                for (const auto &trackId : trackIds)
-                {
-                    stmtTracks.addParam(trackId);
-                    if (!stmtTracks.execute())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to delete track {} from Tracks", trackId));
-                    }
-                    stmtTracks.reset();
-                }
-
-                for (const auto mixId : affectedMixes)
-                {
-                    if (!refreshMixSummary(m_db, transaction, mixId).isOk())
-                    {
-                        transaction.rollback();
-                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("Failed to refresh the summary of mix {} after deletion.", mixId));
-                    }
-                }
-
-                if (!transaction.commit())
-                {
-                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit deleteTracksFromLibrary transaction.");
-                }
-
-                // Invalidate cached track count
-                m_cachedTotalTrackCountValid = false;
-
-                spdlog::info("[SqliteTrackDatabase] Deleted {} track(s) from library (Tracks, MixTracks, WorkingSetTracks)", trackIds.size());
-                return DbResult::success();
-            }
-            else
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin deleteTracksFromLibrary transaction.");
-            }
+            // The same deletion as removeTracks. This one deleted the tracks' WorkingSetTracks and MixTracks rows by
+            // hand first, which the ON DELETE CASCADE on both tables already does: foreign keys are switched on for
+            // every connection in connect(), which fails if they cannot be (#125).
+            return removeTracks(trackIds);
         }
 
         // GetTracks and GetTotalTrackCount need more complex SQL building based
@@ -4578,22 +4694,24 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for getTracks.");
             }
             setLastError({});
-            m_cachedTotalTrackCountValid = false;
-
             SqliteStatement stmt{m_db};
             SqliteStatementConstruction stmtConstruction{stmt};
             if (!stmtConstruction.createSelectStatement(args))
             {
-                setLastError("Failed to create select statement: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Failed to create select statement: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             if (!stmt.isValid())
             {
-                setLastError(m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError(m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
+            if (args.usePaging)
+            {
+                results.reserve(QUERY_PAGE_SIZE);
+            }
             while (stmt.getNextResult())
             {
                 results.emplace_back(trackInfoFromStatement(stmt));
@@ -4605,8 +4723,8 @@ CREATE TABLE MixUndoHistory (
             // what it read cannot afford to mistake the two.
             if (stmt.hasError())
             {
-                setLastError(m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, std::format("the track query stopped after {} row(s): {}", results.size(), lastError()));
+                const auto failureMessage = setLastError(m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, std::format("the track query stopped after {} row(s): {}", results.size(), failureMessage));
             }
 
             // The tags are part of the answer, so a tag read that failed makes this answer wrong too -
@@ -4628,54 +4746,58 @@ CREATE TABLE MixUndoHistory (
 
         DbResult SqliteTrackDatabase::readAllTagTracks(std::vector<TrackInfo> &tracks) const
         {
-            StringWriter sqlStatement;
-            sqlStatement.append("SELECT track_id, tag_id FROM TrackTags WHERE track_id IN (");
-            bool first = true;
-            std::unordered_map<TrackId, TrackInfo *> trackMap;
-            for (auto &track : tracks)
+            // A page of tracks at a time, so that the statement, which lists the track ids, and the
+            // lookup map are as large for an unpaged read of the whole library as they are for one page
+            // of a view. One statement for everything listed 1.5 million ids on the largest library this
+            // runs on (#128).
+            for (size_t begin = 0; begin < tracks.size(); begin += QUERY_PAGE_SIZE)
             {
-                if (track.trackId != -1) // Only include valid track IDs
+                const auto batch = std::span{tracks}.subspan(begin, std::min<size_t>(QUERY_PAGE_SIZE, tracks.size() - begin));
+                StringWriter sqlStatement;
+                sqlStatement.append("SELECT track_id, tag_id FROM TrackTags WHERE track_id IN (");
+                std::unordered_map<TrackId, TrackInfo *> trackMap;
+                for (auto &track : batch)
                 {
-                    if (first)
+                    if (track.trackId != -1) // Only include valid track IDs
                     {
-                        first = false; // First track, no comma
-                    }
-                    else
-                    {
-                        sqlStatement.append(", ");
-                    }
-                    sqlStatement.append(std::to_string(track.trackId));
-                    trackMap[track.trackId] = &track; 
-                }
-            }
-            sqlStatement.append(");");
-
-            SqliteStatement stmt{m_db, sqlStatement.asString()};
-            if (!stmt.isValid())
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "could not prepare the tag read: " + m_db.getLastError());
-            }
-
-            while (stmt.getNextResult())
-            {
-                if (!stmt.isNull(0))
-                {
-                    TrackId trackId = stmt.getInt64(0);
-                    const auto it = trackMap.find(trackId);
-                    if (it != trackMap.end())
-                    {
-                        TagId tagId = stmt.getInt64(1);
-                        it->second->tag_ids.emplace_back(tagId); // Add tag_id to the corresponding TrackInfo
+                        sqlStatement.append(trackMap.empty() ? "" : ", ");
+                        sqlStatement.append(std::to_string(track.trackId));
+                        trackMap[track.trackId] = &track;
                     }
                 }
-            }
+                sqlStatement.append(");");
+                if (trackMap.empty())
+                {
+                    continue;
+                }
 
-            // Same reason the caller checks its own read: this loop ends the same way on "no more
-            // rows" and on "the step failed", and a read that stopped partway leaves tracks holding
-            // some of their tags. Silently fewer tags is a wrong answer that looks like a right one.
-            if (stmt.hasError())
-            {
-                return DbResult::failure(DbResultStatus::ErrorDB, "the tag read stopped early: " + m_db.getLastError());
+                SqliteStatement stmt{m_db, sqlStatement.asString()};
+                if (!stmt.isValid())
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "could not prepare the tag read: " + m_db.getLastError());
+                }
+
+                while (stmt.getNextResult())
+                {
+                    if (!stmt.isNull(0))
+                    {
+                        TrackId trackId = stmt.getInt64(0);
+                        const auto it = trackMap.find(trackId);
+                        if (it != trackMap.end())
+                        {
+                            TagId tagId = stmt.getInt64(1);
+                            it->second->tag_ids.emplace_back(tagId); // Add tag_id to the corresponding TrackInfo
+                        }
+                    }
+                }
+
+                // Same reason the caller checks its own read: this loop ends the same way on "no more
+                // rows" and on "the step failed", and a read that stopped partway leaves tracks holding
+                // some of their tags. Silently fewer tags is a wrong answer that looks like a right one.
+                if (stmt.hasError())
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "the tag read stopped early: " + m_db.getLastError());
+                }
             }
 
             return DbResult::success();
@@ -4718,6 +4840,62 @@ CREATE TABLE MixUndoHistory (
                 setLastError(m_db.getLastError());
             }
             return results;
+        }
+
+        DbResult SqliteTrackDatabase::getTracksForScan(const std::vector<FolderId> &folderIds, std::vector<ScanIndexEntry> &entries) const
+        {
+            entries.clear();
+            if (!isOpen())
+            {
+                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open for getTracksForScan.");
+            }
+            setLastError({});
+            if (folderIds.empty())
+            {
+                // The statement builder reads an empty folder list as "no folder condition", which is every track.
+                return DbResult::success();
+            }
+
+            // Through the builder every other track query uses, so the scope is the same one; only the columns
+            // differ. Not recursive: the folders are the ones to read.
+            //
+            // Without the offline filter of the views (#184). Which folders are offline is found out at startup and
+            // when the user asks for it. A root plugged back in since then is still listed as offline, the scan
+            // walks it all the same, and with its tracks filtered out here every file in it looked new: read in
+            // full, inserted, and refused by the unique index. It also made a scan depend on a display setting.
+            // A root that really is not there is not walked, and the scan leaves its tracks alone (#42).
+            TrackQueryArgs args{};
+            args.folderIds = folderIds;
+            args.recursive = false;
+            args.usePaging = false;
+            args.includeOffline = true;
+            args.columns = {"track_id", "folder_id", "filename", "filesize_bytes", "is_missing"};
+
+            SqliteStatement stmt{m_db};
+            SqliteStatementConstruction stmtConstruction{stmt};
+            if (!stmtConstruction.createSelectStatement(args) || !stmt.isValid())
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Failed to create the scan scope statement: " + m_db.getLastError()));
+            }
+
+            std::vector<ScanIndexEntry> read;
+            while (stmt.getNextResult())
+            {
+                ScanIndexEntry entry{};
+                entry.trackId = stmt.getInt64(0);
+                entry.folderId = stmt.getInt64(1);
+                entry.filename = stmt.getText(2);
+                entry.filesize_bytes = static_cast<std::uintmax_t>(stmt.getInt64(3));
+                entry.is_missing = stmt.getInt64(4) != 0;
+                read.push_back(std::move(entry));
+            }
+            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
+            {
+                return DbResult::failure(DbResultStatus::ErrorDB, setLastError("Reading the scan scope failed part way through: " + m_db.getLastError()));
+            }
+
+            entries = std::move(read);
+            return DbResult::success();
         }
 
         // In SqliteTrackDatabase.cpp
@@ -4833,35 +5011,6 @@ CREATE TABLE MixUndoHistory (
             return true;
         }
 
-        DbResult SqliteTrackDatabase::updateTrackTags(TrackId trackId, const std::vector<TagId> &tagIds)
-        {
-            if (!isOpen())
-            {
-                return DbResult::failure(DbResultStatus::ErrorConnection, "DB not open");
-            }
-            setLastError({});
-
-            // Transaction for atomicity - and through SqliteTransaction, so it owns the connection.
-            SqliteTransaction transaction{m_db};
-            if (!transaction)
-            {
-                setLastError(m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, "Unable to begin transaction: " + m_db.getLastError());
-            }
-
-            if (!updateTrackTagsFromInsideTransaction(trackId, tagIds))
-            {
-                transaction.rollback();
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to update track tags: " + m_db.getLastError());
-            }
-            if (!transaction.commit())
-            {
-                setLastError(m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit transaction: " + m_db.getLastError());
-            }
-            return DbResult::success();
-        }
-
         std::vector<TagId> SqliteTrackDatabase::getTrackTags(TrackId trackId) const
         {
             if (!isOpen())
@@ -4918,7 +5067,7 @@ CREATE TABLE MixUndoHistory (
             return true;
         }
 
-        std::unordered_set<FolderId> SqliteTrackDatabase::getFoldersContainingMatchingTracks(const std::vector<std::string>& searchTerms) const
+        std::optional<std::unordered_set<FolderId>> SqliteTrackDatabase::getFoldersContainingMatchingTracks(const std::vector<std::string> &searchTerms) const
         {
             std::unordered_set<FolderId> result;
 
@@ -4953,7 +5102,7 @@ CREATE TABLE MixUndoHistory (
             if (!stmt.isValid() || stmt.hasError())
             {
                 spdlog::error("getFoldersContainingMatchingTracks query failed: {}", m_db.getLastError());
-                return result;
+                return std::nullopt;
             }
 
             // Include all ancestors of matching folders
@@ -4970,32 +5119,6 @@ CREATE TABLE MixUndoHistory (
             }
 
             return result;
-        }
-
-        std::vector<TagId> SqliteTrackDatabase::getAllTags() const
-        {
-            if (!isOpen())
-                return {};
-            setLastError({});
-            std::vector<TagId> tags;
-            SqliteStatement stmt{m_db, "SELECT T.tag_id FROM TrackTags;"};
-            if (!stmt.isValid())
-            {
-                setLastError(m_db.getLastError());
-                return {};
-            }
-            while (stmt.getNextResult())
-            {
-                if (!stmt.isNull(0))
-                {
-                    tags.emplace_back(stmt.getInt64(0));
-                }
-            }
-            if (stmt.hasError()) // the statement's own status; the connection's last error may be stale (#117)
-            {
-                setLastError(m_db.getLastError());
-            }
-            return tags;
         }
 
         std::filesystem::path TrackInfo::reconstructFullPath(const ITrackDatabase &db) const
@@ -5026,8 +5149,8 @@ CREATE TABLE MixUndoHistory (
             SqliteStatement stmt{m_db, "INSERT OR REPLACE INTO WaveformCache (track_id, waveform_blob) VALUES (?, ?);"};
             if (!stmt.isValid())
             {
-                setLastError("Prepare failed for saveWaveform: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Prepare failed for saveWaveform: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             stmt.addParam(trackId);
@@ -5038,8 +5161,8 @@ CREATE TABLE MixUndoHistory (
                 return DbResult::success();
             }
 
-            setLastError("Execute failed for saveWaveform: " + m_db.getLastError());
-            return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+            const auto failureMessage = setLastError("Execute failed for saveWaveform: " + m_db.getLastError());
+            return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
         }
 
         DbResult SqliteTrackDatabase::loadWaveform(TrackId trackId, std::vector<unsigned char>& blob)
@@ -5053,8 +5176,8 @@ CREATE TABLE MixUndoHistory (
             SqliteStatement stmt{m_db, "SELECT waveform_blob FROM WaveformCache WHERE track_id = ?;"};
             if (!stmt.isValid())
             {
-                setLastError("Prepare failed for loadWaveform: " + m_db.getLastError());
-                return DbResult::failure(DbResultStatus::ErrorDB, lastError());
+                const auto failureMessage = setLastError("Prepare failed for loadWaveform: " + m_db.getLastError());
+                return DbResult::failure(DbResultStatus::ErrorDB, failureMessage);
             }
 
             stmt.addParam(trackId);

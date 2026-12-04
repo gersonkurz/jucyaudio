@@ -148,14 +148,52 @@ run config=default_build_type:
 
 # Headless scan self test (Windows). Runs against a throwaway config root under the build
 # directory, never the real library. Exit code is the result; details land in selftest-results.txt.
+# Second parameter: which of the ten suites to run, by name and separated by commas, e.g.
+# `just selftest Release timeline,migration`. Empty runs all. The names are scan, mixrecovery, backup,
+# migration, timeline, foldercache, transaction, audioformat, wsorder, bpmskip; a name that is none of
+# these fails the run. The parameter is exported as the environment variable the application reads and
+# never written into a recipe line, so the shell does not get to interpret it.
 [windows]
-selftest config=default_build_type:
+selftest config=default_build_type $JUCYAUDIO_SELFTEST_SUITES="":
     just build {{config}}
-    if (Test-Path "build-{{arch}}-{{lowercase(config)}}/selftest-config") { Remove-Item -Recurse -Force "build-{{arch}}-{{lowercase(config)}}/selftest-config" }
-    New-Item -ItemType Directory -Force -Path "build-{{arch}}-{{lowercase(config)}}/selftest-config" | Out-Null
-    if (Test-Path "build-{{arch}}-{{lowercase(config)}}/selftest-root") { Remove-Item -Recurse -Force "build-{{arch}}-{{lowercase(config)}}/selftest-root" }
-    New-Item -ItemType Directory -Force -Path "build-{{arch}}-{{lowercase(config)}}/selftest-root" | Out-Null
-    $env:JUCYAUDIO_CONFIG = (Resolve-Path "build-{{arch}}-{{lowercase(config)}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "build-{{arch}}-{{lowercase(config)}}/selftest-root").Path; $p = Start-Process -FilePath "build-{{arch}}-{{lowercase(config)}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "build-{{arch}}-{{lowercase(config)}}/selftest-root/selftest-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/mixrecovery-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/backup-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/migration-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/timeline-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/foldercache-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/transaction-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/audioformat-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/wsorder-results.txt","build-{{arch}}-{{lowercase(config)}}/selftest-root/bpmskip-results.txt"; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
+    just _selftest-run-windows build-{{arch}}-{{lowercase(config)}} {{config}}
+
+# The self test under AddressSanitizer (Windows x64), in a build tree of its own, build-x64-asan: the
+# whole tree, dependencies included, compiled with /fsanitize=address. A report stops the process with
+# a non-zero exit code and is written next to the results as asan.<pid>, because a GUI-subsystem
+# process has no stderr to print it on. The first build compiles everything again.
+# The log path is in double quotes because the option parser splits at a colon, and a Windows path has
+# one. Double, because a path can hold an apostrophe and cannot hold a double quote.
+# The parameter selects suites as it does for `just selftest`; empty runs all.
+[windows]
+selftest-asan $JUCYAUDIO_SELFTEST_SUITES="":
+    cmake --preset x64-asan
+    cmake --build build-x64-asan --config RelWithDebInfo --parallel {{cpu_count}}
+    $env:ASAN_OPTIONS = 'log_path="' + (Join-Path (Get-Location).Path "build-x64-asan/selftest-root/asan") + '"'; just _selftest-run-windows build-x64-asan RelWithDebInfo
+
+# What a release has to pass on Windows, in one run (#165): a fresh configure, the self test, the
+# same two under AddressSanitizer (x64 only), and the installer build, which builds, installs into
+# install-<arch>-release and makes the MSI.
+#
+# - The configure is fresh (cmake --fresh): the cache of this architecture's release tree, and of the
+#   AddressSanitizer tree, is discarded, so an option somebody set in it by hand is not what gets
+#   tested and packaged. The downloaded dependencies and the other build trees stay.
+# - The installer is a rehearsal. It goes to build-<arch>-release/release-check and leaves releases/
+#   alone; `just publish` is what makes the installer to ship.
+# - It stops at the first step that fails, and the last line it prints itself is either
+#   "release-check: PASSED ..." or "release-check: FAILED at '<step>' with exit code <n>".
+[windows]
+release-check:
+    if ("{{arch}}" -ne "x64" -and "{{arch}}" -ne "arm64") { Write-Host "release-check: FAILED at 'target architecture' with exit code 2 - releases are built for x64 and arm64, and this shell targets {{arch}}"; exit 2 };     $steps = @(@("fresh configure", { cmake --preset {{arch}}-release --fresh }), @("self test", { just selftest Release }));     if ("{{arch}}" -eq "x64") { $steps += ,@("AddressSanitizer fresh configure", { cmake --preset x64-asan --fresh }); $steps += ,@("AddressSanitizer self test", { just selftest-asan }) };     $steps += ,@("installer", { just _package-windows {{arch}} build-{{arch}}-release/release-check });     foreach ($step in $steps) { Write-Host "release-check: $($step[0])"; & $step[1]; if ($LASTEXITCODE -ne 0) { Write-Host "release-check: FAILED at '$($step[0])' with exit code $LASTEXITCODE"; exit $LASTEXITCODE } };     $sanitizer = if ("{{arch}}" -eq "x64") { "AddressSanitizer self test passed" } else { "AddressSanitizer self test skipped (x64 only)" };     Write-Host "release-check: PASSED for {{arch}} - self test passed, $sanitizer, installer built: build-{{arch}}-release/release-check/jucyaudio-{{version}}-{{arch}}.msi"
+
+# Runs the built self test of one build tree against throwaway config and library roots under it.
+[windows]
+_selftest-run-windows tree config:
+    if (Test-Path "{{tree}}/selftest-config") { Remove-Item -Recurse -Force "{{tree}}/selftest-config" }
+    New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-config" | Out-Null
+    if (Test-Path "{{tree}}/selftest-root") { Remove-Item -Recurse -Force "{{tree}}/selftest-root" }
+    New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-root" | Out-Null
+    $env:JUCYAUDIO_CONFIG = (Resolve-Path "{{tree}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "{{tree}}/selftest-root").Path; $p = Start-Process -FilePath "{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "{{tree}}/selftest-root/*-results.txt"; Get-ChildItem "{{tree}}/selftest-root" -Filter "asan.*" | ForEach-Object { Write-Host "AddressSanitizer report: $($_.FullName)"; Get-Content $_.FullName }; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
 
 # Record recovery data for every mix that has none, and write each a playlist (Windows).
 # One-off: recomputes every mix's stored total_length. Mixes that are already correct are left
@@ -227,8 +265,10 @@ run config=default_build_type:
 
 # Headless scan self test (macOS). Runs against a throwaway config root under the build
 # directory, never the real library. Exit code is the result; details land in selftest-results.txt.
+# Second parameter: as for the Windows recipe - suite names separated by commas, empty for all, exported
+# as JUCYAUDIO_SELFTEST_SUITES.
 [macos]
-selftest config=default_build_type:
+selftest config=default_build_type $JUCYAUDIO_SELFTEST_SUITES="":
     #!/usr/bin/env bash
     set -euo pipefail
     just build {{config}}
@@ -236,8 +276,8 @@ selftest config=default_build_type:
     root="$PWD/build-{{arch}}/selftest-root"
     rm -rf "$conf" "$root" && mkdir -p "$conf" "$root"
     code=0
-    JUCYAUDIO_CONFIG="$conf" JUCYAUDIO_SELFTEST_ROOT="$root"         ./build-{{arch}}/jucyaudio_artefacts/{{config}}/JucyAudio.app/Contents/MacOS/JucyAudio --selftest-scan || code=$?
-    cat "$root/selftest-results.txt" "$root/mixrecovery-results.txt" "$root/backup-results.txt" "$root/migration-results.txt" "$root/timeline-results.txt" "$root/foldercache-results.txt" "$root/transaction-results.txt" "$root/audioformat-results.txt" "$root/wsorder-results.txt" "$root/bpmskip-results.txt"
+    JUCYAUDIO_CONFIG="$conf" JUCYAUDIO_SELFTEST_ROOT="$root" ./build-{{arch}}/jucyaudio_artefacts/{{config}}/JucyAudio.app/Contents/MacOS/JucyAudio --selftest-scan || code=$?
+    cat "$root"/*-results.txt
     if [ "$code" -ne 0 ]; then echo "SELF TEST FAILED"; exit "$code"; fi
     echo "Self test passed."
 
@@ -259,23 +299,26 @@ backup-mixes config=default_build_type:
 # ============================================================================
 
 # Build one architecture's MSI installer: configure + build + install (the cmake
-# install step stages a clean, self-contained payload incl. the app-local MSVC
-# runtime for that architecture into install-<arch>-release\bin), then MSIS turns
+# install step stages a self-contained payload incl. the app-local MSVC runtime
+# for that architecture into install-<arch>-release\bin; that directory is removed
+# first, because MSIS packages everything in it and cmake --install only adds and
+# overwrites, so a file dropped from the install rules would stay), then MSIS turns
 # setup\jucyaudio-<arch>.msis into a standalone .msi. Requires msis.exe on PATH
 # (https://github.com/gersonkurz/msis) and WiX (msis /SETUP-WIX). One MSI per
 # architecture, x64 and arm64; there is no combined bundle. Both .msis scripts share
 # one UPGRADE_CODE, so an installed x64 build and an installed arm64 build are the
 # same product to Windows Installer.
 [windows]
-_package-windows arch_target:
+_package-windows arch_target outdir="releases":
     cmake --preset {{arch_target}}-release
     cmake --build build-{{arch_target}}-release --config Release
+    if (Test-Path "install-{{arch_target}}-release") { Remove-Item -Recurse -Force -ErrorAction Stop "install-{{arch_target}}-release" }
     cmake --install build-{{arch_target}}-release --config Release
-    if (-not (Test-Path releases)) { New-Item -ItemType Directory -Path releases | Out-Null }
+    if (-not (Test-Path "{{outdir}}")) { New-Item -ItemType Directory -Force -Path "{{outdir}}" | Out-Null }
     Write-Host "Creating MSI installer ({{arch_target}})..."
     Push-Location setup; msis /BUILD /STANDALONE /SET:PRODUCT_VERSION={{version}} jucyaudio-{{arch_target}}.msis; $rc = $LASTEXITCODE; Pop-Location; if ($rc -ne 0) { Write-Host "MSI BUILD FAILED"; exit $rc }
-    Move-Item -Force "setup/jucyaudio-{{version}}-{{arch_target}}.msi" "releases/"
-    Write-Host "Installer created: releases/jucyaudio-{{version}}-{{arch_target}}.msi"
+    Move-Item -Force "setup/jucyaudio-{{version}}-{{arch_target}}.msi" "{{outdir}}/"
+    Write-Host "Installer created: {{outdir}}/jucyaudio-{{version}}-{{arch_target}}.msi"
 
 [windows]
 package-x64:

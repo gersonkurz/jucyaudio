@@ -124,6 +124,52 @@ endif()
 #   cmake --preset x64-release -DJUCYAUDIO_REFCOUNT_DEBUGGING=ON
 option(JUCYAUDIO_REFCOUNT_DEBUGGING "Log every navigation-node retain/release, for scripts/refcountd" OFF)
 
+# A sanitizer build of the whole tree, for running the self test under it (#165): `just selftest-asan`.
+# Empty (the default) changes nothing. Set here, before the dependencies are declared, so that they are
+# compiled with it too: MSVC refuses to link objects built with /fsanitize=address against C++ static
+# libraries built without it (LNK2038, the annotate_vector and annotate_string mismatches).
+#   address - MSVC (x64) and clang
+#   thread  - clang only
+set(JUCYAUDIO_SANITIZER "" CACHE STRING "Build everything with a sanitizer: address or thread")
+set_property(CACHE JUCYAUDIO_SANITIZER PROPERTY STRINGS "" "address" "thread")
+if(JUCYAUDIO_SANITIZER)
+    if(NOT JUCYAUDIO_SANITIZER MATCHES "^(address|thread)$")
+        message(FATAL_ERROR "JUCYAUDIO_SANITIZER is '${JUCYAUDIO_SANITIZER}'; it must be address or thread.")
+    endif()
+    message(STATUS "Sanitizer build: ${JUCYAUDIO_SANITIZER}")
+    if(MSVC)
+        if(NOT JUCYAUDIO_SANITIZER STREQUAL "address")
+            message(FATAL_ERROR "MSVC has no ${JUCYAUDIO_SANITIZER} sanitizer; only address.")
+        endif()
+        add_compile_options(/fsanitize=address)
+        # Unoptimized. With /O2 the compiler reads the storage of an empty std::optional before it has
+        # tested has_value() - harmless, the result is discarded - and the standard library, which
+        # poisons that storage under AddressSanitizer, reports it as use-after-poison: the self test
+        # stopped in SqliteAlbumManager::findOrCreateAlbum, on a ternary of std::nullopt and an optional.
+        # The preset builds RelWithDebInfo, so those are the flags changed.
+        foreach(flags CMAKE_C_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_RELWITHDEBINFO)
+            string(REGEX REPLACE "/O[12x]" "/Od" ${flags} "${${flags}}")
+            string(REGEX REPLACE "/Ob[0-9]" "" ${flags} "${${flags}}")
+        endforeach()
+        # RelWithDebInfo and nothing else. AddressSanitizer does not go with /RTC1, which a Debug
+        # configuration compiles with, and a Visual Studio tree holds every configuration it is not told
+        # to leave out; the x64-asan preset leaves the others out.
+        if(CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_CONFIGURATION_TYPES STREQUAL "RelWithDebInfo")
+            message(FATAL_ERROR "An AddressSanitizer tree must be configured with -DCMAKE_CONFIGURATION_TYPES=RelWithDebInfo "
+                                "(the x64-asan preset does); it has '${CMAKE_CONFIGURATION_TYPES}'.")
+        endif()
+        # Nor with incremental linking, which RelWithDebInfo asks for by default: for the application and
+        # for the DLLs built with it (projectM, GLEW).
+        foreach(flags CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO CMAKE_SHARED_LINKER_FLAGS_RELWITHDEBINFO CMAKE_MODULE_LINKER_FLAGS_RELWITHDEBINFO)
+            string(REGEX REPLACE "/INCREMENTAL(:YES|:NO)?" "" ${flags} "${${flags}}")
+            set(${flags} "${${flags}} /INCREMENTAL:NO")
+        endforeach()
+    else()
+        add_compile_options(-fsanitize=${JUCYAUDIO_SANITIZER} -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=${JUCYAUDIO_SANITIZER})
+    endif()
+endif()
+
 FetchContent_Declare(
     JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
@@ -437,7 +483,6 @@ target_sources(jucyaudio PRIVATE
     
     # Utils files
     Utils/AssortedUtils.cpp
-    Utils/StringWriter.cpp
     Utils/UiUtils.cpp
     Utils/LoggingUtils.cpp
     Utils/FilterParser.cpp
@@ -907,9 +952,37 @@ else()
     )
 endif()
 
+# An MSVC AddressSanitizer build loads its runtime from a DLL that lives next to the compiler and is on
+# PATH only inside a Developer shell. Copied next to the executable so the build runs from anywhere.
+if(MSVC AND JUCYAUDIO_SANITIZER STREQUAL "address")
+    get_filename_component(JUCYAUDIO_COMPILER_DIR "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    file(GLOB JUCYAUDIO_ASAN_RUNTIME "${JUCYAUDIO_COMPILER_DIR}/clang_rt.asan_dynamic-*.dll")
+    if(NOT JUCYAUDIO_ASAN_RUNTIME)
+        message(FATAL_ERROR "No clang_rt.asan_dynamic-*.dll next to ${CMAKE_CXX_COMPILER}; is the C++ AddressSanitizer component of Visual Studio installed?")
+    endif()
+    add_custom_command(
+        TARGET jucyaudio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${JUCYAUDIO_ASAN_RUNTIME} "$<TARGET_FILE_DIR:jucyaudio>"
+        COMMENT "Copying the AddressSanitizer runtime to the application directory..."
+    )
+endif()
+
+# JUCE's assertions, logged instead of compiled out, for a self test run that looks for one: the
+# waveform task's check counts what reaches juce::Logger while the task runs on a worker thread (#193).
+# No ordinary build has them: Release compiles them out, and Debug sets JUCE_DISABLE_ASSERTIONS above.
+# With this they are evaluated everywhere, so the build is slower; it is for that run, in a tree of
+# its own:
+#
+#   cmake --preset x64-release -B build-x64-jassert -DJUCYAUDIO_LOG_JUCE_ASSERTIONS=ON
+option(JUCYAUDIO_LOG_JUCE_ASSERTIONS "Compile JUCE's assertions in and send them to juce::Logger" OFF)
+if(JUCYAUDIO_LOG_JUCE_ASSERTIONS)
+    message(STATUS "JUCE assertions are logged (JUCE_LOG_ASSERTIONS=1)")
+    target_compile_definitions(jucyaudio PRIVATE JUCE_LOG_ASSERTIONS=1)
+endif()
+
 # One definition for both platforms, so the switch means the same thing everywhere.
 if(JUCYAUDIO_REFCOUNT_DEBUGGING)
-    message(STATUS "Refcount debugging enabled - every node retain/release will be logged")
+message(STATUS "Refcount debugging enabled - every node retain/release will be logged")
     target_compile_definitions(jucyaudio PRIVATE USE_REFCOUNT_DEBUGGING)
 endif()
 

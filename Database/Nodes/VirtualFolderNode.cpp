@@ -1,8 +1,9 @@
 #include <Database/Nodes/VirtualFolderNode.h>
 #include <Database/TrackLibrary.h>
+#include <Utils/AssortedUtils.h>
 #include <spdlog/spdlog.h>
-#include <algorithm>
-#include <cctype>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace jucyaudio
 {
@@ -10,13 +11,13 @@ namespace jucyaudio
     {
         VirtualFolderNode::VirtualFolderNode(INavigationNode *parent, const FolderInfo &folderInfo)
             : LibraryNode{parent, folderInfo.name, "Folder", "Folders"},
-              m_folderId{folderInfo.folderId}
+              m_folderId{folderInfo.folderId},
+              m_hasParent{folderInfo.parentId >= 0}
         {
             // Set the query args to filter tracks by this folder only (not recursive).
             m_queryArgs.folderIds.push_back(m_folderId);
             m_queryArgs.recursive = false;
-            spdlog::info("VirtualFolderNode created for folder '{}' (ID: {}) with recursive={}", 
-                        folderInfo.name, m_folderId, m_queryArgs.recursive);
+            spdlog::debug("VirtualFolderNode created for folder '{}' (ID: {}) with recursive={}", folderInfo.name, m_folderId, m_queryArgs.recursive);
         }
 
         bool VirtualFolderNode::canExpand()
@@ -81,74 +82,101 @@ namespace jucyaudio
 
         bool VirtualFolderNode::isOnline() const
         {
-            // Use cached value if available
             if (m_onlineStatusCached)
             {
-                //spdlog::debug("VirtualFolderNode::isOnline for '{}' (ID {}): returning cached value {}", 
-                 //            getName(), m_folderId, m_isOnline);
                 return m_isOnline;
             }
+            m_onlineStatusCached = true;
+            m_isOnline = false;
 
-            //spdlog::info("VirtualFolderNode::isOnline checking folder '{}' (ID {})", getName(), m_folderId);
+            // A folder belongs to the nearest folder at or above it that is a library root: decided by the
+            // hierarchy, with each root's folder found through libraryRootFolderPath, as everywhere else. It was
+            // the first root whose path the folder's path began with, so a folder under 'C:\Music2' took the
+            // status of 'C:\Music' (#185).
+            //
+            // Not the same rule as the track filter's. rebuildOfflineFoldersTable lists everything below every
+            // offline root, so with one root inside another the two differ when the outer is offline and the inner
+            // is not: this takes the inner root's status, the filter hides the inner root's tracks. On disk the
+            // inner folder cannot be there without the outer, so that needs statuses that are out of date.
+            //
+            // Each root is entered under two readings of its stored path, which are one key unless the process
+            // could not set its locale and reads a std::string in another code page. The UTF-8 reading finds the
+            // rows a library has from every launch with the locale set; the narrow reading finds rows written in
+            // the fallen-back state. All UTF-8 readings go in first: the narrow reading of one root can spell the
+            // UTF-8 name of another, and a root's own name has to win over that.
+            //
+            // A stored path that cannot be read in one of the two encodings has no folder under that reading, and
+            // that is all it means: the conversion throws for it (a valid UTF-8 name is not valid in every narrow
+            // code page), and one such root must not end the lookup for every folder.
+            const auto roots = theTrackLibrary.getLibraryRootManager().getAllRoots();
+            std::unordered_map<std::string, bool> onlineFromRootPath;
+            const auto enter = [&onlineFromRootPath](const LibraryRootInfo &root, const auto &folderPathOf)
+            {
+                try
+                {
+                    onlineFromRootPath.emplace(normalizeForCache(pathToString(folderPathOf(root.path))), root.isOnline);
+                }
+                catch (const std::system_error &)
+                {
+                }
+            };
+            for (const auto &root : roots)
+            {
+                enter(root,
+                    [](const std::string &storedPath)
+                    {
+                        return withoutTrailingSeparator(pathFromString(storedPath));
+                    });
+            }
+            for (const auto &root : roots)
+            {
+                enter(root,
+                    [](const std::string &storedPath)
+                    {
+                        return libraryRootFolderPath(storedPath);
+                    });
+            }
 
-            // Get the folder's full path
-            auto &folderDb = theTrackLibrary.getFolderDatabase();
+            const auto &folderDb = theTrackLibrary.getFolderDatabase();
             auto folderInfo = folderDb.getFolderById(m_folderId);
             if (!folderInfo)
             {
-                spdlog::warn("  Folder ID {} not found in database", m_folderId);
-                m_isOnline = false;
-                m_onlineStatusCached = true;
+                spdlog::warn("VirtualFolderNode::isOnline: folder ID {} not found in database", m_folderId);
                 return false;
             }
-
-            const std::string folderPath = folderInfo->path;
-            //spdlog::info("  Folder path: '{}'", folderPath);
-
-            // Check which library root this folder belongs to
-            auto &rootManager = theTrackLibrary.getLibraryRootManager();
-            const auto roots = rootManager.getAllRoots();
-            
-            //spdlog::info("  Checking against {} library roots", roots.size());
-            
-            for (const auto &root : roots)
+            // Each folder once: nothing in the schema keeps two rows of a damaged database from naming each other
+            // as parent, and this runs on the message thread.
+            std::unordered_set<FolderId> visited;
+            for (; folderInfo && visited.insert(folderInfo->folderId).second; folderInfo = folderDb.getFolderById(folderInfo->parentId))
             {
-                //spdlog::debug("    Comparing folder '{}' with root '{}' (online: {})", 
-                //             folderPath, root.path, root.isOnline);
-                
-                // Case-insensitive comparison for macOS/Windows
-                // Convert both to lowercase for comparison
-                std::string folderLower = folderPath;
-                std::string rootLower = root.path;
-                std::transform(folderLower.begin(), folderLower.end(), folderLower.begin(), ::tolower);
-                std::transform(rootLower.begin(), rootLower.end(), rootLower.begin(), ::tolower);
-                
-                // Check if the folder path starts with this root path
-                if (folderLower.find(rootLower) == 0)
+                if (const auto root = onlineFromRootPath.find(folderInfo->path); root != onlineFromRootPath.end())
                 {
-                    // This folder belongs to this root - check if root is online
-                    m_isOnline = root.isOnline;
-                    m_onlineStatusCached = true;
-                    //spdlog::info("  -> Folder belongs to root '{}', isOnline = {}", 
-                    //            root.path, m_isOnline);
+                    m_isOnline = root->second;
                     return m_isOnline;
                 }
             }
 
-            // Folder doesn't belong to any root - consider it offline
-            spdlog::warn("  -> Folder doesn't belong to any root, marking as OFFLINE");
-            m_isOnline = false;
-            m_onlineStatusCached = true;
+            spdlog::warn("VirtualFolderNode::isOnline: folder ID {} is below no library root, treated as offline", m_folderId);
             return false;
         }
 
         bool VirtualFolderNode::hasParent() const
         {
-            auto &folderDb = theTrackLibrary.getFolderDatabase();
-            auto folderInfo = folderDb.getFolderById(m_folderId);
-            bool hasParent = folderInfo && folderInfo->parentId >= 0;
-            //spdlog::debug("VirtualFolderNode::hasParent() for folder ID {} = {}", m_folderId, hasParent);
-            return hasParent;
+            // From the FolderInfo the node was made from, and asked again on a flush. It was looked up in the
+            // folder cache on every call, a lock and a copy of three strings, several times per painted row (#131).
+            return m_hasParent;
+        }
+
+        void VirtualFolderNode::refreshCache(bool flushCache) const
+        {
+            if (flushCache)
+            {
+                // A scan that removes missing files can prune this folder while the node is shown, and the view
+                // is flushed when the scan ends. A folder that is gone has no ".." row, as before (#131).
+                const auto folderInfo = theTrackLibrary.getFolderDatabase().getFolderById(m_folderId);
+                m_hasParent = folderInfo && folderInfo->parentId >= 0;
+            }
+            LibraryNode::refreshCache(flushCache);
         }
 
         int64_t VirtualFolderNode::getChildFolderCount() const
@@ -201,6 +229,14 @@ namespace jucyaudio
                 spdlog::info("VirtualFolderNode::getNumberOfRows - loaded track count for folder ID {}: {}",
                             m_folderId, m_cachedRowCount);
             }
+            // -1 is the count query's failure, not a number of rows: added to the folder rows it hid the last one,
+            // or made the total negative (#119). Not cached - -1 is also "not loaded", so the next call asks again.
+            if (m_cachedRowCount < 0)
+            {
+                spdlog::error("VirtualFolderNode::getNumberOfRows: the track count for folder ID {} failed", m_folderId);
+                outCount = 0;
+                return false;
+            }
             int64_t trackCount = m_cachedRowCount;
 
             // Add folder rows
@@ -244,6 +280,24 @@ namespace jucyaudio
             return result;
         }
 
+        TrackInfosForOperationResult VirtualFolderNode::getAllTrackInfosForOperation() const
+        {
+            auto result = LibraryNode::getAllTrackInfosForOperation();
+            result.nonApplicableCount = (hasParent() ? 1 : 0) + static_cast<int>(getChildFolderCount());
+            return result;
+        }
+
+        std::optional<RowIndex_t> VirtualFolderNode::getRowForTrackId(TrackId trackId) const
+        {
+            // The track rows come after the parent row and the child folder rows.
+            const auto index = LibraryNode::trackIndexInQuery(trackId);
+            if (!index)
+            {
+                return std::nullopt;
+            }
+            return *index + (hasParent() ? 1 : 0) + static_cast<RowIndex_t>(getChildFolderCount());
+        }
+
         CellRenderInfo VirtualFolderNode::getCellRenderInfo(RowIndex_t rowIndex, ColumnIndex_t columnIndex) const
         {
             CellRenderInfo info;
@@ -257,14 +311,6 @@ namespace jucyaudio
             else if (columnIndex == 2) columnName = "album_title";
             // For all other columns, we'll return empty text for folder rows
             RowType rowType = getRowType(rowIndex);
-
-            if (columnIndex == 0)  // Only log for title column to reduce noise
-            {
-                const char* rowTypeStr = (rowType == RowType::ParentFolder) ? "ParentFolder" :
-                                         (rowType == RowType::ChildFolder) ? "ChildFolder" : "Track";
-                spdlog::info("VirtualFolderNode::getCellRenderInfo row={}, column={}, rowType={}, hasParent={}, childFolders={}",
-                             rowIndex, columnIndex, rowTypeStr, hasParent(), m_childFolders.size());
-            }
             
             if (rowType == RowType::ParentFolder)
             {
@@ -296,9 +342,9 @@ namespace jucyaudio
                     {
                         info.text = "📁 " + childFolder.name;
 
-                        // Check if folder should be grayed out due to filter
-                        const auto currentSearchTerms = getCurrentSearchTerms();
-                        if (!currentSearchTerms.empty() && m_visibleFolderIds.find(childFolder.folderId) == m_visibleFolderIds.end())
+                        // Check if folder should be grayed out due to filter. The terms are read in
+                        // place: getCurrentSearchTerms() returns a copy, and this runs per painted cell (#142).
+                        if (!m_queryArgs.searchTerms.empty() && m_visibleFolderIds && !m_visibleFolderIds->contains(childFolder.folderId))
                         {
                             info.state = RenderState::Subdued;
                         }
@@ -326,29 +372,13 @@ namespace jucyaudio
                 trackOffset += getChildFolderCount();
                 int64_t adjustedIndex = rowIndex - trackOffset;
 
-                if (columnIndex == 0)
-                {
-                    spdlog::info("VirtualFolderNode::getCellRenderInfo - row {} -> adjustedIndex={}, trackOffset={}",
-                                rowIndex, adjustedIndex, trackOffset);
-                }
-
                 // Call base class getTrackInfoForRow directly (not via virtual dispatch)
                 const auto track = LibraryNode::getTrackInfoForRow(adjustedIndex);
 
                 // Both of these avoid virtual dispatch, for the same reason the row index had to be
                 // adjusted by hand above. renderStateForTrack is static and shared with LibraryNode, so
                 // the two cannot drift apart - this used to be a second copy of the same rules.
-                CellRenderInfo result = {
-                    .text = LibraryNode::getCellTextForTrack(track, columnIndex),
-                    .state = LibraryNode::renderStateForTrack(track)
-                };
-
-                if (columnIndex == 0)
-                {
-                    spdlog::info("VirtualFolderNode::getCellRenderInfo - row {} returned text='{}'", rowIndex, result.text);
-                }
-
-                return result;
+                return {.text = LibraryNode::getCellTextForTrack(track, columnIndex), .state = LibraryNode::renderStateForTrack(track)};
             }
             
             return info;
@@ -530,7 +560,7 @@ namespace jucyaudio
             }
 
             // Update visible folder set
-            m_visibleFolderIds.clear();
+            m_visibleFolderIds.emplace();
             if (!searchTerms.empty())
             {
                 // Get visible folders from database
@@ -554,14 +584,9 @@ namespace jucyaudio
                 return false;
             }
 
-            const auto& visibleFolders = theTrackLibrary.getVisibleFolderIds();
-            if (visibleFolders.empty())
-            {
-                return false;
-            }
-
-            // Gray out if this folder is NOT in the visible set
-            return visibleFolders.find(m_folderId) == visibleFolders.end();
+            // Gray out if this folder is NOT in the visible set. An empty set is a search without a match, so
+            // every folder is grayed out; a search that failed never reaches the shared state (#201).
+            return !theTrackLibrary.getVisibleFolderIds().contains(m_folderId);
         }
 
     } // namespace database

@@ -143,6 +143,14 @@ namespace jucyaudio
                 notifyMixSummaryChanged();
             };
 
+            // The ruler spans the whole mix, so it follows every new layout of the tracks - an attach or cue edit,
+            // undo, redo - not only populateTimeline (#205). populateTimeline still sets it, for a mix with no
+            // tracks to lay out.
+            m_timeline.onTrackPositionsChanged = [this](Duration_t mixDuration)
+            {
+                m_markerRuler.setMixDuration(mixDuration);
+            };
+
             m_timeline.onShowTrackInLibraryRequested = [this](TrackId trackId)
             {
                 if (m_onShowTrackInLibrary)
@@ -631,11 +639,8 @@ namespace jucyaudio
                     spdlog::info("[MixEditor] Loading waveforms for {} tracks", waveformRequests.size());
                     
                     // Create and launch the waveform loading task
-                    auto* task = new database::background_tasks::WaveformLoadingTask(
-                        std::move(waveformRequests),
-                        m_formatManager,
-                        m_thumbnailCache);
-                    
+                    auto *task = new database::background_tasks::WaveformLoadingTask(std::move(waveformRequests), m_formatManager);
+
                     // Captured by value and re-validated in the callback: the editor may be gone, or
                     // showing a different mix, by the time waveform loading finishes.
                     juce::Component::SafePointer<MixEditorComponent> safeThis{this};
@@ -890,6 +895,21 @@ namespace jucyaudio
                     const auto attachChanged = track.attachFrom != updatedTrack.attachFrom ||
                                               track.attachTo != updatedTrack.attachTo;
 
+                    // The track's length as the open mix knows it: the views laid out and the cue was dropped with
+                    // it, and playback uses it. A rescan can have stored another since.
+                    const auto *loadedInfo = m_node->getMixProjectLoader().getTrackInfoForId(track.trackId);
+                    const auto cueChanged = cueStartChanged || cueEndChanged;
+
+                    // A cue edit has to leave some of the track: an empty or inverted segment has no waveform to show
+                    // and no place for its attach points (MixInfo.h). Refused, the row stays as it was (#210).
+                    if (cueChanged && loadedInfo != nullptr && updatedTrack.cueStart >= updatedTrack.getCueEndActual(loadedInfo->duration))
+                    {
+                        spdlog::warn("[EDIT-CALLBACK] Refusing cues that leave no segment: CueStart={}ms, end at {}ms",
+                            updatedTrack.cueStart.count(),
+                            updatedTrack.getCueEndActual(loadedInfo->duration).count());
+                        return;
+                    }
+
                     spdlog::info("[EDIT-CALLBACK] attachChanged={}, linkEnvelopePointsToAttachPoints={}",
                                attachChanged, config::theSettings.mixEditingSettings.linkEnvelopePointsToAttachPoints.get());
 
@@ -924,6 +944,17 @@ namespace jucyaudio
                     track.attachFrom = updatedTrack.attachFrom;
                     track.attachTo = updatedTrack.attachTo;
 
+                    // A trim past an attach point carries the point to the new bound. The points have to lie within
+                    // the segment (MixInfo.h); outside it, a point's marker cannot be grabbed while the point still
+                    // places the track (#210). Only for a cue edit, which reloads the mix if it is the one loaded; an
+                    // attach drop clamps its own point and leaves the other alone.
+                    if (cueChanged && loadedInfo != nullptr)
+                    {
+                        const auto segmentEnd = track.getCueEndActual(loadedInfo->duration);
+                        track.attachFrom = std::clamp(track.attachFrom, track.cueStart, segmentEnd);
+                        track.attachTo = std::clamp(track.attachTo, track.cueStart, segmentEnd);
+                    }
+
                     spdlog::info("[EDIT-CALLBACK]   After update: CueStart={}ms, CueEnd={}ms, AttachFrom={}ms, AttachTo={}ms",
                                 track.cueStart.count(), track.cueEnd.count(),
                                 track.attachFrom.count(), track.attachTo.count());
@@ -941,15 +972,20 @@ namespace jucyaudio
                     // Tell timeline to reposition this specific track
                     m_timeline.repositionTrack(track.trackId);
 
-                    // Tell playback controller to reload if positions changed
-                    // Note: cueStart of first track affects global offset, attach points affect all positions
+                    // The engine takes every row's cue start (where it reads the file from), the mix's length (which
+                    // the cue ends decide) and the track starts (which the attach points decide) when the mix is
+                    // loaded. Only attach edits and the first row's cue start used to reload, and a cue end edit left
+                    // playback stopping at the old end (#207). The other cue edits reload only the mix that is
+                    // loaded: they must not replace a library track that is playing with this mix. Attach edits and
+                    // the first row's cue start reload as they always did.
                     const auto isFirstTrack = (track.orderInMix == 0);
-                    const auto needsRecalc = attachChanged || (isFirstTrack && cueStartChanged);
+                    const auto reloadedBefore = attachChanged || (isFirstTrack && cueStartChanged);
+                    const auto needsRecalc = reloadedBefore || ((cueStartChanged || cueEndChanged) && m_playbackController &&
+                                                                   m_playbackController->isMixLoaded(&m_node->getMixProjectLoader()));
 
                     if (needsRecalc && m_playbackController)
                     {
-                        spdlog::info("Reloading mix after {} change",
-                                    attachChanged ? "attach point" : "first track cueStart");
+                        spdlog::info("Reloading mix after a {} change", attachChanged ? "attach point" : "cue point");
                         // Reload the mix to update positions, preserving playhead (loadMix resets engine to 0)
                         const bool wasPlaying = m_playbackController->isPlaying();
                         const double playbackPosition = m_playbackController->getCurrentPositionSeconds();
@@ -1243,215 +1279,6 @@ namespace jucyaudio
             // Play from the specified position
             spdlog::info("[MixEditor] Starting playback at {:.2f}s", startTime);
             m_playbackController->playMixFrom(startTime);
-        }
-        
-        void MixEditorComponent::handleDeleteSelectedTrack()
-        {
-            spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Entry");
-            
-            int trackIdToRemove = -1;
-            int orderInMixToRemove = -1;
-
-            auto* selectedTrackComponent = m_timeline.getSelectedTrack();
-            if (!selectedTrackComponent)
-            {
-                spdlog::warn("handleDeleteSelectedTrack called but no track selected.");
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> No track selected, exiting.");
-                return;
-            }
-            trackIdToRemove = selectedTrackComponent->getTrackId();
-            orderInMixToRemove = selectedTrackComponent->getOrderInMix();
-            
-            if (!m_node)
-            {
-                spdlog::error("handleDeleteSelectedTrack called but no mix node loaded.");
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> No mix node loaded, exiting.");
-                return;
-            }
-            
-            auto& mixLoader = m_node->getMixProjectLoader();
-            const auto mixId = mixLoader.getMixId();
-            spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Attempting to delete track {} from mix {}", trackIdToRemove, mixId);
-
-            // 2. Quick settings check - no dialog if not configured to ask
-            bool shouldRemoveFromWorkingSet = false;
-            
-            if (config::theSettings.mixEditingSettings.removeFromWorkingSetOnDelete.get())
-            {
-                // Only check if we need to ask - avoid unnecessary work
-                if (config::theSettings.mixEditingSettings.askBeforeRemovingFromWorkingSet.get())
-                {
-                    const auto& mixTracks = mixLoader.getMixTracks();
-                    int trackOccurrences = 0;
-                    for (const auto& mixTrack : mixTracks)
-                    {
-                        if (mixTrack.trackId == trackIdToRemove)
-                        {
-                            trackOccurrences++;
-                            if (trackOccurrences > 1) break; // No need to count more
-                        }
-                    }
-                    
-                    if (trackOccurrences == 1)
-                    {
-                        const auto& mixInfo = mixLoader.getMixInfo();
-                        if (mixInfo.source_ws_id > 0)
-                        {
-                            auto usersChoice{config::theSettings.mixEditingSettings.removeTrackOption.get().value};
-                            if(usersChoice == config::RemoveTrackOption::AskUser)
-                            {
-                                const auto result = juce::AlertWindow::showYesNoCancelBox(
-                                    juce::AlertWindow::QuestionIcon,
-                                    "Remove Track",
-                                    "Remove this track from the mix?\n\nAlso remove from the source working set?",
-                                    "Remove from Both",
-                                "Remove from Mix Only",
-                                "Cancel");
-
-                                if(result == 0)
-                                {
-                                    usersChoice = config::RemoveTrackOption::CancelOperation;
-                                }
-                                else if(result == 1)
-                                {
-                                    usersChoice = config::RemoveTrackOption::RemoveFromMixOnly;
-                                }
-                                else
-                                {
-                                    usersChoice = config::RemoveTrackOption::RemoveFromBoth;
-                                }
-                            }
-                            if(usersChoice == config::RemoveTrackOption::CancelOperation)
-                            {
-                                spdlog::info("User cancelled track removal.");
-                                return;
-                            }
-                            else if(usersChoice == config::RemoveTrackOption::RemoveFromBoth)
-                            {
-                                shouldRemoveFromWorkingSet = true;
-                            }
-                        }
-                    }
-                }
-                else
-                {
-                    // Auto-remove from working set without asking
-                    const auto& mixInfo = mixLoader.getMixInfo();
-                    if (mixInfo.source_ws_id > 0)
-                    {
-                        shouldRemoveFromWorkingSet = true;
-                    }
-                }
-            }
-            // Skip confirmation dialog if not configured to ask
-            else if (config::theSettings.mixEditingSettings.askBeforeRemovingFromWorkingSet.get())
-            {
-                // Only show confirmation if configured to ask
-                const auto result = juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon,
-                                                                       "Delete Track",
-                                                                       "Are you sure you want to remove this track from the mix?",
-                                                                       "Delete", "Cancel");
-                if (result == 0) // User cancelled
-                {
-                    spdlog::info("User cancelled track removal.");
-                    return;
-                }
-            }
-            
-            // 3. Remember if we were playing and stop playback properly
-            const bool wasPlaying = m_playbackController && m_playbackController->isPlaying();
-            double playbackPosition = 0.0;
-            
-            if (wasPlaying)
-            {
-                // Remember position before stopping
-                playbackPosition = m_playbackController->getCurrentPositionSeconds();
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Was playing at position {}. Stopping playback.", playbackPosition);
-                m_playbackController->stop();
-                
-                // Remove this sleep - not needed
-                // juce::Thread::sleep(50);
-            }
-            
-            // 4. Perform DB Deletions
-            spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Removing track from DB.");
-            if (!database::theTrackLibrary.getMixManager().removeTrackFromMixAtOrder(mixId, orderInMixToRemove))
-            {
-                spdlog::error("Failed to remove track {} at order {} from mix {}", trackIdToRemove, orderInMixToRemove, mixId);
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Error", "Failed to remove track from database.");
-                return;
-            }
-            
-            if (shouldRemoveFromWorkingSet)
-            {
-                const auto& mixInfo = mixLoader.getMixInfo();
-                const WorkingSetId wsId = mixInfo.source_ws_id;
-                if (database::theTrackLibrary.getWorkingSetManager().removeTrackFromWorkingSet(wsId, trackIdToRemove))
-                {
-                    spdlog::info("Also removed track {} from working set {}.", trackIdToRemove, wsId);
-                }
-                else
-                {
-                    spdlog::warn("Failed to remove track {} from working set {}.", trackIdToRemove, wsId);
-                }
-            }
-            
-            // 5. Reload the updated mix data from the database so new adjacencies/attach
-            // points match the persisted mix state after deletion.
-            spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Reloading mix loader from database.");
-            if (!mixLoader.reloadFromDatabase())
-            {
-                spdlog::critical("CRITICAL: Failed to reload mix loader after deletion! The application state is now inconsistent.");
-                juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon, "Critical Error", "Failed to reload mix data after deletion. Please restart the application.");
-                return;
-            }
-
-            playbackPosition = std::min(
-                playbackPosition,
-                std::chrono::duration<double>(mixLoader.calculateMixDuration()).count());
-            
-            // Update the node's cached summary metadata after successful deletion
-            m_node->updateSummaryMetadata(
-                static_cast<int>(mixLoader.getMixTracks().size()),
-                mixLoader.calculateMixDuration()
-            );
-            if (m_onMixSummaryChanged)
-                m_onMixSummaryChanged();
-
-            // 6. Refresh the timeline UI first (but only if not playing - otherwise do it after)
-            if (!wasPlaying)
-            {
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Refreshing timeline UI.");
-                m_timeline.refreshAfterDeletion(orderInMixToRemove);
-            }
-            
-            // 7. Re-load mix in playback controller only if needed
-            if (m_playbackController && wasPlaying)
-            {
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Reloading mix in playback controller.");
-                bool loadSuccess = m_playbackController->loadMix(&mixLoader);
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Playback controller reload success: {}", loadSuccess);
-                
-                if (!loadSuccess)
-                {
-                    spdlog::error("Failed to reload mix after deletion!");
-                    juce::AlertWindow::showMessageBoxAsync(juce::AlertWindow::WarningIcon,
-                        "Error", "Failed to reload mix after track deletion.");
-                    return;
-                }
-                
-                // Resume playback immediately
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Resuming playback from position {}", playbackPosition);
-                m_playbackController->playMixFrom(playbackPosition);
-                
-                // Now refresh the UI after playback has resumed
-                spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Refreshing timeline UI after playback resume.");
-                m_timeline.refreshAfterDeletion(orderInMixToRemove);
-                
-            }
-            
-            // 8. Ready for playback
-            spdlog::debug("JUCYAUDIO: handleDeleteSelectedTrack -> Exit");
         }
         
         void MixEditorComponent::handlePasteTracks(const std::vector<database::MixTrack>& tracks, int position, bool before)

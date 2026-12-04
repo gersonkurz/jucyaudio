@@ -88,7 +88,7 @@ namespace jucyaudio
             // so we don't add them to the WHERE clause here
             
             // Add offline filtering if enabled in settings
-            if (!config::theSettings.uiSettings.showOfflineTracks)
+            if (!args.includeOffline && !config::theSettings.uiSettings.showOfflineTracks)
             {
                 // Filter out tracks from offline folders
                 addCondition("folder_id NOT IN (SELECT folder_id FROM temp.OfflineFolders)");
@@ -154,8 +154,33 @@ namespace jucyaudio
                     m_workingSetParamIndex);
                 return;
             }
+
+            // Every statement built here has a complete order - no two rows compare equal - so that the
+            // pages of a view and the list of its track ids, which LibraryNode ranks a track in, put the
+            // rows in one order (#143, #183). Left without one, SQLite orders each statement by whatever
+            // it reads the rows through, and that differs between a statement that needs whole rows and
+            // one that an index covers.
+            //
+            // A view with no sort keeps the order it was already shown in, spelled out, which is the
+            // order SQLite reads its rows in, so that nothing is sorted. A search is driven by the
+            // full-text index, whose matches come by rowid, and that holds with a folder scope too. An
+            // order by a column of Tracks there would sort every match for each page. Without a search,
+            // scoped to folders, it is folder, then filename: the unique index
+            // idx_tracks_parent_filename, which such a statement is read through. Otherwise it is
+            // track_id, the order of the table itself.
             if (args.sortBy.empty())
+            {
+                // The same condition createSelectStatement joins TracksSearchFTS on.
+                if (!args.searchTerms.empty() && !args.searchTerms[0].empty())
+                {
+                    writer.append(" ORDER BY TracksSearchFTS.rowid ASC");
+                }
+                else
+                {
+                    writer.append(args.folderIds.empty() ? " ORDER BY Tracks.track_id ASC" : " ORDER BY Tracks.folder_id ASC, Tracks.filename ASC");
+                }
                 return;
+            }
 
             // NOCASE only where it can matter. On an INTEGER column it changes no order - the values compare
             // as numbers whatever the collation - but it does stop SQLite from walking that column's index,
@@ -196,6 +221,26 @@ namespace jucyaudio
                     writer.append(" COLLATE NOCASE");
                 }
                 writer.append(args.sortBy[i].descending ? " DESC" : " ASC");
+            }
+
+            // A last key that no two rows share, for rows with equal sort keys. Descending only where the sort is
+            // exactly the columns of an index on Tracks (initialSqlStatements), all descending: an index ends in
+            // the rowid, so walked backwards its ties come by falling track_id and the key is satisfied by the
+            // walk. Everywhere else SQLite sorts, and there falling track_id made a page of a descending sort by a
+            // column where most rows are equal - play count, last played - ten times as slow: 4.3 s against
+            // 0.4 s on 1.5 million tracks (#202). Likely because the sort keeps the rows of one page while it
+            // reads the table by rising track_id, and a tie that ranks before the rows kept replaces one.
+            static const std::vector<std::vector<std::string_view>> indexKeys{
+                {"title"}, {"artist_name"}, {"album_title"}, {"bpm"}, {"album_id"}, {"filesize_bytes", "duration"}};
+            if (args.sortBy.back().columnName != "track_id")
+            {
+                const bool walkedBackwards = std::ranges::all_of(args.sortBy, &SortOrderInfo::descending) &&
+                                             std::ranges::any_of(indexKeys,
+                                                 [&](const auto &keys)
+                                                 {
+                                                     return std::ranges::equal(keys, args.sortBy, {}, {}, &SortOrderInfo::columnName);
+                                                 });
+                writer.append(walkedBackwards ? ", Tracks.track_id DESC" : ", Tracks.track_id ASC");
             }
         }
 

@@ -19,6 +19,7 @@
 #include <Tests/SchemaV12Fixture.h>
 #include <Tests/SelfTests.h>
 
+#include <Audio/ExportMixToM3U.h>
 #include <Audio/ExportMixToMp3.h>
 #include <Audio/ExportMixToWav.h>
 #include <Audio/Includes/ActiveExportSettings.h>
@@ -27,7 +28,12 @@
 #include <Audio/MixRecoveryM3U.h>
 #include <Config/toml_backend.h>
 #include <Database/BackgroundTasks/BpmAnalysisTask.h>
+#include <Database/BackgroundTasks/EnergyAnalysisTask.h>
+#include <Database/BackgroundTasks/EnergyAnalyzer.h>
+#include <Database/BackgroundTasks/MissingFileCheckTask.h>
 #include <Database/BackgroundTasks/Mp3QuickCheck.h>
+#include <Database/BackgroundTasks/TransitionCalculator.h>
+#include <Database/BackgroundTasks/WaveformLoadingTask.h>
 #include <Database/DatabaseBackupManager.h>
 #include <Database/Includes/AlbumInfo.h>
 #include <Database/Includes/IAlbumManager.h>
@@ -38,6 +44,8 @@
 #include <Database/Nodes/BaseNode.h>
 #include <Database/Nodes/LibraryNode.h>
 #include <Database/Nodes/MixNode.h>
+#include <Database/Nodes/VirtualFolderNode.h>
+#include <Database/Nodes/VirtualFoldersOverview.h>
 #include <Database/Nodes/WorkingSetNode.h>
 #include <Database/Scanners/Id3TagScanner.h>
 #include <Database/Sqlite/SqliteDatabase.h>
@@ -58,19 +66,28 @@
 #include <Audio/Reverb.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
+#include <UI/DatabaseRestoreTask.h>
 #include <UI/DynamicColumnManager.h>
 #include <UI/DynamicToolbarComponent.h>
 #include <UI/EditMixMetaDataDialog.h>
+#include <UI/EnhancedPlayerComponent.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
+#include <UI/MainComponent.h>
 #include <UI/MarkerEditDialog.h>
+#include <UI/MarkerRulerComponent.h>
 #include <UI/MixEditorComponent.h>
+#include <UI/PlaybackController.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
+#include <UI/TaskDialog.h>
 #include <UI/TimelineComponent.h>
+#include <UI/VUMeterComponent.h>
 #include <UI/ViewTotals.h>
+#include <UI/Visualizer/ProjectMComponent.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/LoggingUtils.h>
+#include <Utils/StringWriter.h>
 
 #include <nlohmann/json.hpp>
 
@@ -91,6 +108,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -101,6 +119,7 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <optional>
 #include <regex>
 #include <sstream>
@@ -158,8 +177,16 @@ namespace jucyaudio
                 const auto traced = sqlite3_trace_v2(
                     db.m_db,
                     SQLITE_TRACE_STMT,
-                    [](unsigned, void *context, void *, void *) -> int
+                    [](unsigned, void *context, void *, void *sql) -> int
                     {
+                        // A statement SQLite runs inside another - a trigger's, or the reads FTS5 makes in its
+                        // own index tables for a MATCH - is reported with text that begins with "--". Those are
+                        // part of the statement that was asked for, not statements the code under test ran.
+                        const auto *text = static_cast<const char *>(sql);
+                        if (text != nullptr && text[0] == '-' && text[1] == '-')
+                        {
+                            return 0;
+                        }
                         ++*static_cast<int *>(context);
                         return 0;
                     },
@@ -180,6 +207,60 @@ namespace jucyaudio
                 return count;
             }
 
+            /// @brief The text of every statement run on a connection while `work` runs, nested ones left out as
+            ///        statementsRunBy leaves them out.
+            template <typename Work> static std::vector<std::string> sqlRunBy(SqliteDatabase &db, Work &&work)
+            {
+                std::vector<std::string> statements;
+                sqlite3_trace_v2(
+                    db.m_db,
+                    SQLITE_TRACE_STMT,
+                    [](unsigned, void *context, void *, void *sql) -> int
+                    {
+                        const auto *text = static_cast<const char *>(sql);
+                        if (text != nullptr && !(text[0] == '-' && text[1] == '-'))
+                        {
+                            static_cast<std::vector<std::string> *>(context)->emplace_back(text);
+                        }
+                        return 0;
+                    },
+                    &statements);
+                struct Untrace
+                {
+                    sqlite3 *connection;
+                    ~Untrace()
+                    {
+                        sqlite3_trace_v2(connection, 0, nullptr, nullptr);
+                    }
+                } untrace{db.m_db};
+                work();
+                return statements;
+            }
+
+            /// @brief Counts the transactions committed on a connection while `work` runs, autocommits included.
+            template <typename Work> static int commitsRunBy(SqliteDatabase &db, Work &&work)
+            {
+                int count = 0;
+                sqlite3_commit_hook(
+                    db.m_db,
+                    [](void *context) -> int
+                    {
+                        ++*static_cast<int *>(context);
+                        return 0; // let the commit go ahead
+                    },
+                    &count);
+                struct Unhook
+                {
+                    sqlite3 *connection;
+                    ~Unhook()
+                    {
+                        sqlite3_commit_hook(connection, nullptr, nullptr);
+                    }
+                } unhook{db.m_db};
+                work();
+                return count;
+            }
+
             static int openStatements(SqliteDatabase &db)
             {
                 int count = 0;
@@ -189,6 +270,29 @@ namespace jucyaudio
                 }
                 return count;
             }
+        };
+
+        /// @brief LC_CTYPE set to the given locale while this lives, and put back however the scope is left.
+        ///
+        /// LC_CTYPE only: it is what decides the code page a std::string is read in when it is made into a path.
+        /// "C" gives the state the app is in when it could not set its UTF-8 locale.
+        class ScopedCTypeLocale final
+        {
+        public:
+            explicit ScopedCTypeLocale(const char *name)
+                : m_before{std::setlocale(LC_CTYPE, nullptr)}
+            {
+                std::setlocale(LC_CTYPE, name);
+            }
+            ~ScopedCTypeLocale()
+            {
+                std::setlocale(LC_CTYPE, m_before.c_str());
+            }
+            ScopedCTypeLocale(const ScopedCTypeLocale &) = delete;
+            ScopedCTypeLocale &operator=(const ScopedCTypeLocale &) = delete;
+
+        private:
+            std::string m_before;
         };
 
         /// @brief A root manager that reports the roots it is given, for rebuildOfflineFoldersTable.
@@ -203,6 +307,15 @@ namespace jucyaudio
             std::vector<LibraryRootInfo> getAllRoots() const override
             {
                 return m_roots;
+            }
+            DbResult getRootPaths(std::vector<std::string> &paths) const override
+            {
+                paths.clear();
+                for (const auto &root : m_roots)
+                {
+                    paths.push_back(root.path);
+                }
+                return DbResult::success();
             }
             std::optional<LibraryRootInfo> addRoot(std::string_view) override
             {
@@ -256,11 +369,46 @@ namespace jucyaudio
             {
                 task.m_workerCount = workers;
             }
+
+            static void setBeforeWorkerStart(BpmAnalysisTask &task, std::function<void(size_t)> hook)
+            {
+                task.m_beforeWorkerStart = std::move(hook);
+            }
         };
     } // namespace database::background_tasks
 
     namespace ui
     {
+        /// @brief The visualizer's GL-thread state, so a check can see which thread a call writes it from.
+        struct ProjectMComponentTestAccess
+        {
+            static int &framesSinceLastSwitch(ProjectMComponent &component)
+            {
+                return component.m_framesSinceLastSwitch;
+            }
+            static bool randomPresetPending(const ProjectMComponent &component)
+            {
+                return component.m_pendingRandomPreset.load();
+            }
+            static int framesPerAutoSwitch(const ProjectMComponent &component)
+            {
+                return component.m_framesPerAutoSwitch;
+            }
+        };
+
+        /// @brief The row a drop on the mix view would insert at, for the #161 check.
+        struct ScalableTableListBoxTestAccess
+        {
+            static int dropTargetRow(const ScalableTableListBox &list)
+            {
+                return list.m_dropTargetRow;
+            }
+            static std::function<void(const std::vector<int> &, int)> &requestReorder(ScalableTableListBox &list)
+            {
+                return list.m_requestReorder;
+            }
+        };
+
         /// @brief A track's gain slider, so a check can drive it the way a mouse drag does.
         struct MixTrackComponentTestAccess
         {
@@ -450,6 +598,55 @@ namespace jucyaudio
             }
         };
 
+        /// @brief The append step of the Create Mix dialog, which otherwise follows a choice made in its combo box.
+        struct CreateMixDialogTestAccess
+        {
+            static void finishAppendToMix(CreateMixDialogComponent &dialog, const database::MixInfo &targetMix)
+            {
+                dialog.finishAppendToMix(targetMix);
+            }
+        };
+
+        /// @brief The player's waveform display, for the #146 checks.
+        struct EnhancedPlayerTestAccess
+        {
+            using Waveform = EnhancedPlayerComponent::WaveformDisplay;
+        };
+
+        /// @brief Where the marker ruler draws its playback line, for the #205 checks.
+        struct MarkerRulerTestAccess
+        {
+            static std::optional<int> lineX(const MarkerRulerComponent &ruler)
+            {
+                return ruler.playbackLineX(ruler.m_playbackPositionMs);
+            }
+            static std::optional<int> markerX(const MarkerRulerComponent &ruler, std::chrono::milliseconds time)
+            {
+                return ruler.getXForTime(time);
+            }
+            static bool markerAt(const MarkerRulerComponent &ruler, int x)
+            {
+                return ruler.findMarkerAtPosition(x).has_value();
+            }
+        };
+
+        /// @brief A VU meter's level and peak, for the #145 checks.
+        struct VUMeterTestAccess
+        {
+            static float level(const VUMeterComponent &meter)
+            {
+                return meter.m_level;
+            }
+            static float peak(const VUMeterComponent &meter)
+            {
+                return meter.m_peak;
+            }
+            static float peakHoldTime(const VUMeterComponent &meter)
+            {
+                return meter.m_peakHoldTime;
+            }
+        };
+
         /// @brief The toolbar's filter box and its clear button, for the #71 checks.
         struct DynamicToolbarTestAccess
         {
@@ -461,9 +658,38 @@ namespace jucyaudio
             {
                 return toolbar.m_filterClearButton;
             }
+            static juce::TextButton &help(DynamicToolbarComponent &toolbar)
+            {
+                return toolbar.m_filterHelpButton;
+            }
             static constexpr int minimumWidth()
             {
                 return DynamicToolbarComponent::minimumFilterWidth;
+            }
+            static std::vector<juce::Component *> actionButtons(DynamicToolbarComponent &toolbar)
+            {
+                std::vector<juce::Component *> buttons;
+                for (const auto &info : toolbar.m_allActionButtons)
+                {
+                    if (info.button)
+                    {
+                        buttons.push_back(info.button.get());
+                    }
+                }
+                return buttons;
+            }
+            /// The left edge of the leftmost always-visible button.
+            static int alwaysVisibleLeft(DynamicToolbarComponent &toolbar)
+            {
+                int left = toolbar.getWidth();
+                for (const auto &info : toolbar.m_alwaysVisibleButtons)
+                {
+                    if (info.button)
+                    {
+                        left = std::min(left, info.button->getX());
+                    }
+                }
+                return left;
             }
         };
 
@@ -1055,6 +1281,102 @@ namespace jucyaudio
                     }
                 }
 
+                return out.good();
+            }
+
+            /// @brief Writes a mono 16-bit WAV holding a sine, at any sample rate.
+            ///
+            /// For the check that compares exported samples with what they should be (#197): a sine has a
+            /// value at every position, also between two samples, which a square wave does not.
+            bool writeSineWav(
+                const std::filesystem::path &path, uint32_t sampleRate, uint32_t sampleCount, double frequency, double amplitude, double phase = 0.0)
+            {
+                std::ofstream out{path, std::ios::binary};
+                if (!out)
+                {
+                    return false;
+                }
+                const auto u32 = [&out](uint32_t v)
+                {
+                    const unsigned char bytes[4]{static_cast<unsigned char>(v & 0xFF),
+                        static_cast<unsigned char>((v >> 8) & 0xFF),
+                        static_cast<unsigned char>((v >> 16) & 0xFF),
+                        static_cast<unsigned char>((v >> 24) & 0xFF)};
+                    out.write(reinterpret_cast<const char *>(bytes), 4);
+                };
+                const auto u16 = [&out](uint16_t v)
+                {
+                    const unsigned char bytes[2]{static_cast<unsigned char>(v & 0xFF), static_cast<unsigned char>((v >> 8) & 0xFF)};
+                    out.write(reinterpret_cast<const char *>(bytes), 2);
+                };
+
+                const uint32_t dataBytes = sampleCount * 2;
+                out.write("RIFF", 4);
+                u32(36 + dataBytes);
+                out.write("WAVE", 4);
+                out.write("fmt ", 4);
+                u32(16); // PCM chunk size
+                u16(1);  // PCM
+                u16(1);  // mono
+                u32(sampleRate);
+                u32(sampleRate * 2); // byte rate
+                u16(2);              // block align
+                u16(16);             // bits per sample
+                out.write("data", 4);
+                u32(dataBytes);
+                for (uint32_t i = 0; i < sampleCount; ++i)
+                {
+                    const double value = amplitude * std::sin(2.0 * std::numbers::pi * frequency * i / sampleRate + phase);
+                    u16(static_cast<uint16_t>(static_cast<int16_t>(std::lround(value))));
+                }
+                return out.good();
+            }
+
+            /// @brief Writes a mono constant-bitrate MP3 holding two tones (997 Hz and 3301 Hz), at any MPEG sample rate.
+            ///
+            /// For the check that an export decodes compressed input correctly when it does not read it
+            /// strictly in sequence (#197). Two tones that are not multiples of each other, so that a
+            /// decode that is off by a few samples anywhere does not line up with the right one.
+            bool writeTwoToneMp3(const std::filesystem::path &path, int sampleRate, int sampleCount)
+            {
+                lame_t flags = lame_init();
+                if (flags == nullptr)
+                {
+                    return false;
+                }
+                lame_set_in_samplerate(flags, sampleRate);
+                lame_set_out_samplerate(flags, sampleRate);
+                lame_set_num_channels(flags, 1);
+                lame_set_mode(flags, MONO);
+                lame_set_brate(flags, 128);
+                lame_set_bWriteVbrTag(flags, 0);
+                lame_set_quality(flags, 5);
+                if (lame_init_params(flags) < 0)
+                {
+                    lame_close(flags);
+                    return false;
+                }
+
+                std::vector<short> pcm(static_cast<size_t>(sampleCount));
+                for (int i = 0; i < sampleCount; ++i)
+                {
+                    const double t = static_cast<double>(i) / sampleRate;
+                    pcm[static_cast<size_t>(i)] =
+                        static_cast<short>(7000.0 * std::sin(2.0 * std::numbers::pi * 997.0 * t) + 5000.0 * std::sin(2.0 * std::numbers::pi * 3301.0 * t));
+                }
+
+                // LAME's own guidance for the worst case: 1.25x the sample count plus 7200.
+                std::vector<unsigned char> buffer(static_cast<size_t>(sampleCount * 1.25) + 7200);
+                const int encoded = lame_encode_buffer(flags, pcm.data(), pcm.data(), sampleCount, buffer.data(), static_cast<int>(buffer.size()));
+                const int flushed = encoded < 0 ? -1 : lame_encode_flush(flags, buffer.data() + encoded, static_cast<int>(buffer.size()) - encoded);
+                lame_close(flags);
+                if (flushed < 0)
+                {
+                    return false;
+                }
+
+                std::ofstream out{path, std::ios::binary};
+                out.write(reinterpret_cast<const char *>(buffer.data()), encoded + flushed);
                 return out.good();
             }
 
@@ -2518,6 +2840,150 @@ namespace jucyaudio
                 };
             };
 
+            /// @brief What a SlowReadFormat reader does and what it saw; shared with the test that owns it.
+            struct SlowReadState
+            {
+                juce::int64 lengthInSamples{0};
+                double sampleRate{44100.0};
+                unsigned int numChannels{1};
+                /// Samples from this position on are reported as read and not written, the way a reader
+                /// does that reaches the end of the audio before the length it advertised. -1 for none.
+                juce::int64 writesStopAt{-1};
+                /// Slept in every read call; 0 for a reader that is only long, not slow.
+                int sleepMs{1};
+                /// The sample value of each second of the file, full scale being the int range; the last
+                /// one goes on to the end. Empty for silence.
+                std::vector<int> levelPerSecond;
+                std::atomic<int> largestRead{0};
+                std::atomic<bool> *cancelOnFirstRead{nullptr};
+                std::atomic<bool> *cancelWhenDestroyed{nullptr};
+                std::atomic<juce::int64> furthestSampleRead{0};
+                std::atomic<int> readersDestroyed{0};
+                /// Every read throws std::runtime_error.
+                bool throwOnRead{false};
+            };
+
+            /// @brief A format that reads any file as a signal of a chosen length, by default silence at a
+            ///        millisecond per read call.
+            ///
+            /// For the waveform task: a decode that takes long enough to be interrupted, and that can set the
+            /// task's cancel flag at a known point - on its first read, which is inside the decode, or when
+            /// its reader is destroyed, which is after the task has stored the waveform.
+            ///
+            /// For the energy analyzer, which takes a reader: a signal whose level per second is known, a file
+            /// longer than could be held in memory, and a record of how much was asked for at a time.
+            class SlowReadFormat final : public juce::AudioFormat
+            {
+            public:
+                explicit SlowReadFormat(SlowReadState &state)
+                    : juce::AudioFormat{juce::StringRef{"Slow read"}, juce::StringRef{".slowread"}},
+                      m_state{state}
+                {
+                }
+
+                juce::Array<int> getPossibleSampleRates() override
+                {
+                    return {44100};
+                }
+
+                juce::Array<int> getPossibleBitDepths() override
+                {
+                    return {16};
+                }
+
+                bool canDoStereo() override
+                {
+                    return false;
+                }
+
+                bool canDoMono() override
+                {
+                    return true;
+                }
+
+                juce::AudioFormatReader *createReaderFor(juce::InputStream *sourceStream, [[maybe_unused]] bool deleteStreamIfOpeningFails) override
+                {
+                    return new Reader{sourceStream, m_state};
+                }
+
+                std::unique_ptr<juce::AudioFormatWriter> createWriterFor(std::unique_ptr<juce::OutputStream> &, const juce::AudioFormatWriterOptions &) override
+                {
+                    return nullptr;
+                }
+
+            private:
+                struct Reader final : juce::AudioFormatReader
+                {
+                    Reader(juce::InputStream *sourceStream, SlowReadState &state)
+                        : juce::AudioFormatReader{sourceStream, "Slow read"},
+                          m_state{state}
+                    {
+                        sampleRate = state.sampleRate;
+                        bitsPerSample = 16;
+                        lengthInSamples = state.lengthInSamples;
+                        numChannels = state.numChannels;
+                    }
+
+                    ~Reader() override
+                    {
+                        if (m_state.cancelWhenDestroyed != nullptr)
+                        {
+                            *m_state.cancelWhenDestroyed = true;
+                        }
+                        ++m_state.readersDestroyed;
+                    }
+
+                    bool readSamples(
+                        int *const *destChannels, int numDestChannels, int startOffsetInDestBuffer, juce::int64 startSampleInFile, int numSamples) override
+                    {
+                        if (m_state.cancelOnFirstRead != nullptr)
+                        {
+                            *m_state.cancelOnFirstRead = true;
+                        }
+                        if (m_state.throwOnRead)
+                        {
+                            throw std::runtime_error{"thrown by the test reader"};
+                        }
+                        const auto &levels = m_state.levelPerSecond;
+                        for (int channel = 0; channel < numDestChannels; ++channel)
+                        {
+                            if (destChannels[channel] == nullptr)
+                            {
+                                continue;
+                            }
+                            int *dest = destChannels[channel] + startOffsetInDestBuffer;
+                            for (int i = 0; i < numSamples; ++i)
+                            {
+                                if (m_state.writesStopAt >= 0 && startSampleInFile + i >= m_state.writesStopAt)
+                                {
+                                    break;
+                                }
+                                const auto second = static_cast<size_t>((startSampleInFile + i) / 44100);
+                                dest[i] = levels.empty() ? 0 : levels[std::min(second, levels.size() - 1)];
+                            }
+                        }
+                        const auto end = startSampleInFile + numSamples;
+                        if (end > m_state.furthestSampleRead.load())
+                        {
+                            m_state.furthestSampleRead = end;
+                        }
+                        if (numSamples > m_state.largestRead.load())
+                        {
+                            m_state.largestRead = numSamples;
+                        }
+                        if (m_state.sleepMs > 0)
+                        {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(m_state.sleepMs));
+                        }
+                        return true;
+                    }
+
+                    SlowReadState &m_state;
+                };
+
+                SlowReadState &m_state;
+            };
+
             /// @brief Writes frames behind an ID3v2 header that declares less padding than is there.
             ///
             /// The header says its body is @p declaredPadding bytes. After those, @p extraPadding more
@@ -2682,7 +3148,14 @@ namespace jucyaudio
                     kRootEnvVar);
             }
 
-            const auto root = expandPath(configured);
+            /* Absolute from here on: a relative root does not survive the scan, and one check moves the working directory, from where a relative root would
+             * name a different place. */
+            std::error_code absoluteEc;
+            const auto root = std::filesystem::absolute(expandPath(configured), absoluteEc);
+            if (absoluteEc)
+            {
+                return std::format("Could not resolve {}: {}", configured, absoluteEc.message());
+            }
             const auto sentinel = root / kSentinelFile;
 
             // Every filesystem call below gets its own error_code. Sharing one lets a later success
@@ -3013,6 +3486,800 @@ namespace jucyaudio
                 std::vector<unsigned char> goodBack;
                 report.check(theTrackLibrary.loadWaveform(victimId, goodBack).isOk() && goodBack == realOne,
                     "a waveform with samples still reads back unchanged");
+            }
+
+            // --- 5b. Cancelling the waveform task stops the track it is decoding (#138) ---
+            //
+            // The task looked at its cancel flag only between tracks. The wait for the decoder did not,
+            // so a cancel took effect after the current file had decoded and its waveform had been stored.
+            //
+            // Since #193 there is no wait: the task decodes the file itself, a block at a time, where it
+            // used to hand it to an AudioThumbnail from a thread JUCE does not allow that on. The checks
+            // are the same; what stops the decode is now the analyzer's read of the flag between blocks.
+            {
+                using background_tasks::WaveformLoadingTask;
+
+                juce::AudioFormatManager formats138;
+                formats138.registerBasicFormats();
+
+                // Two tracks that have no cached waveform yet; the block above staged one for the first.
+                std::vector<WaveformLoadingTask::WaveformRequest> requests138;
+                for (auto it = std::next(originalIds.begin()); it != originalIds.end() && requests138.size() < 2; ++it)
+                {
+                    requests138.push_back({it->second, albumPath / pathFromString(it->first), true, it->first});
+                }
+                std::vector<unsigned char> stored138;
+                const bool fixture138 = requests138.size() == 2 && std::filesystem::exists(requests138[0].filePath) &&
+                                        std::filesystem::exists(requests138[1].filePath) &&
+                                        !theTrackLibrary.loadWaveform(requests138[0].trackId, stored138).isOk() &&
+                                        !theTrackLibrary.loadWaveform(requests138[1].trackId, stored138).isOk();
+                report.check(fixture138, "#138: two tracks with files and no cached waveform to load");
+
+                if (fixture138)
+                {
+                    // Cancelled from the first progress report. The task raises it after its between-tracks
+                    // check and before it starts on the file, so the only place left to notice is the wait.
+                    {
+                        std::atomic<bool> cancel{false};
+                        bool saidSuccess{true};
+                        std::string message;
+                        auto *task = new WaveformLoadingTask{requests138, formats138};
+                        ILongRunningTask &asTask = *task;
+                        asTask.run(
+                            [&cancel](int, const std::string &)
+                            {
+                                cancel = true;
+                            },
+                            [&saidSuccess, &message](bool success, const std::string &text)
+                            {
+                                saidSuccess = success;
+                                message = text;
+                            },
+                            cancel);
+
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 0 of 2 waveforms",
+                            std::format("#138: a cancel during the first track ends the task there (success {}, \"{}\")", saidSuccess, message));
+                        report.check(task->getSuccessCount() == 0 && task->getFailedTracks().empty(),
+                            std::format("#138: and the track it interrupted is neither loaded nor failed ({} loaded, {} failed)",
+                                task->getSuccessCount(),
+                                task->getFailedTracks().size()));
+                        report.check(!theTrackLibrary.loadWaveform(requests138[0].trackId, stored138).isOk(), "#138: and no waveform was stored for it");
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                    }
+
+                    // The other half: left alone, the same task loads and stores both.
+                    {
+                        std::atomic<bool> noCancel{false};
+                        bool saidSuccess{false};
+                        auto *task = new WaveformLoadingTask{requests138, formats138};
+                        ILongRunningTask &asTask = *task;
+                        asTask.run([](int, const std::string &) {},
+                            [&saidSuccess](bool success, const std::string &)
+                            {
+                                saidSuccess = success;
+                            },
+                            noCancel);
+
+                        report.check(saidSuccess && task->getSuccessCount() == 2 && task->getFailedTracks().empty(),
+                            std::format("#138: a task that is not cancelled loads both ({} loaded, {} failed)",
+                                task->getSuccessCount(),
+                                task->getFailedTracks().size()));
+                        report.check(theTrackLibrary.loadWaveform(requests138[0].trackId, stored138).isOk() && !stored138.empty() &&
+                                         theTrackLibrary.loadWaveform(requests138[1].trackId, stored138).isOk() && !stored138.empty(),
+                            "#138: and both waveforms read back from the cache");
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                    }
+                }
+
+                // The two cases above cancel before the decoder has a file. The next ones put a test format
+                // in the decoder's place: SlowReadFormat reads the track's file as silence, a millisecond
+                // per read, and can cancel at a point it chooses. The last track, which no block above gave
+                // a waveform.
+                const auto slowTrack = std::prev(originalIds.end());
+                const std::vector<WaveformLoadingTask::WaveformRequest> slowRequest{
+                    {slowTrack->second, albumPath / pathFromString(slowTrack->first), true, slowTrack->first}};
+                const bool slowFixture = originalIds.size() >= 4 && std::filesystem::exists(slowRequest[0].filePath) &&
+                                         !theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk();
+                report.check(slowFixture, "#138: a third track with a file and no cached waveform, for the slow decoder");
+
+                if (slowFixture)
+                {
+                    // Takes ownership of the format, as the format manager does.
+                    const auto runWith = [&slowRequest](juce::AudioFormat *format, std::atomic<bool> &cancel, bool &saidSuccess, std::string &message)
+                    {
+                        juce::AudioFormatManager slowFormats;
+                        slowFormats.registerFormat(format, true);
+                        auto *task = new WaveformLoadingTask{slowRequest, slowFormats};
+                        ILongRunningTask &asTask = *task;
+                        asTask.run([](int, const std::string &) {},
+                            [&saidSuccess, &message](bool success, const std::string &text)
+                            {
+                                saidSuccess = success;
+                                message = text;
+                            },
+                            cancel);
+                        const auto counts = std::pair{task->getSuccessCount(), task->getFailedTracks()};
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        return counts;
+                    };
+                    const auto runSlow = [&runWith](SlowReadState &state, std::atomic<bool> &cancel, bool &saidSuccess, std::string &message)
+                    {
+                        return runWith(new SlowReadFormat{state}, cancel, saidSuccess, message);
+                    };
+
+                    // Cancelled by the decoder's first read, with 31 more blocks of 32768 samples to go.
+                    {
+                        std::atomic<bool> cancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 8 * 131072;
+                        state.cancelOnFirstRead = &cancel;
+                        bool saidSuccess{true};
+                        std::string message;
+                        const auto counts = runSlow(state, cancel, saidSuccess, message);
+
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 0 of 1 waveforms" && counts.first == 0 && counts.second.empty(),
+                            std::format("#138: a cancel inside the decode ends the task (success {}, \"{}\", {} loaded, {} failed)",
+                                saidSuccess,
+                                message,
+                                counts.first,
+                                counts.second.size()));
+                        const auto furthest = state.furthestSampleRead.load();
+                        report.check(furthest > 0 && furthest < state.lengthInSamples,
+                            std::format("#138: and the decoder stops part-way through the file (read up to sample {} of {})", furthest, state.lengthInSamples));
+                        report.check(state.readersDestroyed.load() == 1,
+                            std::format("#138: and its reader is gone when the task returns ({} destroyed)", state.readersDestroyed.load()));
+                        report.check(!theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk(),
+                            "#138: and no waveform was stored for the interrupted track");
+                    }
+
+                    // Two failures that say nothing about the audio (#193). The task now sees them itself,
+                    // where the thumbnail used to hide a failed read and decode anything it was given. The
+                    // mix editor drops a track whose failure provesAudioUnusable, so neither may: a read
+                    // fails on a good file when its drive goes away, and a file outside the analyzer's
+                    // limits is not a broken file.
+                    {
+                        std::atomic<bool> neverCancel{false};
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto counts = runWith(new FailingReadFormat, neverCancel, saidSuccess, message);
+                        const bool oneFailure = counts.second.size() == 1;
+                        report.check(saidSuccess && counts.first == 0 && oneFailure && counts.second[0].kind == WaveformLoadingTask::FailureKind::ReadFailed &&
+                                         !WaveformLoadingTask::provesAudioUnusable(counts.second[0].kind),
+                            std::format(
+                                "#193: a read that fails is reported as that, and does not count against the audio (success {}, {} loaded, {} failed: {})",
+                                saidSuccess,
+                                counts.first,
+                                counts.second.size(),
+                                oneFailure ? counts.second[0].reason : std::string{"-"}));
+                    }
+                    {
+                        std::atomic<bool> neverCancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 44100;
+                        state.numChannels = 65535;
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto counts = runSlow(state, neverCancel, saidSuccess, message);
+                        const bool oneFailure = counts.second.size() == 1;
+                        report.check(saidSuccess && counts.first == 0 && oneFailure && counts.second[0].kind == WaveformLoadingTask::FailureKind::Unsupported &&
+                                         !WaveformLoadingTask::provesAudioUnusable(counts.second[0].kind) && state.furthestSampleRead.load() == 0,
+                            std::format("#193: a file outside the decoder's limits is reported as that, unread, and does not count against the audio (success "
+                                        "{}, {} failed: {}; read up to sample {})",
+                                saidSuccess,
+                                counts.second.size(),
+                                oneFailure ? counts.second[0].reason : std::string{"-"},
+                                state.furthestSampleRead.load()));
+                    }
+                    // An exception from inside the decode. It says nothing about the audio either: the
+                    // same handler catches a failed allocation.
+                    {
+                        std::atomic<bool> neverCancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 44100;
+                        state.sleepMs = 0;
+                        state.throwOnRead = true;
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto counts = runSlow(state, neverCancel, saidSuccess, message);
+                        const bool oneFailure = counts.second.size() == 1;
+                        report.check(saidSuccess && counts.first == 0 && oneFailure &&
+                                         counts.second[0].kind == WaveformLoadingTask::FailureKind::AnalysisError &&
+                                         !WaveformLoadingTask::provesAudioUnusable(counts.second[0].kind),
+                            std::format(
+                                "#193: an exception while decoding is reported as that, and does not count against the audio (success {}, {} failed: {})",
+                                saidSuccess,
+                                counts.second.size(),
+                                oneFailure ? counts.second[0].reason : std::string{"-"}));
+                        report.check(!theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk(), "#193: and none of the three stored a waveform");
+                    }
+
+                    // Cancelled when the reader is destroyed, which is when the task is done with the
+                    // file: after it stored the waveform. Too late to stop anything, but the run was
+                    // cancelled and must say so, because a caller acts on the failures of a successful run.
+                    {
+                        std::atomic<bool> cancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = 131072;
+                        state.cancelWhenDestroyed = &cancel;
+                        bool saidSuccess{true};
+                        std::string message;
+                        const auto counts = runSlow(state, cancel, saidSuccess, message);
+
+                        report.check(!saidSuccess && message == "Cancelled. Loaded 1 of 1 waveforms" && counts.first == 1,
+                            std::format("#138: a cancel after the last waveform was stored is still a cancelled run, and counts the waveform (success {}, "
+                                        "\"{}\", {} loaded)",
+                                saidSuccess,
+                                message,
+                                counts.first));
+                        report.check(theTrackLibrary.loadWaveform(slowRequest[0].trackId, stored138).isOk() && !stored138.empty(),
+                            "#138: and that waveform is in the cache");
+                    }
+
+                    // The task where the dialog runs it: on a thread that is not the message thread and
+                    // holds no message-manager lock (#193). A square wave of two seconds this time, so that
+                    // the waveform it stores can be told from an empty one, read back the way the mix
+                    // editor reads it.
+                    //
+                    // JUCE's assertions are counted while it runs. They only exist in a build configured
+                    // with JUCYAUDIO_LOG_JUCE_ASSERTIONS; there, the call the task used to make is made
+                    // first, on the same kind of thread, to show that the count sees what it is for.
+                    {
+                        struct AssertionCounter final : juce::Logger
+                        {
+                            std::atomic<int> assertions{0};
+                            void logMessage(const juce::String &message) override
+                            {
+                                if (message.startsWith("JUCE Assertion failure"))
+                                {
+                                    ++assertions;
+                                }
+                            }
+                        };
+#if JUCE_LOG_ASSERTIONS
+                        const bool assertionsAreLogged = true;
+#else
+                        const bool assertionsAreLogged = false;
+#endif
+                        const auto workerFile = selfTestRoot / "worker193.wav";
+                        const bool written = writeSilentWav(workerFile, 2 * 44100, 16000);
+                        const std::vector<WaveformLoadingTask::WaveformRequest> workerRequest{{slowRequest[0].trackId, workerFile, true, "worker193"}};
+
+                        // The counter is JUCE's logger for the rest of this block. The guard is declared after
+                        // it, so on every way out, a std::thread that could not be started included, the
+                        // previous logger is back before the counter is destroyed.
+                        AssertionCounter counter;
+                        struct RestoreLogger
+                        {
+                            juce::Logger *const previous;
+                            ~RestoreLogger()
+                            {
+                                juce::Logger::setCurrentLogger(previous);
+                            }
+                        } restoreLogger{juce::Logger::getCurrentLogger()};
+                        juce::Logger::setCurrentLogger(&counter);
+
+                        int oldCallAssertions{0};
+                        if (assertionsAreLogged)
+                        {
+                            std::thread oldCall{[&]
+                                {
+                                    juce::AudioThumbnailCache cache{1};
+                                    juce::AudioThumbnail thumbnail{512, formats138, cache};
+                                    thumbnail.setSource(new juce::FileInputSource{juce::File{ui::jucePathFromFs(workerFile)}});
+                                }};
+                            oldCall.join();
+                            oldCallAssertions = counter.assertions.exchange(0);
+                        }
+
+                        bool saidSuccess{false};
+                        int loaded{0};
+                        size_t failed{0};
+                        std::thread worker{[&]
+                            {
+                                std::atomic<bool> neverCancel{false};
+                                auto *task = new WaveformLoadingTask{workerRequest, formats138};
+                                ILongRunningTask &asTask = *task;
+                                asTask.run([](int, const std::string &) {},
+                                    [&saidSuccess](bool success, const std::string &)
+                                    {
+                                        saidSuccess = success;
+                                    },
+                                    neverCancel);
+                                loaded = task->getSuccessCount();
+                                failed = task->getFailedTracks().size();
+                                task->release(REFCOUNT_DEBUG_ARGS);
+                            }};
+                        worker.join();
+                        const auto taskAssertions = counter.assertions.load();
+
+                        report.note(std::format("#193: JUCE assertions are {} in this build", assertionsAreLogged ? "logged" : "not compiled"));
+                        if (assertionsAreLogged)
+                        {
+                            report.check(oldCallAssertions >= 1,
+                                std::format("#193: AudioThumbnail::setSource on a worker thread trips a JUCE assertion, and the count sees it ({})",
+                                    oldCallAssertions));
+                        }
+                        report.check(written && saidSuccess && loaded == 1 && failed == 0 && taskAssertions == 0,
+                            std::format("#193: run on a worker thread, the task loads the waveform and trips no JUCE assertion (success {}, {} loaded, {} "
+                                        "failed, {} assertion(s))",
+                                saidSuccess,
+                                loaded,
+                                failed,
+                                taskAssertions));
+
+                        juce::AudioFormatManager noFormats;
+                        juce::AudioThumbnailCache noCache{1};
+                        juce::AudioThumbnail readBack{512, noFormats, noCache};
+                        const bool gotBlob = theTrackLibrary.loadWaveform(workerRequest[0].trackId, stored138).isOk();
+                        juce::MemoryInputStream blobStream{stored138.data(), stored138.size(), false};
+                        const bool readable = gotBlob && readBack.loadFrom(blobStream);
+                        const auto peak = readable ? readBack.getApproximatePeak() : -1.0f;
+                        report.check(readable && readBack.getNumChannels() == 1 && std::abs(readBack.getTotalLength() - 2.0) < 0.02 &&
+                                         std::abs(peak - 16000.0f / 32768.0f) < 0.02f,
+                            std::format("#193: and what it stored reads back as the file's waveform ({} bytes, {} channel(s), {:.2f} s, peak {:.3f} for a "
+                                        "square wave of {:.3f})",
+                                stored138.size(),
+                                readable ? readBack.getNumChannels() : 0,
+                                readable ? readBack.getTotalLength() : 0.0,
+                                peak,
+                                16000.0f / 32768.0f));
+
+                        std::error_code removeError;
+                        std::filesystem::remove(workerFile, removeError);
+                    }
+                }
+            }
+
+            // --- 5c. Energy analysis decodes a file a block at a time (#137) ---
+            //
+            // It used to read the whole file into one buffer - about 120 MB for five minutes of stereo -
+            // refused anything over 200 million samples for that reason, started two threads per track to
+            // walk the buffer, and looked at the cancel flag only between tracks.
+            {
+                using background_tasks::EnergyAnalysisTask;
+                using background_tasks::EnergyAnalyzer;
+
+                const auto readerFor = [](SlowReadState &state)
+                {
+                    SlowReadFormat format{state};
+                    return std::unique_ptr<juce::AudioFormatReader>{format.createReaderFor(nullptr, true)};
+                };
+
+                // Three and a half seconds of stereo at a quarter, a half, full and a half of the loudest
+                // second. The seconds do not fall on block boundaries, and the last window is a short one.
+                {
+                    SlowReadState state;
+                    state.lengthInSamples = 44100 * 3 + 22050;
+                    state.numChannels = 2;
+                    state.sleepMs = 0;
+                    state.levelPerSecond = {0x10000000, 0x20000000, 0x40000000, 0x20000000};
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob;
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+
+                    const std::vector<float> expected{0.25f, 0.5f, 1.0f, 0.5f};
+                    bool contourMatches = result.energyContour.size() == expected.size();
+                    std::string contourText;
+                    for (size_t i = 0; i < result.energyContour.size(); ++i)
+                    {
+                        contourMatches = contourMatches && i < expected.size() && std::abs(result.energyContour[i] - expected[i]) < 1e-4f;
+                        contourText += std::format("{}{:.4f}", i == 0 ? "" : " ", result.energyContour[i]);
+                    }
+                    report.check(result.isValid && contourMatches,
+                        std::format("#137: the energy of each second is found across block boundaries, relative to the loudest (valid {}, contour {})",
+                            result.isValid,
+                            contourText));
+                    report.check(state.largestRead.load() > 0 && state.largestRead.load() <= 32768 && state.furthestSampleRead.load() == state.lengthInSamples,
+                        std::format("#137: and the file is asked for in blocks, to its end (largest request {} samples, read up to {} of {})",
+                            state.largestRead.load(),
+                            state.furthestSampleRead.load(),
+                            state.lengthInSamples));
+
+                    juce::AudioFormatManager noFormats;
+                    juce::AudioThumbnailCache noCache{1};
+                    juce::AudioThumbnail readBack{512, noFormats, noCache};
+                    juce::MemoryInputStream blobStream{blob.data(), blob.size(), false};
+                    const bool loaded = !blob.empty() && readBack.loadFrom(blobStream);
+                    const auto peak = loaded ? readBack.getApproximatePeak() : -1.0f;
+                    report.check(loaded && readBack.getNumChannels() == 2 && std::abs(readBack.getTotalLength() - 3.5) < 0.02 && std::abs(peak - 0.5f) < 0.02f,
+                        std::format("#137: and the waveform built in the same pass reads back ({} bytes, {} channels, {:.2f} s, peak {:.3f})",
+                            blob.size(),
+                            loaded ? readBack.getNumChannels() : 0,
+                            loaded ? readBack.getTotalLength() : 0.0,
+                            peak));
+                }
+
+                // Longer than the old limit of 200 million samples, which is 75 minutes at 44.1 kHz. With
+                // its waveform: 392579 points of two bytes.
+                {
+                    SlowReadState state;
+                    state.lengthInSamples = 201'000'000;
+                    state.sleepMs = 0;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob;
+                    const auto started = std::chrono::steady_clock::now();
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+                    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                    report.check(result.isValid && result.energyContour.size() == 4558 && state.largestRead.load() <= 32768 && blob.size() > 785'000 &&
+                                     blob.size() < 786'000,
+                        std::format("#137: a file of 201 million samples is analyzed, in blocks, with its waveform (valid {}, {} seconds of contour, largest "
+                                    "request {} samples, {} waveform bytes)",
+                            result.isValid,
+                            result.energyContour.size(),
+                            state.largestRead.load(),
+                            blob.size()));
+                    report.note(std::format("#137: that took {} ms", took));
+                }
+
+                // A reader that reaches the end of the audio early and says nothing: its second block is
+                // reported as read, and only the first 1000 samples of it are written. The level is the
+                // same throughout, so anything found after that point is the first block's samples, left
+                // in a buffer that was used again.
+                {
+                    SlowReadState state;
+                    state.lengthInSamples = 2 * 32768;
+                    state.sleepMs = 0;
+                    state.levelPerSecond = {0x40000000};
+                    state.writesStopAt = 32768 + 1000;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob;
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+
+                    juce::AudioFormatManager noFormats;
+                    juce::AudioThumbnailCache noCache{1};
+                    juce::AudioThumbnail readBack{512, noFormats, noCache};
+                    juce::MemoryInputStream blobStream{blob.data(), blob.size(), false};
+                    float tailLow{-1.0f};
+                    float tailHigh{1.0f};
+                    float headLow{0.0f};
+                    float headHigh{0.0f};
+                    if (!blob.empty() && readBack.loadFrom(blobStream))
+                    {
+                        // Samples 35840 to 65536 are past the written part; 0 to 32768 are the first block.
+                        readBack.getApproximateMinMax(35840.0 / 44100.0, 65536.0 / 44100.0, 0, tailLow, tailHigh);
+                        readBack.getApproximateMinMax(0.0, 32768.0 / 44100.0, 0, headLow, headHigh);
+                    }
+                    // The second window is samples 44100 to 65536, all of them past the written part.
+                    report.check(result.isValid && result.energyContour.size() == 2 && result.energyContour[0] == 1.0f && result.energyContour[1] == 0.0f,
+                        std::format("#137: what a reader reports as read and did not write counts as silence in the energy (valid {}, contour {} {})",
+                            result.isValid,
+                            result.energyContour.size() > 0 ? result.energyContour[0] : -1.0f,
+                            result.energyContour.size() > 1 ? result.energyContour[1] : -1.0f));
+                    // The waveform keeps eight bits a point, so silence reads back to within a step of zero.
+                    report.check(std::abs(tailLow) < 0.02f && std::abs(tailHigh) < 0.02f && headHigh > 0.4f,
+                        std::format(
+                            "#137: and in the waveform (written part peaks at {:.3f}, the rest lies between {:.3f} and {:.3f})", headHigh, tailLow, tailHigh));
+                }
+
+                // Headers that claim more than is analyzed. Each must be refused before anything is sized
+                // from it, which shows as no read at all. The reader raises the cancel flag on its first
+                // read, so an analyzer that did start on one of these stops after a block.
+                {
+                    struct Claim
+                    {
+                        const char *what;
+                        juce::int64 lengthInSamples;
+                        double sampleRate;
+                        unsigned int numChannels;
+                        bool withWaveform;
+                    };
+                    const Claim claims[]{
+                        {"a length of 2^62 samples", juce::int64{1} << 62, 44100.0, 1, true},
+                        {"eight hours and a second", juce::int64{44100} * (8 * 3600 + 1), 44100.0, 1, false},
+                        {"65535 channels", 44100, 44100.0, 65535, true},
+                        {"a sample rate of 4294967295 Hz", 44100, 4294967295.0, 2, true},
+                        {"a sample rate of 0 Hz", 44100, 0.0, 2, true},
+                        {"a sample rate that is not a number", 44100, std::numeric_limits<double>::quiet_NaN(), 2, true},
+                        {"a waveform of 67 MB (46 minutes, 16 channels at 400 kHz)", juce::int64{1'100'000'000}, 400'000.0, 16, true},
+                    };
+                    for (const auto &claim : claims)
+                    {
+                        std::atomic<bool> cancel{false};
+                        SlowReadState state;
+                        state.lengthInSamples = claim.lengthInSamples;
+                        state.sampleRate = claim.sampleRate;
+                        state.numChannels = claim.numChannels;
+                        state.sleepMs = 0;
+                        state.cancelOnFirstRead = &cancel;
+                        auto reader = readerFor(state);
+                        std::vector<unsigned char> blob{0xFF};
+                        const auto result = EnergyAnalyzer::analyzeReader(*reader, claim.withWaveform ? &blob : nullptr, &cancel);
+                        report.check(!result.isValid && state.furthestSampleRead.load() == 0 && (!claim.withWaveform || blob.empty()),
+                            std::format("#137: a file that claims {} is refused before it is read (valid {}, read up to sample {})",
+                                claim.what,
+                                result.isValid,
+                                state.furthestSampleRead.load()));
+                    }
+                }
+
+                // A file of one block, cancelled during its only read: there is no next block to stop at.
+                {
+                    std::atomic<bool> cancel{false};
+                    SlowReadState state;
+                    state.lengthInSamples = 1000;
+                    state.sleepMs = 0;
+                    state.cancelOnFirstRead = &cancel;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob, &cancel);
+                    report.check(!result.isValid && blob.empty() && state.furthestSampleRead.load() == 1000,
+                        std::format("#137: a cancel during the last block gives no result either (valid {}, {} waveform bytes, read up to {} of {})",
+                            result.isValid,
+                            blob.size(),
+                            state.furthestSampleRead.load(),
+                            state.lengthInSamples));
+                }
+
+                // A file that cannot be opened leaves nothing in the waveform it was handed.
+                {
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeFile(albumPath / "not-here-137.wav", &blob);
+                    report.check(!result.isValid && blob.empty(),
+                        std::format("#137: a file that is not there gives no analysis and an empty waveform (valid {}, {} waveform bytes)",
+                            result.isValid,
+                            blob.size()));
+                }
+
+                // Cancelled by the reader's first read. The flag is looked at before every block, so the
+                // first block is the only one.
+                {
+                    std::atomic<bool> cancel{false};
+                    SlowReadState state;
+                    state.lengthInSamples = 100 * 32768;
+                    state.sleepMs = 0;
+                    state.cancelOnFirstRead = &cancel;
+                    auto reader = readerFor(state);
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob, &cancel);
+                    report.check(!result.isValid && blob.empty() && state.furthestSampleRead.load() == 32768,
+                        std::format("#137: a cancel during a file stops the analysis at the next block (valid {}, {} waveform bytes, read up to {} of {})",
+                            result.isValid,
+                            blob.size(),
+                            state.furthestSampleRead.load(),
+                            state.lengthInSamples));
+                }
+
+                // A reader that opens and then cannot decode.
+                {
+                    FailingReadFormat failing;
+                    std::unique_ptr<juce::AudioFormatReader> reader{failing.createReaderFor(nullptr, true)};
+                    std::vector<unsigned char> blob{0xFF};
+                    const auto result = EnergyAnalyzer::analyzeReader(*reader, &blob);
+                    report.check(!result.isValid && blob.empty(),
+                        std::format(
+                            "#137: a file that fails to decode gives no analysis and no waveform (valid {}, {} waveform bytes)", result.isValid, blob.size()));
+                }
+
+                // The task, on a track of the scratch library that has a waveform (from the #138 block)
+                // and no energy data yet.
+                const auto trackName = std::prev(originalIds.end())->first;
+                const auto energyTrack = [&]
+                {
+                    return tracksUnder(db, rootFolderId)[trackName];
+                };
+                const bool taskFixture = energyTrack().trackId > 0 && !EnergyAnalyzer::hasValidCachedData(energyTrack());
+                report.check(taskFixture, "#137: a track with a file and no energy data");
+                if (taskFixture)
+                {
+                    const auto runTask = [&](bool cancelAtFirstReport, bool &saidSuccess, std::string &message)
+                    {
+                        std::atomic<bool> cancel{false};
+                        auto *task = new EnergyAnalysisTask{{energyTrack()}};
+                        task->run(
+                            [&cancel, cancelAtFirstReport](int, const std::string &)
+                            {
+                                if (cancelAtFirstReport)
+                                {
+                                    cancel = true;
+                                }
+                            },
+                            [&saidSuccess, &message](bool success, const std::string &text)
+                            {
+                                saidSuccess = success;
+                                message = text;
+                            },
+                            cancel);
+                        const auto analyzed = task->getTracksAnalyzedCount();
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        return analyzed;
+                    };
+
+                    // Cancelled from the progress report the task raises before it starts on the file,
+                    // which is after its own between-tracks check. It used to analyze and store the track,
+                    // and with one track in the list report success.
+                    {
+                        bool saidSuccess{true};
+                        std::string message;
+                        const auto analyzed = runTask(true, saidSuccess, message);
+                        report.check(!saidSuccess && message == "Analysis cancelled" && analyzed == 0 && !EnergyAnalyzer::hasValidCachedData(energyTrack()),
+                            std::format("#137: a cancel while the task is on a track ends it without storing that track (success {}, \"{}\", {} analyzed, "
+                                        "energy data stored: {})",
+                                saidSuccess,
+                                message,
+                                analyzed,
+                                EnergyAnalyzer::hasValidCachedData(energyTrack())));
+                    }
+                    {
+                        bool saidSuccess{false};
+                        std::string message;
+                        const auto analyzed = runTask(false, saidSuccess, message);
+                        report.check(saidSuccess && analyzed == 1 && EnergyAnalyzer::hasValidCachedData(energyTrack()),
+                            std::format("#137: left alone, the task analyzes and stores it (success {}, \"{}\", {} analyzed, energy data stored: {})",
+                                saidSuccess,
+                                message,
+                                analyzed,
+                                EnergyAnalyzer::hasValidCachedData(energyTrack())));
+                    }
+                }
+            }
+
+            // --- 5d. Task dialogs are closed, and their workers finished, before the main window goes (#196) ---
+            //
+            // A task dialog is a desktop window of its own. Quitting destroyed the main window and left a
+            // running dialog where it was, with its worker still using what the task had borrowed from the
+            // main window's components. TaskDialog::closeAll is what shutdown now calls first.
+            {
+                // Runs until it is cancelled, then looks at what it borrowed. "owner" stands for the
+                // component a real task takes a reference from.
+                struct BorrowingTask final : ILongRunningTask
+                {
+                    BorrowingTask(const std::atomic<bool> &ownerAlive, std::atomic<int> &finishedWithOwnerAlive, std::atomic<int> &finishedWithOwnerGone)
+                        : ILongRunningTask{"SelfTest borrowing task", true},
+                          m_ownerAlive{ownerAlive},
+                          m_finishedWithOwnerAlive{finishedWithOwnerAlive},
+                          m_finishedWithOwnerGone{finishedWithOwnerGone}
+                    {
+                    }
+
+                    void run(ProgressCallback, CompletionCallback completionCb, std::atomic<bool> &shouldCancel) override
+                    {
+                        while (!shouldCancel.load())
+                        {
+                            std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                        }
+                        // What a worker does after a cancel: one more use of what it was given.
+                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                        ++(m_ownerAlive.load() ? m_finishedWithOwnerAlive : m_finishedWithOwnerGone);
+                        completionCb(false, "cancelled");
+                    }
+
+                    const std::atomic<bool> &m_ownerAlive;
+                    std::atomic<int> &m_finishedWithOwnerAlive;
+                    std::atomic<int> &m_finishedWithOwnerGone;
+                };
+                const auto windowsNamed = [](const juce::String &prefix)
+                {
+                    int count = 0;
+                    for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                    {
+                        if (auto *window = juce::TopLevelWindow::getTopLevelWindow(i); window != nullptr && window->getName().startsWith(prefix))
+                        {
+                            ++count;
+                        }
+                    }
+                    return count;
+                };
+
+                std::atomic<bool> ownerAlive{true};
+                std::atomic<int> finishedWithOwnerAlive{0};
+                std::atomic<int> finishedWithOwnerGone{0};
+                for (const auto *title : {"SelfTest 196 a", "SelfTest 196 b"})
+                {
+                    auto *task = new BorrowingTask{ownerAlive, finishedWithOwnerAlive, finishedWithOwnerGone};
+                    ui::TaskDialog::launch(title, task);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                }
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+                const auto openBefore = windowsNamed("SelfTest 196");
+                report.check(openBefore == 2 && finishedWithOwnerAlive.load() + finishedWithOwnerGone.load() == 0,
+                    std::format("#196: two task dialogs are open and their tasks are running ({} window(s), {} task(s) finished)",
+                        openBefore,
+                        finishedWithOwnerAlive.load() + finishedWithOwnerGone.load()));
+
+                // Shutdown's order: the dialogs first, then what their tasks borrowed from.
+                ui::TaskDialog::closeAll();
+                const auto finishedAtReturn = finishedWithOwnerAlive.load() + finishedWithOwnerGone.load();
+                const auto openAtReturn = windowsNamed("SelfTest 196");
+                ownerAlive = false;
+
+                report.check(openAtReturn == 0 && finishedAtReturn == 2,
+                    std::format("#196: closeAll returns with every dialog gone and every worker finished ({} window(s) left, {} of 2 task(s) finished)",
+                        openAtReturn,
+                        finishedAtReturn));
+
+                // Had a dialog been left, its worker would still be running here, after the owner. Close what
+                // is left the ordinary way, so that the count is final and nothing outlives this block.
+                for (int i = juce::TopLevelWindow::getNumTopLevelWindows(); --i >= 0;)
+                {
+                    if (auto *window = dynamic_cast<juce::DocumentWindow *>(juce::TopLevelWindow::getTopLevelWindow(i));
+                        window != nullptr && window->getName().startsWith("SelfTest 196"))
+                    {
+                        window->closeButtonPressed();
+                    }
+                }
+                for (int waited = 0; waited < 100 && finishedWithOwnerAlive.load() + finishedWithOwnerGone.load() < 2; ++waited)
+                {
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                }
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                report.check(finishedWithOwnerGone.load() == 0 && finishedWithOwnerAlive.load() == 2,
+                    std::format("#196: so no task used what it borrowed after its owner was gone ({} did, {} did not)",
+                        finishedWithOwnerGone.load(),
+                        finishedWithOwnerAlive.load()));
+            }
+
+            // --- 5e. A dialog whose worker thread cannot be started reports a failed task and leaks nothing (#198) ---
+            //
+            // std::thread throws when the system has no thread to give. That used to leave the dialog's
+            // constructor, which skipped the release of the dialog's reference and the one the caller does
+            // after launch().
+            {
+                struct CountingTask final : ILongRunningTask
+                {
+                    CountingTask(std::atomic<int> &ran, std::atomic<int> &destroyed)
+                        : ILongRunningTask{"SelfTest unstartable task", true},
+                          m_ran{ran},
+                          m_destroyed{destroyed}
+                    {
+                    }
+                    ~CountingTask() override
+                    {
+                        ++m_destroyed;
+                    }
+
+                    void run(ProgressCallback, CompletionCallback completionCb, std::atomic<bool> &) override
+                    {
+                        ++m_ran;
+                        completionCb(true, "done");
+                    }
+
+                    std::atomic<int> &m_ran;
+                    std::atomic<int> &m_destroyed;
+                };
+
+                std::atomic<int> ran{0};
+                std::atomic<int> destroyed{0};
+                int completions{0};
+                bool completedWithSuccess{false};
+                bool launchThrew{false};
+
+                auto *task = new CountingTask{ran, destroyed};
+                ui::TaskDialog::failNextWorkerStartForTesting = true;
+                try
+                {
+                    ui::TaskDialog::launch("SelfTest 198",
+                        task,
+                        ui::TaskDialog::AutoCloseMode::NoAutoClose,
+                        500,
+                        nullptr,
+                        [&completions, &completedWithSuccess](bool success)
+                        {
+                            ++completions;
+                            completedWithSuccess = success;
+                        });
+                }
+                catch (const std::exception &)
+                {
+                    launchThrew = true;
+                }
+                // What every caller does after launch(). An exception out of launch() skips it there.
+                if (!launchThrew)
+                {
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                }
+                ui::TaskDialog::failNextWorkerStartForTesting = false;
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+
+                report.check(!launchThrew && completions == 1 && !completedWithSuccess && ran.load() == 0,
+                    std::format("#198: a dialog without a worker reports one failed completion and throws nothing (threw: {}, {} completion(s), success: {}, "
+                                "task ran {} time(s))",
+                        launchThrew,
+                        completions,
+                        completedWithSuccess,
+                        ran.load()));
+
+                ui::TaskDialog::closeAll();
+                report.check(destroyed.load() == 1, std::format("#198: and its task is destroyed with the dialog ({} destroyed)", destroyed.load()));
             }
 
             // --- 6. Renaming a genre reaches the vocabulary and every album that uses it. ---
@@ -3776,6 +5043,295 @@ namespace jucyaudio
 
                     mixes.removeMix(durationMix.mixId);
                 }
+
+                // #120, #109: after a removal, Smart Automix recalculates the transitions at the boundaries the
+                // removal created, and only those. A, B and X/C are three fixture tracks; A and B get valid
+                // cached energy analysis, so a recalculation moves A's attachTo off 1234 ms and B's attachFrom
+                // off 777 ms. Rows whose values stay are rows that were left alone. The tracks are read again here:
+                // checks above remove some of the fixtures.
+                std::vector<TrackId> currentIds;
+                for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
+                {
+                    currentIds.push_back(entry.second.trackId);
+                }
+                if (currentIds.size() >= 3)
+                {
+                    const auto trackA = currentIds[0];
+                    const auto trackB = currentIds[1];
+                    const auto trackOther = currentIds[2];
+                    SqliteDatabase side;
+                    const bool sideOpen = side.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                    // The tracks' own energy columns, put back afterwards for the sections below.
+                    const bool backedUp = sideOpen && side.execute(std::format("CREATE TABLE selftest_energy_backup AS SELECT track_id, intro_end, "
+                                                                               "outro_start, beat_locations_json FROM Tracks WHERE track_id IN ({}, {})",
+                                                          trackA,
+                                                          trackB));
+                    background_tasks::EnergyAnalysisResult energy{};
+                    energy.energyContour = {0.2f, 0.9f};
+                    energy.isValid = true;
+                    const auto energyJson = energy.toJson().dump();
+                    auto &trackDb = theTrackLibrary.getTrackDatabase();
+                    const bool analysed = backedUp && trackDb.updateTrackEnergyData(trackA, Duration_t{500}, Duration_t{1500}, energyJson).isOk() &&
+                                          trackDb.updateTrackEnergyData(trackB, Duration_t{500}, Duration_t{1500}, energyJson).isOk();
+                    const bool smartBefore = config::theSettings.mixEditingSettings.useSmartAutomix.get();
+                    config::theSettings.mixEditingSettings.useSmartAutomix.set(true);
+                    report.check(analysed, "#120: two tracks were given energy analysis for the recalculation");
+
+                    const auto row = [](TrackId trackId, int order)
+                    {
+                        MixTrack mixTrack{};
+                        mixTrack.trackId = trackId;
+                        mixTrack.orderInMix = order;
+                        mixTrack.attachFrom = Duration_t{777};
+                        mixTrack.attachTo = Duration_t{1234};
+                        return mixTrack;
+                    };
+                    const auto attachText = [](const std::vector<MixTrack> &rows)
+                    {
+                        std::string text;
+                        for (const auto &r : rows)
+                        {
+                            text += std::format("{}[{}..{}]", text.empty() ? "" : " ", r.attachFrom.count(), r.attachTo.count());
+                        }
+                        return text;
+                    };
+
+                    // #120: [A1 X B1 A2 B2] without X. The new boundary is A1 -> B1; B1 -> A2 and A2 -> B2 were there
+                    // before. Through each of the three removals, which delete and renumber on their own and then
+                    // share the recalculation.
+                    const auto removeX = [&](const std::string &how, const std::function<bool(MixId, const std::vector<MixTrack> &)> &remove)
+                    {
+                        MixInfo pairMix{};
+                        pairMix.name = "SelfTest Repeated Pair Mix";
+                        std::vector<MixTrack> pairRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2), row(trackA, 3), row(trackB, 4)};
+                        const bool made = mixes.createOrUpdateMix(pairMix, pairRows) && pairMix.mixId > 0;
+                        const bool removed = made && remove(pairMix.mixId, mixes.getMixTracks(pairMix.mixId));
+                        const auto after = mixes.getMixTracks(pairMix.mixId);
+                        report.check(
+                            removed && after.size() == 4, std::format("#120 ({}): X could be removed from [A1 X B1 A2 B2] ({} rows left)", how, after.size()));
+                        if (after.size() == 4)
+                        {
+                            report.check(after[0].attachTo != Duration_t{1234} && after[1].attachFrom != Duration_t{777},
+                                std::format("#120 ({}): the new boundary A1 -> B1 is recalculated ({})", how, attachText(after)));
+                            report.check(after[1].attachTo == Duration_t{1234} && after[2].attachFrom == Duration_t{777} &&
+                                             after[2].attachTo == Duration_t{1234} && after[3].attachFrom == Duration_t{777} &&
+                                             after[3].attachTo == Duration_t{1234},
+                                std::format(
+                                    "#120 ({}): and the boundaries that were there before - B1 -> A2, A2 -> B2 - are left alone ({})", how, attachText(after)));
+                        }
+                        if (made)
+                        {
+                            mixes.removeMix(pairMix.mixId);
+                        }
+                    };
+                    if (analysed)
+                    {
+                        removeX("by position",
+                            [&mixes](MixId mixId, const std::vector<MixTrack> &)
+                            {
+                                return mixes.removeTrackFromMixAtOrder(mixId, 1);
+                            });
+                        removeX("by track id",
+                            [&mixes, trackOther](MixId mixId, const std::vector<MixTrack> &)
+                            {
+                                return mixes.removeTrackFromMix(mixId, trackOther);
+                            });
+                        removeX("as the mix view removes rows",
+                            [&mixes](MixId mixId, const std::vector<MixTrack> &rows)
+                            {
+                                return rows.size() == 5 && mixes.removeTracksFromMixAtOrders(mixId, {rows[1]});
+                            });
+                    }
+
+                    // #178: A's analysis no longer matches the track - its outro marker lies past the end, as after a
+                    // rescan found the file shorter - and A's saved attachTo (3500 ms) lies past the end of the 2000 ms
+                    // file too. A removal that puts A next to B gives that boundary the fixed fallback, inside both
+                    // files; a new automix gives the pair the fallback with the crossfade it was asked for.
+                    if (analysed)
+                    {
+                        const bool stale = trackDb.updateTrackEnergyData(trackA, Duration_t{500}, Duration_t{86'400'000}, energyJson).isOk();
+                        const auto infoA = trackDb.getTrackById(trackA);
+                        const auto infoB = trackDb.getTrackById(trackB);
+                        const bool staged = stale && infoA && infoB;
+                        using background_tasks::TransitionCalculator;
+                        using background_tasks::TransitionResult;
+
+                        MixInfo staleMix{};
+                        staleMix.name = "SelfTest Stale Analysis Mix";
+                        std::vector<MixTrack> staleRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2)};
+                        staleRows[0].attachTo = Duration_t{3500};
+                        const bool made = staged && mixes.createOrUpdateMix(staleMix, staleRows) && staleMix.mixId > 0;
+                        const bool removed = made && mixes.removeTrackFromMixAtOrder(staleMix.mixId, 1);
+                        const auto after = mixes.getMixTracks(staleMix.mixId);
+                        const auto recalculated =
+                            staged ? TransitionCalculator::calculateFallback(infoA->duration, infoB->duration, Duration_t{5000}) : TransitionResult{};
+                        report.check(removed && after.size() == 2 && after[0].attachTo == recalculated.attachToA && after[0].attachTo < infoA->duration &&
+                                         after[1].attachFrom == recalculated.attachFromB,
+                            std::format("#178: a recalculation gives a boundary the fallback when A's analysis does not match the track ({}; expected A "
+                                        "to {} ms, B from {} ms)",
+                                attachText(after),
+                                recalculated.attachToA.count(),
+                                recalculated.attachFromB.count()));
+                        if (made)
+                        {
+                            mixes.removeMix(staleMix.mixId);
+                        }
+
+                        // 300 ms: below the quarter of a 2000 ms track that the fallback caps a crossfade at, so the
+                        // result shows whose crossfade was used.
+                        MixInfo autoMix{};
+                        autoMix.name = "SelfTest Stale Analysis Automix";
+                        std::vector<MixTrack> autoRows;
+                        const bool autoMade = staged && mixes.createAndSaveAutoMix({*infoA, *infoB}, autoMix, autoRows, WorkingSetId{0}, Duration_t{300});
+                        const auto expected =
+                            staged ? TransitionCalculator::calculateFallback(infoA->duration, infoB->duration, Duration_t{300}) : TransitionResult{};
+                        report.check(autoMade && autoRows.size() == 2 && expected.crossfadeDuration == Duration_t{300} &&
+                                         autoRows[0].attachTo == expected.attachToA && autoRows[1].attachFrom == expected.attachFromB,
+                            std::format("#178: a new automix gives that pair the fallback with its own crossfade ({}; expected A to {} ms, B from {} ms)",
+                                attachText(autoRows),
+                                expected.attachToA.count(),
+                                expected.attachFromB.count()));
+                        if (autoMix.mixId > 0)
+                        {
+                            mixes.removeMix(autoMix.mixId);
+                        }
+                        // The Create Mix dialog appending B to a mix that ends in A: the same fallback, applied to the row
+                        // already in the mix and saved. A's envelope is moved with its attach point and stays in the file.
+                        MixInfo appendMix{};
+                        appendMix.name = "SelfTest Stale Analysis Append";
+                        std::vector<MixTrack> appendRows(1);
+                        appendRows[0].trackId = trackA;
+                        appendRows[0].orderInMix = 0;
+                        appendRows[0].attachFrom = Duration_t{0};
+                        appendRows[0].attachTo = staged ? infoA->duration : Duration_t{0};
+                        appendRows[0].envelopePoints = {{Duration_t{0}, VOLUME_NORMALIZATION}, {appendRows[0].attachTo, VOLUME_NORMALIZATION}};
+                        const bool appendMade = staged && mixes.createOrUpdateMix(appendMix, appendRows) && appendMix.mixId > 0;
+                        int appendCalls = 0;
+                        bool appendSucceeded = false;
+                        if (appendMade)
+                        {
+                            jucyaudio::ui::CreateMixDialogComponent dialog{{*infoB},
+                                WorkingSetId{0},
+                                [&appendCalls, &appendSucceeded](bool success, const MixInfo &)
+                                {
+                                    ++appendCalls;
+                                    appendSucceeded = success;
+                                }};
+                            jucyaudio::ui::CreateMixDialogTestAccess::finishAppendToMix(dialog, appendMix);
+                        }
+                        const auto appended = mixes.getMixTracks(appendMix.mixId);
+                        const bool envelopeInFile = appended.size() == 2 && !appended[0].envelopePoints.empty() &&
+                                                    std::ranges::all_of(appended[0].envelopePoints,
+                                                        [&infoA](const EnvelopePoint &point)
+                                                        {
+                                                            return point.time >= Duration_t{0} && point.time <= infoA->duration;
+                                                        });
+                        std::string envelopeText;
+                        if (appended.size() == 2)
+                        {
+                            for (const auto &point : appended[0].envelopePoints)
+                            {
+                                envelopeText += std::format("{}{}@{}", envelopeText.empty() ? "" : " ", point.volume, point.time.count());
+                            }
+                        }
+                        report.check(appendCalls == 1 && appendSucceeded && appended.size() == 2 && appended[0].attachTo == recalculated.attachToA &&
+                                         appended[1].trackId == trackB && appended[1].attachFrom == recalculated.attachFromB && envelopeInFile,
+                            std::format("#178: the Create Mix dialog appends B with the fallback and saves it ({}; expected A to {} ms, B from {} ms; A's "
+                                        "envelope: {})",
+                                attachText(appended),
+                                recalculated.attachToA.count(),
+                                recalculated.attachFromB.count(),
+                                envelopeText));
+                        if (appendMix.mixId > 0)
+                        {
+                            mixes.removeMix(appendMix.mixId);
+                        }
+
+                        report.check(trackDb.updateTrackEnergyData(trackA, Duration_t{500}, Duration_t{1500}, energyJson).isOk(),
+                            "#178: A's analysis was put back for the checks below");
+                    }
+
+                    // A recalculated row whose write changes nothing - here a trigger that ignores the update of the
+                    // row now at position 1, B1, after A1's write went through - fails the removal, and the whole
+                    // removal is rolled back: the mix is as it was.
+                    if (analysed)
+                    {
+                        MixInfo ignoredMix{};
+                        ignoredMix.name = "SelfTest Ignored Rewrite Mix";
+                        std::vector<MixTrack> ignoredRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2), row(trackA, 3), row(trackB, 4)};
+                        const bool made = mixes.createOrUpdateMix(ignoredMix, ignoredRows) && ignoredMix.mixId > 0;
+                        const auto before = mixes.getMixTracks(ignoredMix.mixId);
+                        const bool armed = made && side.execute(std::format("CREATE TRIGGER selftest_ignore_rewrite BEFORE UPDATE OF mix_data ON MixTracks "
+                                                                            "WHEN OLD.mix_id = {} AND OLD.order_in_mix = 1 BEGIN SELECT RAISE(IGNORE); END;",
+                                                       ignoredMix.mixId));
+                        const bool removed = armed && mixes.removeTrackFromMixAtOrder(ignoredMix.mixId, 1);
+                        std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_ignore_rewrite;");
+                        const auto after = mixes.getMixTracks(ignoredMix.mixId);
+                        const auto sameRows = [](const std::vector<MixTrack> &left, const std::vector<MixTrack> &right)
+                        {
+                            return left.size() == right.size() && std::ranges::equal(left,
+                                                                      right,
+                                                                      [](const MixTrack &l, const MixTrack &r)
+                                                                      {
+                                                                          return l.trackId == r.trackId && l.orderInMix == r.orderInMix &&
+                                                                                 l.attachFrom == r.attachFrom && l.attachTo == r.attachTo;
+                                                                      });
+                        };
+                        report.check(armed && !removed && before.size() == 5 && sameRows(after, before),
+                            std::format("#120: a recalculated row whose write changes nothing fails the removal, and the mix is as it was "
+                                        "(armed={}, removed={}, {} rows: {})",
+                                armed,
+                                removed,
+                                after.size(),
+                                attachText(after)));
+                        if (made)
+                        {
+                            mixes.removeMix(ignoredMix.mixId);
+                        }
+                    }
+
+                    // #109: a damaged mix with two A rows at position 0, then C, then B. Removing C makes the second
+                    // A row and B neighbours; only that A row may change, not both rows at its position.
+                    if (analysed)
+                    {
+                        MixInfo damagedMix{};
+                        damagedMix.name = "SelfTest Shared Position Mix";
+                        std::vector<MixTrack> damagedRows{row(trackA, 0), row(trackOther, 1), row(trackB, 2)};
+                        const bool made = mixes.createOrUpdateMix(damagedMix, damagedRows) && damagedMix.mixId > 0;
+                        const bool duplicated = made && side.execute(std::format("INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) "
+                                                                                 "SELECT mix_id, track_id, order_in_mix, mix_data FROM MixTracks "
+                                                                                 "WHERE mix_id = {} AND order_in_mix = 0",
+                                                            damagedMix.mixId));
+                        const bool removed = duplicated && mixes.removeTrackFromMixAtOrder(damagedMix.mixId, 1);
+                        const auto after = mixes.getMixTracks(damagedMix.mixId);
+                        report.check(removed && after.size() == 3,
+                            std::format("#109: C could be removed from a mix holding two A rows at position 0 ({} rows left)", after.size()));
+                        if (after.size() == 3)
+                        {
+                            report.check(
+                                after[0].attachTo == Duration_t{1234} && after[1].attachTo != Duration_t{1234} && after[2].attachFrom != Duration_t{777},
+                                std::format("#109: only the A row next to B is recalculated, not every row at its position ({})", attachText(after)));
+                        }
+                        if (made)
+                        {
+                            mixes.removeMix(damagedMix.mixId);
+                        }
+                    }
+
+                    config::theSettings.mixEditingSettings.useSmartAutomix.set(smartBefore);
+                    if (backedUp)
+                    {
+                        const bool restored = side.execute("UPDATE Tracks SET intro_end = b.intro_end, outro_start = b.outro_start, "
+                                                           "beat_locations_json = b.beat_locations_json FROM selftest_energy_backup AS b "
+                                                           "WHERE Tracks.track_id = b.track_id") &&
+                                              side.execute("DROP TABLE selftest_energy_backup");
+                        report.check(restored, "#120: the two tracks' energy columns were put back");
+                    }
+                }
+                else
+                {
+                    report.check(false, std::format("#120: three fixture tracks for the recalculation checks ({})", currentIds.size()));
+                }
             }
 
             // --- 8. A forced rescan refreshes rows instead of colliding with them. ---
@@ -3897,6 +5453,546 @@ namespace jucyaudio
                         std::format("nor the title - an empty tag object from a file that would not decode is not an answer (title is now '{}')",
                             afterTruncation->title));
                     report.check(afterTruncation->filesize_bytes == 0, "while the size the filesystem reports is written, because that much was read");
+                }
+            }
+
+            // --- 8a. A save whose tags cannot be written fails as a whole (#171). ---
+            //
+            // saveTrackInfo replaces a track's tags by deleting them and inserting the new list, and ignored a failed
+            // insert: it committed the row without its tags and reported success. A trigger refuses one tag - the second
+            // of two, so a tag insert has already gone through when it fails. The whole save must roll back: row
+            // fields, the delete, the first insert, and for a new track the row itself and the id it would have had.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                auto &tags = db.getTagManager();
+                const auto kept = tags.getOrCreateTagId("SelfTest Kept Tag");
+                const auto refused = tags.getOrCreateTagId("SelfTest Refused Tag");
+                auto track = ids.empty() ? std::optional<TrackInfo>{} : db.getTrackById(ids.begin()->second);
+                bool tagged = false;
+                if (track && kept && refused)
+                {
+                    track->tag_ids = {*kept};
+                    tagged = db.saveTrackInfo(*track).isOk();
+                }
+                const auto tagsBefore = track ? db.getTrackTags(track->trackId) : std::vector<TagId>{};
+                report.check(tagged && tagsBefore == std::vector<TagId>{*kept}, "#171: a track was given one tag");
+                if (tagged && tagsBefore == std::vector<TagId>{*kept})
+                {
+                    SqliteDatabase side;
+                    const bool armed = side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                       side.execute(std::format("CREATE TRIGGER selftest_refuse_tag BEFORE INSERT ON TrackTags WHEN NEW.tag_id = {} "
+                                                                "BEGIN SELECT RAISE(ABORT, 'selftest refuses the tag'); END;",
+                                           *refused));
+                    report.check(armed, "#171: inserting one particular tag could be made to fail");
+
+                    // An existing track: a changed title and the tag list [kept, refused].
+                    const auto titleBefore = track->title;
+                    auto changed = *track;
+                    changed.title = "SelfTest #171 title that must not be saved";
+                    changed.tag_ids = {*kept, *refused};
+                    const auto updated = db.saveTrackInfo(changed);
+                    const auto afterUpdate = db.getTrackById(track->trackId);
+                    report.check(armed && !updated.isOk() && updated.errorMessage.find("selftest refuses the tag") != std::string::npos,
+                        std::format("#171: a save whose tags cannot be written fails, and says why ('{}')", updated.errorMessage));
+                    report.check(afterUpdate && afterUpdate->title == titleBefore && db.getTrackTags(track->trackId) == tagsBefore,
+                        std::format("#171: and the track keeps its title and the tag it had ('{}', {} tag(s))",
+                            afterUpdate ? afterUpdate->title : std::string{"(gone)"},
+                            db.getTrackTags(track->trackId).size()));
+
+                    // A new track: the failed save leaves no row and no id, and the same object can be saved again.
+                    auto fresh = *track;
+                    fresh.trackId = -1;
+                    fresh.filename = "selftest-171-new-track.wav";
+                    fresh.tag_ids = {*kept, *refused};
+                    const auto inserted = db.saveTrackInfo(fresh);
+                    const auto rowsNamed = [&side]()
+                    {
+                        SqliteStatement count{side, "SELECT COUNT(*) FROM Tracks WHERE filename = 'selftest-171-new-track.wav';"};
+                        return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                    };
+                    const auto rowsAfterFailure = rowsNamed();
+                    report.check(!inserted.isOk() && fresh.trackId == -1 && rowsAfterFailure == 0,
+                        std::format("#171: a new track whose tags cannot be written leaves no row and keeps no id (id {}, {} row(s))",
+                            fresh.trackId,
+                            rowsAfterFailure));
+
+                    std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_refuse_tag;");
+                    const auto retried = db.saveTrackInfo(fresh);
+                    const auto retriedTags = fresh.trackId > 0 ? db.getTrackTags(fresh.trackId) : std::vector<TagId>{};
+                    report.check(retried.isOk() && fresh.trackId > 0 && rowsNamed() == 1 && retriedTags.size() == 2,
+                        std::format("#171: and the same object saves once the tags can be written (id {}, {} tag(s))", fresh.trackId, retriedTags.size()));
+                    // #125: deleting a track from the library takes its working-set and mix rows with it, through the
+                    // foreign keys' ON DELETE CASCADE, and the mix's stored summary follows. The new track is put in a
+                    // working set and in a mix with one other track, then deleted.
+                    if (fresh.trackId > 0)
+                    {
+                        WorkingSetInfo holding{};
+                        const bool inSet =
+                            theTrackLibrary.getWorkingSetManager().createWorkingSetFromTrackInfos({fresh}, "SelfTest #125 set", holding) && holding.id > 0;
+                        MixInfo mix{};
+                        mix.name = "SelfTest #125 mix";
+                        std::vector<MixTrack> mixTracks(2);
+                        mixTracks[0].trackId = track->trackId;
+                        mixTracks[0].orderInMix = 0;
+                        mixTracks[1].trackId = fresh.trackId;
+                        mixTracks[1].orderInMix = 1;
+                        const bool inMix = theTrackLibrary.getMixManager().createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
+                        const auto rowsFor = [&side](std::string_view table, TrackId trackId)
+                        {
+                            SqliteStatement count{side, std::format("SELECT COUNT(*) FROM {} WHERE track_id = {};", table, trackId)};
+                            return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                        };
+                        const bool staged = inSet && inMix && rowsFor("WorkingSetTracks", fresh.trackId) == 1 && rowsFor("MixTracks", fresh.trackId) == 1;
+
+                        const auto deleted = db.deleteTracksFromLibrary({fresh.trackId});
+                        const auto setRows = rowsFor("WorkingSetTracks", fresh.trackId);
+                        const auto mixRows = rowsFor("MixTracks", fresh.trackId);
+                        const auto mixAfter = theTrackLibrary.getMixManager().getMix(mix.mixId);
+                        report.check(staged && deleted.isOk() && rowsNamed() == 0 && setRows == 0 && mixRows == 0 && mixAfter.numberOfTracks == 1,
+                            std::format("#125: deleting a track removes its working-set and mix rows and the mix counts what is left "
+                                        "(staged={}, deleted={}, track rows={}, set rows={}, mix rows={}, mix tracks={})",
+                                staged,
+                                deleted.isOk(),
+                                rowsNamed(),
+                                setRows,
+                                mixRows,
+                                mixAfter.numberOfTracks));
+                        theTrackLibrary.getMixManager().removeMix(mix.mixId);
+                        theTrackLibrary.getWorkingSetManager().removeWorkingSet(holding.id);
+                    }
+                }
+            }
+
+            // --- 8a1. Deleting tracks with their files removes the library rows first (#177). ---
+            //
+            // Three new tracks with a file each. While a trigger refuses the delete, nothing may be touched: rows and
+            // files stay. Once it is allowed, the rows go, then the files - and a file that cannot be deleted (here a
+            // non-empty directory standing where the file was, which remove() refuses on every platform) is counted,
+            // not reported as deleted.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                const auto model = ids.empty() ? std::optional<TrackInfo>{} : db.getTrackById(ids.begin()->second);
+                std::vector<TrackId> doomed;
+                std::vector<std::filesystem::path> files;
+                bool staged = model.has_value();
+                for (int i = 0; staged && i < 3; ++i)
+                {
+                    auto track = *model;
+                    track.trackId = -1;
+                    track.filename = std::format("selftest-177-{}.wav", i);
+                    track.tag_ids.clear();
+                    staged = db.saveTrackInfo(track).isOk() && track.trackId > 0;
+                    if (staged)
+                    {
+                        doomed.push_back(track.trackId);
+                        files.push_back(db.reconstructFullPath(track));
+                        std::ofstream out{files.back(), std::ios::binary | std::ios::trunc};
+                        out << "selftest";
+                        staged = out.good();
+                    }
+                }
+                const auto filesPresent = [&files]
+                {
+                    return std::ranges::count_if(files,
+                        [](const std::filesystem::path &file)
+                        {
+                            std::error_code ec;
+                            return std::filesystem::exists(file, ec);
+                        });
+                };
+                SqliteDatabase side;
+                const auto rowsLeft = [&side]
+                {
+                    SqliteStatement count{side, "SELECT COUNT(*) FROM Tracks WHERE filename LIKE 'selftest-177-%';"};
+                    return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                };
+                const bool armed = staged && side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                   side.execute("CREATE TRIGGER selftest_refuse_track_delete BEFORE DELETE ON Tracks WHEN OLD.filename LIKE "
+                                                "'selftest-177-%' BEGIN SELECT RAISE(ABORT, 'selftest refuses the delete'); END;");
+                report.check(armed && filesPresent() == 3 && rowsLeft() == 3, "#177: three tracks with files were added, and their deletion could be refused");
+                if (armed)
+                {
+                    INavigationNode *library = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    size_t notDeleted = 99;
+                    const bool refused = !library->deleteTracksFromLibrary(doomed, true, notDeleted);
+                    report.check(refused && notDeleted == 0 && filesPresent() == 3 && rowsLeft() == 3,
+                        std::format("#177: when the library refuses the delete, no file is touched (failed: {}, files left: {} of 3, rows left: {}, not "
+                                    "deleted: {})",
+                            refused,
+                            filesPresent(),
+                            rowsLeft(),
+                            notDeleted));
+
+                    std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_refuse_track_delete;");
+                    // The second file becomes a directory with something in it.
+                    std::error_code ec;
+                    std::filesystem::remove(files[1], ec);
+                    std::filesystem::create_directory(files[1], ec);
+                    {
+                        std::ofstream inside{files[1] / "keeps-it-non-empty.txt", std::ios::trunc};
+                        inside << "selftest";
+                    }
+                    // A fourth track whose file is a symbolic link to something that is not there, as a link into a
+                    // volume that is offline would be. Its row goes; the link is not a file to delete and stays.
+                    // Creating a link needs a privilege on Windows that not every account has.
+                    auto linked = *model;
+                    linked.trackId = -1;
+                    linked.filename = "selftest-177-link.wav";
+                    linked.tag_ids.clear();
+                    std::filesystem::path link;
+                    bool linkMade = false;
+                    if (db.saveTrackInfo(linked).isOk() && linked.trackId > 0)
+                    {
+                        doomed.push_back(linked.trackId);
+                        link = db.reconstructFullPath(linked);
+                        files.push_back(link);
+                        std::filesystem::create_symlink(link.parent_path() / "selftest-177-target-that-is-away.wav", link, ec);
+                        linkMade = !ec;
+                    }
+                    const auto isLink = [&link]
+                    {
+                        std::error_code linkEc;
+                        return std::filesystem::is_symlink(std::filesystem::symlink_status(link, linkEc));
+                    };
+                    const bool linkBefore = linkMade && isLink();
+
+                    notDeleted = 99;
+                    const bool deleted = library->deleteTracksFromLibrary(doomed, true, notDeleted);
+                    if (linkMade)
+                    {
+                        report.check(linkBefore && deleted && rowsLeft() == 0 && isLink(),
+                            std::format("#177: a track whose file is a link to a missing target loses its row and keeps the link (link before: {}, "
+                                        "rows left: {}, link after: {})",
+                                linkBefore,
+                                rowsLeft(),
+                                isLink()));
+                    }
+                    else
+                    {
+                        report.check(
+                            true, std::format("#177: no symbolic link could be created here ({}), so the dangling-link case was not run", ec.message()));
+                    }
+                    const bool firstGone = !std::filesystem::exists(files[0], ec);
+                    const bool secondStays = std::filesystem::exists(files[1], ec);
+                    const bool thirdGone = !std::filesystem::exists(files[2], ec);
+                    report.check(deleted && rowsLeft() == 0 && notDeleted == 1 && firstGone && secondStays && thirdGone,
+                        std::format("#177: once it is allowed the rows go, then the files, and the one that cannot be deleted is counted (deleted: {}, "
+                                    "rows left: {}, not deleted: {}, files gone: {}/{}, undeletable one still there: {})",
+                            deleted,
+                            rowsLeft(),
+                            notDeleted,
+                            firstGone,
+                            thirdGone,
+                            secondStays));
+                    library->release(REFCOUNT_DEBUG_ARGS);
+                    std::filesystem::remove_all(files[1], ec);
+                }
+                std::ignore = side.execute("DROP TRIGGER IF EXISTS selftest_refuse_track_delete;");
+                std::ignore = side.execute("DELETE FROM Tracks WHERE filename LIKE 'selftest-177-%';");
+                for (const auto &file : files)
+                {
+                    std::error_code ec;
+                    std::filesystem::remove_all(file, ec);
+                }
+            }
+
+            // --- 8a1b. A track whose folder cannot be resolved has no path, and its deletion touches no file (#181). ---
+            //
+            // The row's folder_id is pointed at a folder that does not exist, from a connection without foreign-key
+            // enforcement. A file of the track's name stands in the working directory, which is moved to a scratch
+            // folder for the purpose: a path made of the filename alone would name that file.
+            {
+                const auto ids = idsOf(tracksUnder(db, rootFolderId));
+                const auto model = ids.empty() ? std::optional<TrackInfo>{} : db.getTrackById(ids.begin()->second);
+                auto orphan = model.value_or(TrackInfo{});
+                orphan.trackId = -1;
+                orphan.filename = "selftest-181-orphan.wav";
+                orphan.tag_ids.clear();
+                const bool saved = model.has_value() && db.saveTrackInfo(orphan).isOk() && orphan.trackId > 0;
+
+                SqliteDatabase side;
+                const bool orphaned = saved && side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                      side.execute(std::format("UPDATE Tracks SET folder_id = 987654321 WHERE track_id = {};", orphan.trackId));
+                const auto stored = orphaned ? db.getTrackById(orphan.trackId) : std::optional<TrackInfo>{};
+                report.check(
+                    stored.has_value() && stored->folderId == 987654321, "#181: a track was saved and its row pointed at a folder that does not exist");
+                if (stored.has_value())
+                {
+                    report.check(db.reconstructFullPath(*stored).empty() && stored->reconstructFullPath().empty(),
+                        std::format("#181: a track whose folder cannot be resolved has no path, by either route ('{}', '{}')",
+                            pathToString(db.reconstructFullPath(*stored)),
+                            pathToString(stored->reconstructFullPath())));
+
+                    // The M3U export leaves such a track out instead of writing an entry with a blank line where
+                    // the file belongs, and the track after it keeps its own metadata and path.
+                    {
+                        MixInfo mix{};
+                        mix.name = "SelfTest #181 mix";
+                        std::vector<MixTrack> mixTracks(2);
+                        mixTracks[0].trackId = orphan.trackId;
+                        mixTracks[0].orderInMix = 0;
+                        mixTracks[1].trackId = model->trackId;
+                        mixTracks[1].orderInMix = 1;
+                        const bool inMix = theTrackLibrary.getMixManager().createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
+                        const auto playlist = selfTestRoot / "export-181.m3u";
+                        const bool exported = inMix && audio::ExportMixToM3U{}.exportMix(mix.mixId, playlist);
+                        std::string text;
+                        {
+                            std::ifstream in{playlist, std::ios::binary};
+                            text.assign(std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{});
+                        }
+                        const auto count = [&text](std::string_view needle)
+                        {
+                            size_t found = 0;
+                            for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + needle.size()))
+                            {
+                                ++found;
+                            }
+                            return found;
+                        };
+                        const auto modelPath = model->reconstructFullPath();
+                        const auto modelEntry = std::format("#EXTREM:{}\n{}\n\n", pathToString(modelPath.filename()), pathToString(modelPath));
+                        report.check(exported && !modelPath.empty() && count("#EXTINF:") == 1 && count("#EXTREM:") == 1 && text.ends_with(modelEntry) &&
+                                         count(orphan.filename) == 0,
+                            std::format("#181: the M3U export leaves out a track without a path and writes the next one whole (exported: {}, "
+                                        "#EXTINF lines: {}, #EXTREM lines: {}, ends with the resolvable track's entry: {}, names the orphan: {})",
+                                exported,
+                                count("#EXTINF:"),
+                                count("#EXTREM:"),
+                                text.ends_with(modelEntry),
+                                count(orphan.filename)));
+                        if (inMix)
+                        {
+                            theTrackLibrary.getMixManager().removeMix(mix.mixId);
+                        }
+                    }
+
+                    // The deletion runs with file deletion on, so it only runs once the working directory is known
+                    // to be the scratch folder and the bystander is known to stand in it. Nothing below returns or
+                    // throws between the move and the restore; a failed restore is a failed check.
+                    std::error_code ec;
+                    const auto before = std::filesystem::current_path(ec);
+                    const bool knewBefore = !ec;
+                    // Absolute before the move: a relative self-test root would otherwise be resolved from inside the scratch folder.
+                    const auto scratch = std::filesystem::absolute(selfTestRoot / "cwd-181", ec);
+                    std::filesystem::create_directories(scratch, ec);
+                    bool moved = false;
+                    if (knewBefore)
+                    {
+                        std::filesystem::current_path(scratch, ec);
+                        moved = !ec;
+                    }
+                    bool staged = false;
+                    if (moved)
+                    {
+                        {
+                            std::ofstream bystander{scratch / orphan.filename, std::ios::binary | std::ios::trunc};
+                            bystander << "not the library's file";
+                        }
+                        const auto now = std::filesystem::current_path(ec);
+                        staged = !ec && std::filesystem::equivalent(now, scratch, ec) && !ec && std::filesystem::exists(orphan.filename, ec);
+                    }
+                    bool deleted = false;
+                    bool bystanderLeft = false;
+                    size_t notDeleted = 99;
+                    if (staged)
+                    {
+                        INavigationNode *library = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                        deleted = library->deleteTracksFromLibrary({orphan.trackId}, true, notDeleted);
+                        library->release(REFCOUNT_DEBUG_ARGS);
+                        bystanderLeft = std::filesystem::exists(scratch / orphan.filename, ec);
+                    }
+                    bool restored = true;
+                    if (moved)
+                    {
+                        std::filesystem::current_path(before, ec);
+                        restored = !ec;
+                    }
+                    report.check(restored, "#181: the working directory was put back after the deletion check");
+                    report.check(staged && deleted && !db.getTrackById(orphan.trackId).has_value() && notDeleted == 1 && bystanderLeft,
+                        std::format("#181: deleting it with its file removes the row, counts the file as not deleted and leaves the file of that name "
+                                    "in the working directory alone (staged: {}, deleted: {}, not deleted: {}, file left: {})",
+                            staged,
+                            deleted,
+                            notDeleted,
+                            bystanderLeft));
+                }
+                if (orphaned)
+                {
+                    // Only does anything when the deletion check above did not run.
+                    std::ignore = side.execute("DELETE FROM Tracks WHERE filename = 'selftest-181-orphan.wav';");
+                }
+            }
+
+            // --- 8a2. Tags compare without case, as Tags.name does; text binds and reads back whole (#133). ---
+            //
+            // The tag cache was keyed by the exact name while the column is COLLATE NOCASE: asking for "rock" after "Rock"
+            // missed the cache, found Rock's row, and then cached "rock" as that tag's name. And SqliteStatement read text
+            // with strlen, which stops at a NUL the value contains.
+            {
+                auto &tags = db.getTagManager();
+                const auto created = tags.getOrCreateTagId("SelfTest Case Tag");
+                const auto otherCase = tags.getOrCreateTagId("selftest CASE tag");
+                const auto lookedUp = tags.getOrCreateTagId("SELFTEST case TAG", false);
+                const auto name = created ? tags.getTagNameById(*created) : std::nullopt;
+                report.check(created && otherCase == created && lookedUp == created && name == "SelfTest Case Tag",
+                    std::format("#133: a tag is found under any case and keeps the name it was stored with (ids {}, {}, {}; name '{}')",
+                        created.value_or(-1),
+                        otherCase.value_or(-1),
+                        lookedUp.value_or(-1),
+                        name.value_or("(none)")));
+
+                SqliteDatabase memory;
+                bool roundTrip = false;
+                size_t readBack = 0;
+                int64_t stored = -1;
+                const bool memoryOpen = memory.open(":memory:");
+                if (memoryOpen && memory.execute("CREATE TABLE T (x TEXT);"))
+                {
+                    const std::string_view withNul{"before\0after", 12};
+                    {
+                        SqliteStatement insert{memory, "INSERT INTO T (x) VALUES (?);"};
+                        roundTrip = insert.addParam(withNul) && insert.execute();
+                    }
+                    SqliteStatement select{memory, "SELECT x, length(CAST(x AS BLOB)) FROM T;"};
+                    if (roundTrip && select.getNextResult())
+                    {
+                        const auto text = select.getText(0);
+                        readBack = text.size();
+                        stored = select.getInt64(1);
+                        roundTrip = text == withNul;
+                    }
+                }
+                report.check(roundTrip && stored == 12,
+                    std::format("#133: text with a NUL in it is bound and read back whole ({} bytes stored, {} read)", stored, readBack));
+
+                // An empty view binds the empty string, not NULL: a default-constructed string_view has no data pointer.
+                bool emptyBound = false;
+                std::string emptyType;
+                if (memoryOpen && memory.execute("CREATE TABLE E (x TEXT NOT NULL);"))
+                {
+                    {
+                        SqliteStatement insert{memory, "INSERT INTO E (x) VALUES (?);"};
+                        emptyBound = insert.addParam(std::string_view{}) && insert.execute();
+                    }
+                    SqliteStatement select{memory, "SELECT typeof(x), length(x) FROM E;"};
+                    if (emptyBound && select.getNextResult())
+                    {
+                        emptyType = select.getText(0);
+                        emptyBound = select.getInt64(1) == 0;
+                    }
+                }
+                report.check(emptyBound && emptyType == "text",
+                    std::format("#133: an empty string_view binds as empty text, accepted by a NOT NULL column (type '{}')", emptyType));
+
+                // The tag cache on its own connection, with the library's Tags definition.
+                const auto freshTagDatabase = [](SqliteDatabase &tagDb) -> bool
+                {
+                    return tagDb.open(":memory:") && tagDb.execute("CREATE TABLE Tags (tag_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);");
+                };
+
+                // A table without tags is read once, not on every lookup.
+                {
+                    SqliteDatabase tagDb;
+                    const bool opened = freshTagDatabase(tagDb);
+                    SqliteTagManager manager{tagDb};
+                    // Only on an open connection: the trace helper hands the raw handle to sqlite3_trace_v2.
+                    int statements = -1;
+                    if (opened)
+                    {
+                        statements = SqliteDatabaseTestAccess::statementsRunBy(tagDb,
+                            [&manager]()
+                            {
+                                std::ignore = manager.getOrCreateTagId("first", false);
+                                std::ignore = manager.getOrCreateTagId("second", false);
+                                std::ignore = manager.getTagNameById(1);
+                            });
+                    }
+                    report.check(
+                        opened && statements == 1, std::format("#133: an empty tag table is read once for three lookups ({} statement(s))", statements));
+                }
+
+                // A read that fails leaves the cache unbuilt, so a later lookup reads again and finds the tag.
+                {
+                    SqliteDatabase tagDb;
+                    const bool opened = freshTagDatabase(tagDb);
+                    SqliteTagManager manager{tagDb};
+                    const bool movedAway = opened && tagDb.execute("ALTER TABLE Tags RENAME TO TagsAside;");
+                    const auto duringFailure = movedAway ? manager.getOrCreateTagId("Rock", false) : std::nullopt;
+                    const bool restored = movedAway && tagDb.execute("ALTER TABLE TagsAside RENAME TO Tags;") &&
+                                          tagDb.execute("INSERT INTO Tags (tag_id, name) VALUES (7, 'Rock');");
+                    const auto afterwards = restored ? manager.getOrCreateTagId("rock", false) : std::nullopt;
+                    report.check(restored && !duringFailure && afterwards == TagId{7},
+                        std::format("#133: a failed read of the tags is tried again, and then finds them (found {})", afterwards.value_or(-1)));
+                }
+
+                // Names with a NUL in them are equal exactly as NOCASE says: the text before the NUL without case, and
+                // the same total length.
+                {
+                    SqliteDatabase tagDb;
+                    bool stored = freshTagDatabase(tagDb);
+                    if (stored)
+                    {
+                        SqliteStatement insert{tagDb, "INSERT INTO Tags (tag_id, name) VALUES (9, ?);"};
+                        stored = insert.addParam(std::string_view{"Rock\0A", 6}) && insert.execute();
+                    }
+                    SqliteTagManager manager{tagDb};
+                    const auto sameToSqlite = stored ? manager.getOrCreateTagId(std::string{"rock\0b", 6}, false) : std::nullopt;
+                    const auto longer = stored ? manager.getOrCreateTagId(std::string{"rock\0bc", 7}, false) : std::nullopt;
+                    report.check(stored && sameToSqlite == TagId{9} && !longer,
+                        std::format("#133: a name with a NUL matches as SQLite's NOCASE matches it (same length: {}, longer: {})",
+                            sameToSqlite.value_or(-1),
+                            longer.value_or(-1)));
+                }
+
+                // #179: a tag whose creation does not commit is neither returned nor cached. A trigger makes every new
+                // tag insert a row that breaks a deferred foreign key, so the INSERT succeeds and the COMMIT fails.
+                {
+                    SqliteDatabase tagDb;
+                    const bool armed = freshTagDatabase(tagDb) && tagDb.execute("PRAGMA foreign_keys = ON;") &&
+                                       tagDb.execute("CREATE TABLE Anchor (id INTEGER PRIMARY KEY);") &&
+                                       tagDb.execute("CREATE TABLE Dangling (anchor_id INTEGER REFERENCES Anchor(id) DEFERRABLE INITIALLY DEFERRED);") &&
+                                       tagDb.execute("CREATE TRIGGER selftest_doom_tags AFTER INSERT ON Tags BEGIN INSERT INTO Dangling VALUES (42); END;");
+                    SqliteTagManager manager{tagDb};
+                    const auto created = armed ? manager.getOrCreateTagId("SelfTest Doomed Tag") : std::optional<TagId>{1};
+                    const auto cachedAfter = armed ? manager.getOrCreateTagId("SelfTest Doomed Tag", false) : std::optional<TagId>{1};
+                    int64_t rows = -1;
+                    if (armed)
+                    {
+                        SqliteStatement count{tagDb, "SELECT COUNT(*) FROM Tags;"};
+                        rows = count.getNextResult() ? count.getInt64(0) : -1;
+                    }
+                    report.check(armed && !created && !cachedAfter && rows == 0,
+                        std::format("#179: a tag whose commit fails is not returned or cached, and leaves no row (returned {}, cached {}, rows {})",
+                            created.value_or(-1),
+                            cachedAfter.value_or(-1),
+                            rows));
+                }
+
+                // The library's tag cache does not outlive its connection: a cache built on a database without tags must
+                // not answer for the next database the same object opens. The lookup on the first one builds the cache
+                // (getAllTags would not: it reads the table directly until the cache is built).
+                {
+                    const auto tagless = selfTestRoot / "tags-reopen-without.db";
+                    const auto tagged = selfTestRoot / "tags-reopen-with.db";
+                    std::error_code removeError;
+                    std::filesystem::remove(tagless, removeError);
+                    std::filesystem::remove(tagged, removeError);
+                    bool prepared = false;
+                    {
+                        SqliteTrackDatabase seed;
+                        prepared = seed.connect(tagged).isOk() && seed.getTagManager().getOrCreateTagId("SelfTest Reopen Tag").has_value();
+                    }
+                    SqliteTrackDatabase library;
+                    const bool first = library.connect(tagless).isOk() && !library.getTagManager().getOrCreateTagId("selftest reopen tag", false).has_value();
+                    library.close();
+                    const bool second = library.connect(tagged).isOk();
+                    const auto found = second ? library.getTagManager().getOrCreateTagId("selftest reopen tag", false) : std::nullopt;
+                    report.check(prepared && first && second && found.has_value(),
+                        std::format("#133: after reconnecting to another database, its tags are found (prepared={}, first empty={}, found={})",
+                            prepared,
+                            first,
+                            found.has_value()));
                 }
             }
 
@@ -5061,10 +7157,10 @@ namespace jucyaudio
             // of the whole library to sort by BPM. The query plan says which it does.
             {
                 auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
-                const auto planFor = [&connection](const std::string &column)
+                const auto planOfSort = [&connection](const std::vector<SortOrderInfo> &sortBy)
                 {
                     TrackQueryArgs args{};
-                    args.sortBy = {SortOrderInfo{column, false}};
+                    args.sortBy = sortBy;
                     args.usePaging = true;
                     std::string sql;
                     {
@@ -5086,14 +7182,121 @@ namespace jucyaudio
                     }
                     return plan;
                 };
+                const auto planFor = [&planOfSort](const std::string &column, bool descending = false)
+                {
+                    return planOfSort({SortOrderInfo{column, descending}});
+                };
                 // #117: an earlier, unrelated SQLite failure on the connection does not empty a folder search.
                 const auto foldersBefore = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
                 std::ignore = connection.execute("SELECT * FROM NoSuchTableForTheSelfTest;");
                 const auto foldersAfter = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
-                report.check(!foldersBefore.empty() && foldersAfter == foldersBefore,
+                const auto sizeOf = [](const std::optional<std::unordered_set<FolderId>> &folders)
+                {
+                    return folders ? static_cast<int64_t>(folders->size()) : int64_t{-1};
+                };
+                report.check(foldersBefore && !foldersBefore->empty() && foldersAfter == foldersBefore,
                     std::format("#117: a folder search after an unrelated SQLite error finds the same folders ({} before, {} after)",
-                        foldersBefore.size(),
-                        foldersAfter.size()));
+                        sizeOf(foldersBefore),
+                        sizeOf(foldersAfter)));
+
+                // #148: a filter change in the Folders view ran that search twice, once in the node and once in
+                // TrackLibrary::setFolderFilter. The node now hands its answer on, and setFolderFilter keeps what
+                // it is given.
+                {
+                    INavigationNode *overview = new VirtualFoldersOverview{nullptr};
+                    EnsureNodeIsReleased releaseOverview{overview};
+                    INavigationNode *libraryNodeForFilter = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    EnsureNodeIsReleased releaseLibraryNodeForFilter{libraryNodeForFilter};
+                    const auto rootInfoForFilter = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId);
+                    INavigationNode *folderNode = rootInfoForFilter ? new VirtualFolderNode{nullptr, *rootInfoForFilter} : nullptr;
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+
+                    const auto setOf = [](INavigationNode *node, const std::vector<std::string> &terms) -> std::optional<std::unordered_set<FolderId>>
+                    {
+                        if (node == nullptr || !node->setSearchTerms(terms) || node->getFoldersMatchingSearch() == nullptr)
+                        {
+                            return std::nullopt;
+                        }
+                        return *node->getFoldersMatchingSearch();
+                    };
+                    const auto overviewSet = setOf(overview, {"selftest"});
+                    const auto folderSet = setOf(folderNode, {"selftest"});
+                    const auto overviewCleared = setOf(overview, {});
+                    report.check(overviewSet == foldersBefore && folderSet == foldersBefore && overviewCleared && overviewCleared->empty() &&
+                                     libraryNodeForFilter->getFoldersMatchingSearch() == nullptr,
+                        std::format("#148: both Folders-view nodes offer the folders their search found, and a library node offers none (overview {}, "
+                                    "folder node {}, search {}, after clearing {})",
+                            overviewSet ? static_cast<int64_t>(overviewSet->size()) : -1,
+                            folderSet ? static_cast<int64_t>(folderSet->size()) : -1,
+                            sizeOf(foldersBefore),
+                            overviewCleared ? static_cast<int64_t>(overviewCleared->size()) : -1));
+
+                    // A set the search would not return, to tell "kept" from "searched again".
+                    const std::unordered_set<FolderId> given{FolderId{987654321}};
+                    theTrackLibrary.setFolderFilter({"selftest"}, &given);
+                    const bool kept = theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds() == given;
+                    theTrackLibrary.setFolderFilter({}, &given);
+                    const bool cleared = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
+                    report.check(kept && cleared,
+                        std::format("#148: the shared folder filter keeps the set it is given and does not search again; without terms it is empty "
+                                    "(kept: {}, cleared: {})",
+                            kept,
+                            cleared));
+
+                    // #201: a search without a match is an empty set, a search that failed is none. An unterminated
+                    // string is an FTS5 syntax error.
+                    const std::vector<std::string> noMatch{"zzqxjnomatchselftest"};
+                    const std::vector<std::string> broken{"\"unterminated"};
+                    const auto noMatchFolders = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(noMatch);
+                    const auto brokenFolders = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(broken);
+                    const auto overviewNoMatch = setOf(overview, noMatch);
+                    const auto noMatchState = overview->getCellRenderInfo(0, 0).state;
+                    const bool overviewBrokenSearched = overview->setSearchTerms(broken);
+                    const bool overviewBrokenOffersNone = overview->getFoldersMatchingSearch() == nullptr;
+                    const auto brokenState = overview->getCellRenderInfo(0, 0).state;
+                    report.check(noMatchFolders && noMatchFolders->empty() && !brokenFolders && overviewNoMatch && overviewNoMatch->empty() &&
+                                     noMatchState == RenderState::Subdued && overviewBrokenSearched && overviewBrokenOffersNone &&
+                                     brokenState != RenderState::Subdued,
+                        std::format("#201: a folder search without a match finds no folder and dims the roots; one that failed offers no set and "
+                                    "dims nothing (no match {}, failed {}, overview {}, dimmed {} and {}, offers none after failing: {})",
+                            sizeOf(noMatchFolders),
+                            sizeOf(brokenFolders),
+                            sizeOf(overviewNoMatch),
+                            noMatchState == RenderState::Subdued,
+                            brokenState == RenderState::Subdued,
+                            overviewBrokenOffersNone));
+
+                    // #201: in the tree, a filter without a match dims every folder; a filter whose set holds a folder
+                    // leaves that one bright.
+                    const auto *treeFolder = dynamic_cast<VirtualFolderNode *>(folderNode);
+                    const std::unordered_set<FolderId> none{};
+                    const std::unordered_set<FolderId> onlyRoot{rootFolderId};
+                    theTrackLibrary.setFolderFilter(noMatch, &none);
+                    const bool dimmedWithoutMatch = treeFolder && treeFolder->shouldBeSubduedInNav();
+                    theTrackLibrary.setFolderFilter({"selftest"}, &onlyRoot);
+                    const bool brightWhenMatched = treeFolder && !treeFolder->shouldBeSubduedInNav();
+                    report.check(dimmedWithoutMatch && brightWhenMatched,
+                        std::format("#201: a tree folder is dimmed by a filter without a match and bright when it holds one (dimmed: {}, bright: {})",
+                            dimmedWithoutMatch,
+                            brightWhenMatched));
+
+                    // #200: a node that offers no set - outside the Folders view, or after a failed search - keeps
+                    // the shading made for the same terms and clears shading made for other terms.
+                    theTrackLibrary.setFolderFilter({"selftest"}, nullptr);
+                    const bool keptForSameTerms = theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds() == onlyRoot;
+                    theTrackLibrary.setFolderFilter({}, nullptr);
+                    const bool clearedWhenCleared = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
+                    theTrackLibrary.setFolderFilter({"selftest"}, &onlyRoot);
+                    theTrackLibrary.setFolderFilter({"other"}, nullptr);
+                    const bool clearedForOtherTerms = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
+                    report.check(keptForSameTerms && clearedWhenCleared && clearedForOtherTerms,
+                        std::format("#200: without a set the tree's shading is kept for the same terms and cleared otherwise (kept: {}, cleared "
+                                    "with the filter: {}, cleared for other terms: {})",
+                            keptForSameTerms,
+                            clearedWhenCleared,
+                            clearedForOtherTerms));
+                    std::ignore = overview->setSearchTerms({});
+                }
 
                 // #117: a folder-scoped query whose folder table cannot be written is refused. It was built
                 // without the folder condition and returned tracks from every folder. query_only makes the temp
@@ -5122,6 +7325,30 @@ namespace jucyaudio
                             outsideFolder ? "some" : "none"));
                 }
 
+                // #119: a folder view whose track count fails reports a failed read, not one row less. The count is
+                // folder-scoped, so query_only makes it fail as above.
+                if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                {
+                    auto *folderNode = new VirtualFolderNode{nullptr, *rootInfo};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    int64_t failedRows = -2;
+                    std::ignore = connection.execute("PRAGMA query_only=ON;");
+                    const bool failedRead = folderNode->getNumberOfRows(failedRows);
+                    std::ignore = connection.execute("PRAGMA query_only=OFF;");
+                    int64_t rows = -2;
+                    const bool read = folderNode->getNumberOfRows(rows);
+                    report.check(!failedRead && failedRows == 0 && read && rows > 0,
+                        std::format("#119: a folder view whose track count fails says so ({}, {} rows), and counts again once it can ({}, {} rows)",
+                            failedRead ? "ok" : "failed",
+                            failedRows,
+                            read ? "ok" : "failed",
+                            rows));
+                }
+                else
+                {
+                    report.check(false, "#119: the root folder could be read");
+                }
+
                 SqliteStatement tempStore{connection, "PRAGMA temp_store;"};
                 const auto store = (tempStore.isValid() && tempStore.getNextResult()) ? tempStore.getInt32(0) : -1;
                 report.check(store == 2, std::format("#87: the library sorts and keeps temporary tables in memory (temp_store {})", store));
@@ -5132,6 +7359,115 @@ namespace jucyaudio
                 const auto titlePlan = planFor("title");
                 report.check(titlePlan.find("idx_tracks_title") != std::string::npos && titlePlan.find("TEMP B-TREE FOR ORDER BY") == std::string::npos,
                     std::format("#87: sorting by title still walks its NOCASE index ('{}')", titlePlan));
+
+                // #143, #183: every track statement has a complete order, the same for a page and for the id list, so
+                // rows with equal sort keys are in one order in both. On the self-test databases, and on the library
+                // this was measured on, SQLite happens to read both statements the same way without it, so no lookup
+                // goes wrong when the last key is left out; what is checked here is that it is asked for, and that
+                // asking costs no sort where an index gives the order.
+                const auto sqlOfSelect =
+                    [&connection](const std::vector<SortOrderInfo> &sort, const std::vector<FolderId> &folders, const std::string &search, bool paged)
+                {
+                    TrackQueryArgs args{};
+                    args.sortBy = sort;
+                    args.folderIds = folders;
+                    if (!search.empty())
+                    {
+                        args.searchTerms = {search};
+                    }
+                    args.usePaging = paged;
+                    SqliteStatement select{connection};
+                    SqliteStatementConstruction build{select};
+                    return build.createSelectStatement(args) ? SqliteDatabaseTestAccess::sqlOf(select) : std::string{};
+                };
+                const auto orderOf = [&sqlOfSelect](
+                                         const std::vector<SortOrderInfo> &sort, const std::vector<FolderId> &folders, const std::string &search = {})
+                {
+                    const auto sql = sqlOfSelect(sort, folders, search, false);
+                    const auto at = sql.rfind(" ORDER BY ");
+                    return at == std::string::npos ? std::string{"no order"} : sql.substr(at + 10);
+                };
+                const auto planOfUnsortedPage = [&connection, &sqlOfSelect](const std::vector<FolderId> &folders, const std::string &search)
+                {
+                    const auto sql = sqlOfSelect({}, folders, search, true);
+                    std::string plan;
+                    SqliteStatement explain{connection, "EXPLAIN QUERY PLAN " + sql};
+                    while (!sql.empty() && explain.isValid() && explain.getNextResult())
+                    {
+                        plan += explain.getText(3) + "; ";
+                    }
+                    return plan;
+                };
+                const auto bpmDescending = orderOf({SortOrderInfo{"bpm", true}}, {});
+                const auto titleAscending = orderOf({SortOrderInfo{"title", false}}, {});
+                const auto byTrackId = orderOf({SortOrderInfo{"track_id", true}}, {});
+                const auto unsorted = orderOf({}, {});
+                const auto unsortedFolder = orderOf({}, {rootFolderId});
+                const auto unsortedSearch = orderOf({}, {}, "selftest");
+                const auto unsortedFolderSearch = orderOf({}, {rootFolderId}, "selftest");
+                report.check(bpmDescending == "bpm DESC, Tracks.track_id DESC" && titleAscending == "title COLLATE NOCASE ASC, Tracks.track_id ASC" &&
+                                 byTrackId == "track_id DESC" && unsorted == "Tracks.track_id ASC" &&
+                                 unsortedFolder == "Tracks.folder_id ASC, Tracks.filename ASC" && unsortedSearch == "TracksSearchFTS.rowid ASC" &&
+                                 unsortedFolderSearch == "TracksSearchFTS.rowid ASC",
+                    std::format("#143: a track statement is ordered completely ('{}', '{}', '{}', '{}', '{}', '{}', '{}')",
+                        bpmDescending,
+                        titleAscending,
+                        byTrackId,
+                        unsorted,
+                        unsortedFolder,
+                        unsortedSearch,
+                        unsortedFolderSearch));
+
+                // The order of a view with no sort is the one its rows are read in, so no page sorts anything: not
+                // the whole library, not a folder, and not the matches of a search, with or without a folder scope.
+                const auto unsortedPlans = planOfUnsortedPage({}, {}) + "| " + planOfUnsortedPage({rootFolderId}, {}) + "| " +
+                                           planOfUnsortedPage({}, "selftest") + "| " + planOfUnsortedPage({rootFolderId}, "selftest");
+                report.check(unsortedPlans.find("TracksSearchFTS") != std::string::npos && unsortedPlans.find("TEMP B-TREE") == std::string::npos &&
+                                 std::ranges::count(unsortedPlans, '|') == 3 && unsortedPlans.find("| |") == std::string::npos &&
+                                 !unsortedPlans.starts_with("|") && !unsortedPlans.ends_with("| "),
+                    std::format("#143: a page of a view with no sort is read in its order, nothing is sorted ('{}')", unsortedPlans));
+                const auto bpmDescendingPlan = planFor("bpm", true);
+                report.check(bpmDescendingPlan.find("idx_tracks_bpm") != std::string::npos && bpmDescendingPlan.find("TEMP B-TREE") == std::string::npos,
+                    std::format("#143: sorting by BPM descending walks its index backwards, the last key adds no sort ('{}')", bpmDescendingPlan));
+
+                // #202: ties of a descending sort by rising track_id, except where an index walked backwards gives
+                // them by falling track_id. Every index's columns sorted descending have to be walked without a sort,
+                // or the list in addOrderByClause and the schema disagree.
+                std::string indexedDescendingPlans;
+                bool everyIndexWalked{true};
+                for (const auto &sortBy : std::vector<std::vector<SortOrderInfo>>{{SortOrderInfo{"title", true}},
+                         {SortOrderInfo{"artist_name", true}},
+                         {SortOrderInfo{"album_title", true}},
+                         {SortOrderInfo{"bpm", true}},
+                         {SortOrderInfo{"album_id", true}},
+                         {SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}}})
+                {
+                    const auto plan = planOfSort(sortBy);
+                    everyIndexWalked =
+                        everyIndexWalked && !plan.empty() && plan.find("USING INDEX") != std::string::npos && plan.find("TEMP B-TREE") == std::string::npos;
+                    indexedDescendingPlans += std::format("{}: {}| ", sortBy.front().columnName, plan);
+                }
+                const auto titleDescending = orderOf({SortOrderInfo{"title", true}}, {});
+                const auto playCountDescending = orderOf({SortOrderInfo{"play_count", true}}, {});
+                const auto lastPlayedDescending = orderOf({SortOrderInfo{"last_played", true}}, {});
+                const auto twoKeysDescending = orderOf({SortOrderInfo{"artist_name", false}, SortOrderInfo{"title", true}}, {});
+                const auto statsDescending = orderOf({SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}}, {});
+                const auto sizeOnlyDescending = orderOf({SortOrderInfo{"filesize_bytes", true}}, {});
+                report.check(everyIndexWalked && titleDescending == "title COLLATE NOCASE DESC, Tracks.track_id DESC" &&
+                                 playCountDescending == "play_count DESC, Tracks.track_id ASC" &&
+                                 lastPlayedDescending == "last_played DESC, Tracks.track_id ASC" &&
+                                 twoKeysDescending == "artist_name COLLATE NOCASE ASC, title COLLATE NOCASE DESC, Tracks.track_id ASC" &&
+                                 statsDescending == "filesize_bytes DESC, duration DESC, Tracks.track_id DESC" &&
+                                 sizeOnlyDescending == "filesize_bytes DESC, Tracks.track_id ASC",
+                    std::format("#202: a descending sort orders its ties by falling track_id only where an index gives that order ('{}', '{}', "
+                                "'{}', '{}', '{}', '{}'; {})",
+                        titleDescending,
+                        playCountDescending,
+                        lastPlayedDescending,
+                        twoKeysDescending,
+                        statsDescending,
+                        sizeOnlyDescending,
+                        indexedDescendingPlans));
             }
 
             // --- A track query does not log its SQL at info level (#90) ---
@@ -5168,6 +7504,1510 @@ namespace jucyaudio
                 report.check(pageRead.isOk() && counted && static_cast<int64_t>(page.size()) <= matching,
                     std::format("#90: a search page and its count both ran ({} rows of {} matching)", page.size(), matching));
                 report.check(logged == 0, std::format("#90: and neither logs anything about its SQL at info level ({} lines)", logged));
+            }
+
+            // --- Rendering a cell logs nothing and gives the text the node gives for it (#142) ---
+            //
+            // getCellRenderInfo runs for every cell of every painted row. LibraryNode logged one info line per
+            // row and VirtualFolderNode up to three, and LibraryNode looked the row's track up twice.
+            {
+                const auto previousLogger = spdlog::default_logger();
+                auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                auto captureSinks = previousLogger->sinks();
+                captureSinks.push_back(ring);
+                auto capture = std::make_shared<spdlog::logger>("selftest-capture-142", captureSinks.begin(), captureSinks.end());
+                capture->set_level(spdlog::level::info);
+
+                int cells{0};
+                int texts{0};
+                int mismatches{0};
+                int titles{0};
+                const auto renderRows = [&](INavigationNode &node)
+                {
+                    int64_t rows = 0;
+                    if (!node.prepareToShowData() || !node.getNumberOfRows(rows))
+                    {
+                        return int64_t{-1};
+                    }
+                    const auto columns = static_cast<ColumnIndex_t>(node.getColumns().size());
+                    spdlog::set_default_logger(capture);
+                    for (RowIndex_t row = 0; row < std::min<int64_t>(rows, 8); ++row)
+                    {
+                        for (ColumnIndex_t column = 0; column < columns; ++column)
+                        {
+                            const auto info = node.getCellRenderInfo(row, column);
+                            ++cells;
+                            texts += info.text.empty() ? 0 : 1;
+                            if (const auto trackId = node.getTrackIdForRow(row); column == 0 && trackId > 0)
+                            {
+                                // Column 0 is the title, which the database can confirm independently of the node.
+                                const auto stored = theTrackLibrary.getTrackDatabase().getTrackById(trackId);
+                                ++titles;
+                                mismatches += stored.has_value() && stored->title == info.text ? 0 : 1;
+                            }
+                        }
+                    }
+                    spdlog::set_default_logger(previousLogger);
+                    return rows;
+                };
+
+                INavigationNode *libraryNode = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseLibraryNode{libraryNode};
+                const auto libraryRows = renderRows(*libraryNode);
+                int64_t folderRows = -1;
+                if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                {
+                    INavigationNode *folderNode = new VirtualFolderNode{nullptr, *rootInfo};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    folderRows = renderRows(*folderNode);
+                }
+                // The folder of the library's first track, so that a folder view's track rows are rendered too.
+                const int titlesBeforeTrackFolder = titles;
+                int64_t trackFolderRows = -1;
+                const auto firstTrack = theTrackLibrary.getTrackDatabase().getTrackById(libraryNode->getTrackIdForRow(0));
+                if (const auto trackFolder = firstTrack ? theTrackLibrary.getFolderDatabase().getFolderById(firstTrack->folderId) : std::nullopt)
+                {
+                    INavigationNode *folderNode = new VirtualFolderNode{nullptr, *trackFolder};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    trackFolderRows = renderRows(*folderNode);
+                }
+                const int folderTitles = titles - titlesBeforeTrackFolder;
+                spdlog::drop("selftest-capture-142");
+
+                const auto lines = ring->last_formatted();
+                const auto logged = std::ranges::count_if(lines,
+                    [](const std::string &line)
+                    {
+                        return line.find("getCellRenderInfo") != std::string::npos;
+                    });
+                report.check(
+                    libraryRows > 0 && folderRows > 0 && trackFolderRows > 0 && texts > 0 && titles > folderTitles && folderTitles > 0 && mismatches == 0,
+                    std::format(
+                        "#142: the cells of a library view and a folder view render, and a track row's title is the stored one ({} and {} rows, {} cells, "
+                        "{} with text, {} titles compared, {} of them in a folder view of {} rows, {} that differ)",
+                        libraryRows,
+                        folderRows,
+                        cells,
+                        texts,
+                        titles,
+                        folderTitles,
+                        trackFolderRows,
+                        mismatches));
+                report.check(logged == 0, std::format("#142: and rendering them logs nothing ({} lines)", logged));
+
+                // --- The folder tree (#131) ---
+                //
+                // A folder node finds out whether it is online by asking for the library roots, once per folder
+                // shown, and getAllRoots wrote two info lines and one per root each time; making a folder node
+                // wrote another. And the folder overview asked which folders hold a match for the search and
+                // dropped the answer, so it showed every root subdued while a search was active.
+                {
+                    auto ring131 = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                    auto sinks131 = previousLogger->sinks();
+                    sinks131.push_back(ring131);
+                    auto capture131 = std::make_shared<spdlog::logger>("selftest-capture-131", sinks131.begin(), sinks131.end());
+                    capture131->set_level(spdlog::level::info);
+
+                    size_t roots = 0;
+                    bool made = false;
+                    if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                    {
+                        spdlog::set_default_logger(capture131);
+                        INavigationNode *folderNode = new VirtualFolderNode{nullptr, *rootInfo};
+                        EnsureNodeIsReleased releaseFolderNode{folderNode};
+                        std::ignore = folderNode->canExpand(); // asks for the roots, whatever it answers
+                        made = true;
+                        roots = theTrackLibrary.getLibraryRootManager().getAllRoots().size();
+                        spdlog::set_default_logger(previousLogger);
+                    }
+                    spdlog::drop("selftest-capture-131");
+                    const auto lines131 = ring131->last_formatted();
+                    const auto logged131 = std::ranges::count_if(lines131,
+                        [](const std::string &line)
+                        {
+                            return line.find("[info]") != std::string::npos &&
+                                   (line.find("getAllRoots") != std::string::npos || line.find("Root ID") != std::string::npos ||
+                                       line.find("VirtualFolderNode created") != std::string::npos);
+                        });
+                    report.check(roots > 0 && made && logged131 == 0,
+                        std::format(
+                            "#131: asking a folder node whether it can expand, and for the {} root(s), logs nothing at info ({} line(s))", roots, logged131));
+
+                    // The overview's rows are the roots. With a search that matches a track under the root, the
+                    // root is shown as usual; with one that matches nothing, subdued; with none, as usual.
+                    // Through the interface: the overview keeps prepareToShowData to itself.
+                    INavigationNode *overview = new VirtualFoldersOverview{nullptr};
+                    EnsureNodeIsReleased releaseOverview{overview};
+                    int64_t overviewRows = 0;
+                    const bool overviewReady = overview->prepareToShowData() && overview->getNumberOfRows(overviewRows) && overviewRows > 0;
+                    const auto stateWith = [&](const std::vector<std::string> &terms)
+                    {
+                        overview->setSearchTerms(terms);
+                        return overview->getCellRenderInfo(0, 0).state;
+                    };
+                    const auto matching = firstTrack ? std::format("\"{}\"", firstTrack->title) : std::string{};
+                    const auto withMatch = overviewReady && !matching.empty() ? stateWith({matching}) : RenderState::Inactive;
+                    const auto withoutMatch = overviewReady ? stateWith({"zzqqxxnotatitle"}) : RenderState::Inactive;
+                    const auto withoutSearch = overviewReady ? stateWith({}) : RenderState::Inactive;
+                    report.check(
+                        overviewReady && withMatch == RenderState::Accent && withoutMatch == RenderState::Subdued && withoutSearch == RenderState::Accent,
+                        std::format("#131: the folder overview shows a root that holds a match as usual and one that holds none subdued (searching for {}: "
+                                    "{}, for nothing that exists: {}, without a search: {}; {} row(s))",
+                            matching,
+                            static_cast<int>(withMatch),
+                            static_cast<int>(withoutMatch),
+                            static_cast<int>(withoutSearch),
+                            overviewRows));
+
+                    auto &connection131 = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
+
+                    // The search stays, the library changes under it: a track gets a title the search matches, as a
+                    // scan or an edit would give it. The view is flushed then, and the overview has to ask again.
+                    if (overviewReady && firstTrack)
+                    {
+                        const auto retitle = [&](const std::string &title)
+                        {
+                            SqliteStatement statement{connection131, "UPDATE Tracks SET title = ? WHERE track_id = ?"};
+                            statement.addParam(title);
+                            statement.addParam(firstTrack->trackId);
+                            return statement.execute();
+                        };
+                        const auto before = stateWith({"qq131arrives"});
+                        const bool retitled = retitle("qq131arrives");
+                        const auto unflushed = overview->getCellRenderInfo(0, 0).state;
+                        overview->refreshCache(true);
+                        const auto flushed = overview->getCellRenderInfo(0, 0).state;
+                        const bool restored = retitle(firstTrack->title);
+                        overview->setSearchTerms({});
+                        report.check(
+                            retitled && restored && before == RenderState::Subdued && unflushed == RenderState::Subdued && flushed == RenderState::Accent,
+                            std::format("#131: a track that comes to match a search that stays shows its root as usual once the view is flushed (before: {}, "
+                                        "retitled, not flushed: {}, flushed: {})",
+                                static_cast<int>(before),
+                                static_cast<int>(unflushed),
+                                static_cast<int>(flushed)));
+                    }
+
+                    // A folder node that outlives its folder: a scan that removes missing files prunes the folder
+                    // while its view is shown, and flushes the view when it ends. The node then has no ".." row.
+                    if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                    {
+                        auto &folders = theTrackLibrary.getFolderDatabase();
+                        const auto goneId = folders.findOrCreateFolderByPath(std::filesystem::path{rootInfo->path} / "gone131");
+                        const auto goneInfo = folders.getFolderById(goneId);
+                        int64_t rowsWithFolder = -1;
+                        int64_t rowsWithoutFolder = -1;
+                        bool deleted = false;
+                        if (goneInfo)
+                        {
+                            INavigationNode *goneNode = new VirtualFolderNode{nullptr, *goneInfo};
+                            EnsureNodeIsReleased releaseGoneNode{goneNode};
+                            std::ignore = goneNode->getNumberOfRows(rowsWithFolder);
+                            {
+                                SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                                statement.addParam(goneId);
+                                deleted = statement.execute();
+                            }
+                            folders.invalidateCache();
+                            goneNode->refreshCache(true);
+                            std::ignore = goneNode->getNumberOfRows(rowsWithoutFolder);
+                        }
+                        report.check(goneInfo && deleted && rowsWithFolder == 1 && rowsWithoutFolder == 0,
+                            std::format("#131: an empty folder below a root shows its parent row, and none once the folder is gone and the view is flushed "
+                                        "({} row(s), then {})",
+                                rowsWithFolder,
+                                rowsWithoutFolder));
+                    }
+
+                    // What asking for the roots once per folder node costs, now that it logs nothing: 500 nodes
+                    // made and asked whether they can expand, as when a folder with 500 subfolders is opened.
+                    if (const auto rootInfo = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId))
+                    {
+                        const auto started = std::chrono::steady_clock::now();
+                        for (int i = 0; i < 500; ++i)
+                        {
+                            INavigationNode *timedNode = new VirtualFolderNode{nullptr, *rootInfo};
+                            EnsureNodeIsReleased releaseTimedNode{timedNode};
+                            std::ignore = timedNode->canExpand();
+                        }
+                        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+                        report.check(true, std::format("#131: (measurement) 500 folder nodes made and asked whether they can expand: {:.1f} ms", elapsed));
+                    }
+
+                    // Which root a folder belongs to (#185). Two roots, the name of one the beginning of the
+                    // other's: 'Music' is not on disk and so offline, 'Music2' is there. A folder node took the
+                    // status of the first root whose path its own began with, and the roots come sorted by path.
+                    // 'Music3' is there too and is stored with a separator at its end.
+                    {
+                        auto &folders = theTrackLibrary.getFolderDatabase();
+                        auto &rootManager = theTrackLibrary.getLibraryRootManager();
+                        const auto countOf = [&](const char *sql)
+                        {
+                            SqliteStatement statement{connection131, sql};
+                            return statement.getNextResult() ? statement.getInt64(0) : int64_t{-1};
+                        };
+                        const auto tracksBefore = countOf("SELECT COUNT(*) FROM Tracks");
+                        const auto foldersBefore = countOf("SELECT COUNT(*) FROM Folders");
+
+                        const auto base185 = selfTestRoot / "roots185";
+                        std::error_code made185;
+                        std::filesystem::create_directories(base185 / "Music2" / "Sub", made185);
+                        std::filesystem::create_directories(base185 / "Music3" / "Sub", made185);
+                        const auto offlineRoot = rootManager.addRoot(pathToString(base185 / "Music"));
+                        const auto onlineRoot = rootManager.addRoot(pathToString(base185 / "Music2"));
+                        const auto trailingRoot =
+                            rootManager.addRoot(pathToString(base185 / "Music3") + static_cast<char>(std::filesystem::path::preferred_separator));
+                        // And one whose name is not ASCII, scanned while the app had its UTF-8 locale.
+                        const auto utf8Dir = base185 / pathFromString("M\xC3\xBCsic");
+                        std::filesystem::create_directories(utf8Dir / "Sub", made185);
+                        const auto utf8Root = rootManager.addRoot(pathToString(utf8Dir));
+                        // And a pair: 'Copy(c)' with the copyright sign, not on disk, and the folder whose name is
+                        // what the first one's reads as in code page 1252, on disk. The first sorts first.
+                        const auto aliasedDir = base185 / pathFromString("Copy\xC2\xA9");
+                        const auto aliasDir = base185 / pathFromString("Copy\xC3\x82\xC2\xA9");
+                        std::filesystem::create_directories(aliasDir / "Sub", made185);
+                        const auto aliasedRoot = rootManager.addRoot(pathToString(aliasedDir));
+                        const auto aliasRoot = rootManager.addRoot(pathToString(aliasDir));
+                        rootManager.refreshRootStatuses();
+
+                        // Every folder made here, so that exactly these are removed again.
+                        std::vector<FolderId> made;
+                        const auto folderFor = [&](const std::filesystem::path &path)
+                        {
+                            const auto id = folders.findOrCreateFolderByPath(path);
+                            if (id > 0 && std::ranges::find(made, id) == made.end())
+                            {
+                                made.push_back(id);
+                            }
+                            return id;
+                        };
+                        const auto onlineOf = [&](FolderId id)
+                        {
+                            const auto info = folders.getFolderById(id);
+                            if (!info)
+                            {
+                                return -1;
+                            }
+                            INavigationNode *node = new VirtualFolderNode{nullptr, *info};
+                            EnsureNodeIsReleased releaseNode{node};
+                            return node->isOnline() ? 1 : 0;
+                        };
+                        // Parents first: a folder made on the way to another is not in the list otherwise.
+                        const int aboveBoth = onlineOf(folderFor(base185));
+                        const int offlineItself = onlineOf(folderFor(base185 / "Music"));
+                        const int underOffline = onlineOf(folderFor(base185 / "Music" / "Sub"));
+                        const int onlineItself = onlineOf(folderFor(base185 / "Music2"));
+                        const int underOnline = onlineOf(folderFor(base185 / "Music2" / "Sub"));
+                        const int trailingItself = onlineOf(folderFor(base185 / "Music3"));
+                        const int underTrailing = onlineOf(folderFor(base185 / "Music3" / "Sub"));
+                        report.check(!made185 && offlineRoot && onlineRoot && underOffline == 0 && offlineItself == 0 && underOnline == 1 &&
+                                         onlineItself == 1 && aboveBoth == 0,
+                            std::format("#185: a folder takes the online status of the root it is below, not of one whose name its root's begins with "
+                                        "(below the offline 'Music': {}, 'Music' itself: {}, below the online 'Music2': {}, 'Music2' itself: {}, above "
+                                        "both: {}; 1 online, 0 offline)",
+                                underOffline,
+                                offlineItself,
+                                underOnline,
+                                onlineItself,
+                                aboveBoth));
+                        report.check(trailingRoot && trailingItself == 1 && underTrailing == 1,
+                            std::format("#185: a root stored with a separator at its end has its folders (stored as '{}'; the folder itself: {}, a folder "
+                                        "below it: {})",
+                                trailingRoot ? trailingRoot->path : std::string{},
+                                trailingItself,
+                                underTrailing));
+
+                        // The rows of that root were written with the UTF-8 locale. A later launch that could not
+                        // set it reads the stored root path in another code page; the folders are still below
+                        // their root.
+                        const auto utf8Itself = folderFor(utf8Dir);
+                        const auto utf8Sub = folderFor(utf8Dir / "Sub");
+                        const int underUtf8 = onlineOf(utf8Sub);
+                        int underUtf8Fallback = -1;
+                        bool readingsDiffer = false;
+                        {
+                            const ScopedCTypeLocale notUtf8{"C"};
+                            readingsDiffer = utf8Root && std::filesystem::path{utf8Root->path} != pathFromString(utf8Root->path);
+                            underUtf8Fallback = onlineOf(utf8Sub);
+                        }
+                        report.check(utf8Root && utf8Itself > 0 && underUtf8 == 1 && underUtf8Fallback == 1,
+                            std::format("#191: a folder below a root with a name that is not ASCII is online, and still is in a process that reads the "
+                                        "stored path in another code page ({} and {}; the two readings differ here: {})",
+                                underUtf8,
+                                underUtf8Fallback,
+                                readingsDiffer));
+
+                        // The pair, in that process: the offline root's path reads as the online root's name there,
+                        // and the online root's folders are still the online root's.
+                        const auto aliasItself = folderFor(aliasDir);
+                        const auto aliasSub = folderFor(aliasDir / "Sub");
+                        int underAliasFallback = -1;
+                        bool readsAsOther = false;
+                        {
+                            const ScopedCTypeLocale notUtf8{"C"};
+                            readsAsOther = aliasedRoot && aliasRoot && std::filesystem::path{aliasedRoot->path} == pathFromString(aliasRoot->path);
+                            underAliasFallback = onlineOf(aliasSub);
+                        }
+                        report.check(aliasedRoot && aliasRoot && aliasItself > 0 && underAliasFallback == 1,
+                            std::format("#191: a root keeps its folders when another root's path reads as its name in the other code page ({}; the "
+                                        "offline root's path reads as the online root's here: {})",
+                                underAliasFallback,
+                                readsAsOther));
+
+                        // A root whose stored path cannot be made into a path at all: bytes that are not valid in
+                        // the encoding they are read in, which makes the conversion throw. The folders of the other
+                        // roots are still found. (On macOS a path is its bytes and nothing throws.)
+                        const auto unreadableRoot =
+                            rootManager.addRoot(pathToString(base185) + static_cast<char>(std::filesystem::path::preferred_separator) + "Bad\xFF\xFE");
+                        rootManager.refreshRootStatuses();
+                        bool conversionThrows = false;
+                        try
+                        {
+                            std::ignore = libraryRootFolderPath(unreadableRoot ? unreadableRoot->path : std::string{});
+                        }
+                        catch (const std::system_error &)
+                        {
+                            conversionThrows = true;
+                        }
+                        const int withUnreadableRoot = onlineOf(utf8Sub);
+                        const int offlineWithUnreadableRoot = onlineOf(folderFor(base185 / "Music" / "Sub"));
+                        report.check(unreadableRoot && withUnreadableRoot == 1 && offlineWithUnreadableRoot == 0,
+                            std::format("#191: a root whose stored path cannot be made into a path does not stop the lookup for the other roots (a folder "
+                                        "below an online root: {}, below an offline one: {}; the conversion throws here: {})",
+                                withUnreadableRoot,
+                                offlineWithUnreadableRoot,
+                                conversionThrows));
+
+                        // Two folders of a damaged database that name each other as parent, below no root. The
+                        // walk has to end.
+                        const auto loopOuter = folderFor(base185 / "Loop");
+                        const auto loopInner = folderFor(base185 / "Loop" / "Inner");
+                        const auto outerBefore = folders.getFolderById(loopOuter);
+                        const auto reparent = [&](FolderId folder, FolderId parent)
+                        {
+                            SqliteStatement statement{connection131, "UPDATE Folders SET parent_id = ? WHERE folder_id = ?"};
+                            statement.addParam(parent);
+                            statement.addParam(folder);
+                            const bool done = statement.execute();
+                            folders.invalidateCache();
+                            return done;
+                        };
+                        const bool looped = outerBefore && reparent(loopOuter, loopInner);
+                        const auto innerInLoop = looped ? folders.getFolderById(loopInner) : std::nullopt;
+                        const bool parentsLoop = innerInLoop && innerInLoop->parentId == loopOuter;
+                        const int inLoop = looped ? onlineOf(loopInner) : -1;
+                        // The same loop for the ancestor lookup navigation and search use (#190).
+                        const auto loopParents = looped ? folders.getParentSet(loopInner) : std::unordered_set<FolderId>{};
+                        const bool unlooped = looped && reparent(loopOuter, outerBefore->parentId);
+                        report.check(looped && unlooped && parentsLoop && inLoop == 0,
+                            std::format("#185: two folders that name each other as parent are offline, and asking ends (the folder cache hands out the "
+                                        "looping row: {}, answer: {})",
+                                parentsLoop,
+                                inLoop));
+                        report.check(looped && loopParents.size() == 2 && loopParents.contains(loopInner) && loopParents.contains(loopOuter),
+                            std::format("#190: and asking for the parents of one of them ends, with the two of them ({} folder(s))", loopParents.size()));
+
+                        // Away again: the roots, and the folders made here and no others.
+                        const bool removed = offlineRoot && onlineRoot && trailingRoot && utf8Root && rootManager.removeRoot(offlineRoot->id) &&
+                                             rootManager.removeRoot(onlineRoot->id) && rootManager.removeRoot(trailingRoot->id) &&
+                                             rootManager.removeRoot(utf8Root->id) && aliasedRoot && aliasRoot && rootManager.removeRoot(aliasedRoot->id) &&
+                                             rootManager.removeRoot(aliasRoot->id) && unreadableRoot && rootManager.removeRoot(unreadableRoot->id);
+                        rootManager.refreshRootStatuses();
+                        bool cleared = true;
+                        for (const auto id : made | std::views::reverse)
+                        {
+                            SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                            statement.addParam(id);
+                            cleared = statement.execute() && cleared;
+                        }
+                        folders.invalidateCache();
+                        const auto tracksAfter = countOf("SELECT COUNT(*) FROM Tracks");
+                        const auto foldersAfter = countOf("SELECT COUNT(*) FROM Folders");
+                        report.check(removed && cleared && made.size() == 13 && tracksAfter == tracksBefore && foldersAfter == foldersBefore &&
+                                         folders.getFolderById(rootFolderId).has_value(),
+                            std::format("#185: the check leaves the library as it found it ({} folder(s) made and removed; tracks {} then {}, folders {} then "
+                                        "{})",
+                                made.size(),
+                                tracksBefore,
+                                tracksAfter,
+                                foldersBefore,
+                                foldersAfter));
+                    }
+                }
+
+                // --- The file check writes its changes in batches, and progress reports do not queue up (#140) ---
+                //
+                // MissingFileCheckTask committed every changed flag on its own, and TaskDialog posted a message to
+                // the message thread for every progress report, one per track.
+                {
+                    auto &tracks140 = dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase());
+                    auto &connection140 = SqliteDatabaseTestAccess::connectionOf(tracks140);
+                    const auto flaggedTracks = [&]()
+                    {
+                        SqliteStatement statement{connection140, "SELECT COUNT(*) FROM Tracks WHERE is_missing = 1"};
+                        return statement.getNextResult() ? statement.getInt64(0) : int64_t{-1};
+                    };
+                    TrackQueryArgs allArgs;
+                    allArgs.usePaging = false;
+                    const auto library140 = theTrackLibrary.getTracks(allArgs);
+                    const auto flaggedBefore = flaggedTracks();
+
+                    using background_tasks::MissingFileCheckTask;
+                    struct Outcome
+                    {
+                        bool completed{false};
+                        bool success{false};
+                        std::string message;
+                        int commits{0};
+                        int64_t updates{0};
+                        int progressReports{0};
+                    };
+                    // Runs the task as TaskDialog does, on this thread. cancelAfter: the progress report after
+                    // which the cancel flag is set, or -1.
+                    const auto check = [&](std::vector<MissingFileCheckTask::WorkItem> items, int cancelAfter = -1)
+                    {
+                        Outcome outcome;
+                        std::atomic<bool> cancel{false};
+                        auto *task = new MissingFileCheckTask{std::move(items)};
+                        ILongRunningTask &asTask = *task;
+                        outcome.commits = SqliteDatabaseTestAccess::commitsRunBy(connection140,
+                            [&]()
+                            {
+                                const auto statements = SqliteDatabaseTestAccess::sqlRunBy(connection140,
+                                    [&]()
+                                    {
+                                        asTask.run(
+                                            [&](int, const std::string &)
+                                            {
+                                                if (++outcome.progressReports == cancelAfter)
+                                                {
+                                                    cancel = true;
+                                                }
+                                            },
+                                            [&](bool success, const std::string &message)
+                                            {
+                                                outcome.completed = true;
+                                                outcome.success = success;
+                                                outcome.message = message;
+                                            },
+                                            cancel);
+                                    });
+                                outcome.updates = std::ranges::count_if(statements,
+                                    [](const std::string &sql)
+                                    {
+                                        return sql.find("UPDATE Tracks SET is_missing") != std::string::npos;
+                                    });
+                            });
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        return outcome;
+                    };
+                    // One item per track of `source`, the file where it is or nowhere.
+                    const auto itemsFor = [&](const std::vector<TrackInfo> &source, bool onDisk, bool flagged, size_t count)
+                    {
+                        std::vector<MissingFileCheckTask::WorkItem> items;
+                        for (size_t i = 0; i < count && i < source.size(); ++i)
+                        {
+                            const auto &track = source[i];
+                            items.push_back(
+                                {track.trackId, onDisk ? track.reconstructFullPath() : selfTestRoot / "nowhere140" / track.filename, track.filename, flagged});
+                        }
+                        return items;
+                    };
+                    // The tracks whose file is there. About half of this library's tracks have none.
+                    std::vector<TrackInfo> present;
+                    for (const auto &track : library140)
+                    {
+                        std::error_code ec;
+                        if (std::filesystem::exists(track.reconstructFullPath(), ec))
+                        {
+                            present.push_back(track);
+                        }
+                    }
+                    // How many of the first `count` present tracks are flagged.
+                    const auto flaggedAmongPresent = [&](size_t count)
+                    {
+                        int64_t flagged = 0;
+                        for (size_t i = 0; i < count && i < present.size(); ++i)
+                        {
+                            SqliteStatement statement{connection140, "SELECT is_missing FROM Tracks WHERE track_id = ?"};
+                            statement.addParam(present[i].trackId);
+                            flagged += statement.getNextResult() && statement.getInt64(0) != 0 ? 1 : 0;
+                        }
+                        return flagged;
+                    };
+                    const auto all = static_cast<int64_t>(library140.size());
+
+                    // 120 changes, more than two batches. Every file is "gone".
+                    const auto gone = check(itemsFor(library140, false, false, 120));
+                    report.check(library140.size() >= 120 && present.size() >= 120 && flaggedBefore == 0 && gone.completed && gone.success &&
+                                     gone.updates == 120 && gone.commits == 3 && flaggedTracks() == 120,
+                        std::format("#140: a file check that has to change 120 flags writes them in 3 transactions ({} update(s), {} commit(s), {} of {} "
+                                    "track(s) flagged; said '{}')",
+                            gone.updates,
+                            gone.commits,
+                            flaggedTracks(),
+                            library140.size(),
+                            gone.message));
+
+                    // Every track flagged. Then the tracks that have a file are checked, and the check is cancelled
+                    // after the seventh report: the seven it had found are written, and only those.
+                    const auto flaggedAll = check(itemsFor(library140, false, false, library140.size()));
+                    const auto cancelled = check(itemsFor(present, true, true, 120), 7);
+                    report.check(flaggedAll.success && cancelled.completed && !cancelled.success && cancelled.updates == 7 && cancelled.commits == 1 &&
+                                     flaggedAmongPresent(7) == 0 && flaggedTracks() == all - 7,
+                        std::format("#140: a cancelled file check writes what it had found, in one transaction ({} update(s), {} commit(s), {} of the "
+                                    "first seven still flagged, {} of {} in all; said '{}')",
+                            cancelled.updates,
+                            cancelled.commits,
+                            flaggedAmongPresent(7),
+                            flaggedTracks(),
+                            all,
+                            cancelled.message));
+
+                    // The same check while the tenth of those tracks cannot be updated. Its batch is one
+                    // transaction: the eighth and ninth, found before it, keep their flags, and the run fails.
+                    const bool blocked =
+                        present.size() >= 120 &&
+                        connection140.execute(std::format("CREATE TEMP TRIGGER block140 BEFORE UPDATE OF is_missing ON main.Tracks WHEN NEW.track_id = {} "
+                                                          "BEGIN SELECT RAISE(ABORT, 'self test: this track cannot be updated'); END;",
+                            present[9].trackId));
+                    // The first seven are not flagged any more, so they are passed as such and need no change.
+                    auto afterCancel = itemsFor(present, true, true, present.size());
+                    for (size_t i = 0; i < 7 && i < afterCancel.size(); ++i)
+                    {
+                        afterCancel[i].wasMissing = false;
+                    }
+                    const auto refused = check(afterCancel);
+                    const auto flaggedAfterRefusal = flaggedTracks();
+                    const bool unblocked = connection140.execute("DROP TRIGGER IF EXISTS block140;");
+                    report.check(blocked && unblocked && refused.completed && !refused.success && refused.updates >= 2 && flaggedAfterRefusal == all - 7 &&
+                                     flaggedAmongPresent(10) == 3,
+                        std::format("#140: a batch that cannot be written is not written in part, and the check reports the failure ({} update(s) run, {} "
+                                    "of {} track(s) still flagged, {} of the first ten; said '{}')",
+                            refused.updates,
+                            flaggedAfterRefusal,
+                            all,
+                            flaggedAmongPresent(10),
+                            refused.message.substr(0, 120)));
+
+                    // With nothing in the way, the tracks that have a file lose their flag; the others keep it.
+                    const auto recovered = check(afterCancel);
+                    const auto flaggedAfterRecovery = flaggedTracks();
+                    const auto expectedUpdates = static_cast<int64_t>(present.size()) - 7;
+                    const auto expectedCommits = static_cast<int>((expectedUpdates + 49) / 50);
+                    // And the library is left as it was, with no track flagged.
+                    const bool reset = connection140.execute("UPDATE Tracks SET is_missing = 0 WHERE is_missing <> 0;");
+                    report.check(recovered.success && recovered.updates == expectedUpdates && recovered.commits == expectedCommits &&
+                                     flaggedAfterRecovery == all - static_cast<int64_t>(present.size()) && reset && flaggedTracks() == flaggedBefore,
+                        std::format("#140: with the files back, the remaining {} track(s) that have one lose their flag in {} transaction(s) ({} "
+                                    "update(s), {} commit(s), {} still flagged; said '{}')",
+                            expectedUpdates,
+                            expectedCommits,
+                            recovered.updates,
+                            recovered.commits,
+                            flaggedAfterRecovery,
+                            recovered.message));
+
+                    // --- A lookup that fails is not a missing file (#189) ---
+                    //
+                    // The check ignored the error exists() reports and took its "false" for "gone". Three tracks
+                    // that are there and not flagged; the lookup of the second fails.
+                    if (present.size() >= 3)
+                    {
+                        const auto deniedPath = present[1].reconstructFullPath();
+                        int lookups = 0;
+                        auto *task = new MissingFileCheckTask{itemsFor(present, true, false, 3),
+                            nullptr,
+                            [&](const std::filesystem::path &path, std::error_code &ec)
+                            {
+                                ++lookups;
+                                if (path == deniedPath)
+                                {
+                                    ec = std::make_error_code(std::errc::permission_denied);
+                                    return false;
+                                }
+                                return std::filesystem::exists(path, ec);
+                            }};
+                        ILongRunningTask &asTask = *task;
+                        std::atomic<bool> cancel{false};
+                        bool success = false;
+                        std::string message;
+                        asTask.run([](int, const std::string &) {},
+                            [&](bool succeeded, const std::string &said)
+                            {
+                                success = succeeded;
+                                message = said;
+                            },
+                            cancel);
+                        const auto unchecked = task->getUncheckedCount();
+                        const auto newlyMissing = task->getNewlyMissingCount();
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        const auto flaggedNow = flaggedTracks();
+                        const bool reset = connection140.execute("UPDATE Tracks SET is_missing = 0 WHERE is_missing <> 0;");
+                        report.check(success && reset && lookups == 3 && unchecked == 1 && newlyMissing == 0 && flaggedNow == 0 &&
+                                         message.starts_with("Attempted to check 3 track(s)") && message.find("1 could not be checked") != std::string::npos,
+                            std::format("#189: a track whose file could not be looked up keeps its flag and is counted ({} lookup(s), {} unchecked, {} "
+                                        "newly missing, {} track(s) flagged; said '{}')",
+                                lookups,
+                                unchecked,
+                                newlyMissing,
+                                flaggedNow,
+                                message));
+
+                        // The lookup itself. What the library reports is read by classify: "not found" counts as
+                        // absent only when the error says the file or its folder is not there. 64 is Windows'
+                        // ERROR_NETNAME_DELETED, which MSVC's exists() turns into "not there"; on macOS the same
+                        // number is EHOSTDOWN, as little an absence.
+                        using Found = MissingFileCheckTask::Found;
+                        const std::filesystem::file_status notFound{std::filesystem::file_type::not_found};
+                        const std::filesystem::file_status noAnswer{std::filesystem::file_type::none};
+                        const auto lostConnection = MissingFileCheckTask::classify(notFound, std::error_code{64, std::system_category()});
+                        const auto noSuchFile = MissingFileCheckTask::classify(notFound, std::error_code{2, std::system_category()});
+                        const auto noSuchFileGeneric = MissingFileCheckTask::classify(notFound, std::make_error_code(std::errc::no_such_file_or_directory));
+                        const auto notFoundNoError = MissingFileCheckTask::classify(notFound, std::error_code{});
+                        const auto denied = MissingFileCheckTask::classify(noAnswer, std::make_error_code(std::errc::permission_denied));
+                        const auto regular =
+                            MissingFileCheckTask::classify(std::filesystem::file_status{std::filesystem::file_type::regular}, std::error_code{});
+                        report.check(lostConnection == Found::Unknown && noSuchFile == Found::Absent && noSuchFileGeneric == Found::Absent &&
+                                         notFoundNoError == Found::Absent && denied == Found::Unknown && regular == Found::Present,
+                            std::format("#189: a lookup that lost its connection found out nothing, one that says no such file found the file absent "
+                                        "(lost connection: {}, no such file: {} and {}, not found without an error: {}, permission denied: {}, a file: {}; "
+                                        "0 present, 1 absent, 2 unknown)",
+                                static_cast<int>(lostConnection),
+                                static_cast<int>(noSuchFile),
+                                static_cast<int>(noSuchFileGeneric),
+                                static_cast<int>(notFoundNoError),
+                                static_cast<int>(denied),
+                                static_cast<int>(regular)));
+
+                        // And through the file system: a file that is there, one that is not, and one below a
+                        // folder that is not there.
+                        std::error_code thereError;
+                        std::error_code goneError;
+                        std::error_code folderGoneError;
+                        const bool there = MissingFileCheckTask::fileIsThere(deniedPath, thereError);
+                        const bool gone = MissingFileCheckTask::fileIsThere(deniedPath.parent_path() / "not-here-189.wav", goneError);
+                        const bool folderGone = MissingFileCheckTask::fileIsThere(selfTestRoot / "nowhere189" / "deeper" / "x.wav", folderGoneError);
+                        report.check(there && !thereError && !gone && !goneError && !folderGone && !folderGoneError,
+                            std::format("#189: the lookup finds a file that is there, and one that is not, without an error (there: {} '{}', absent: {} "
+                                        "'{}', folder absent: {} '{}')",
+                                there,
+                                thereError.message(),
+                                gone,
+                                goneError.message(),
+                                folderGone,
+                                folderGoneError.message()));
+                    }
+
+                    // TaskDialog's progress reports: a thousand of them before the message thread gets to run need
+                    // one message, which delivers the last one; the report after that posts again.
+                    ui::LatestProgress latest;
+                    int messagesToPost = 0;
+                    for (int i = 0; i < 1000; ++i)
+                    {
+                        messagesToPost += latest.store(i / 10, std::format("Checking {}", i)) ? 1 : 0;
+                    }
+                    const auto delivered = latest.take();
+                    const bool postsAgain = latest.store(100, "done");
+                    const bool notTwice = !latest.store(100, "done again");
+                    report.check(messagesToPost == 1 && delivered.first == 99 && delivered.second == "Checking 999" && postsAgain && notTwice &&
+                                     latest.take().second == "done again",
+                        std::format("#140: a thousand progress reports ahead of the message thread post one message, which delivers the newest ({} "
+                                    "message(s), delivered '{}' at {} %)",
+                            messagesToPost,
+                            delivered.second,
+                            delivered.first));
+                }
+
+                // The row state is decided from the filename's ending, as before: exactly ".mp3" or ".MP3".
+                struct StateProbe final : LibraryNode
+                {
+                    using LibraryNode::renderStateForTrack;
+                };
+                const auto stateOf = [](std::string filename, int bitrate, bool missing = false)
+                {
+                    TrackInfo track{};
+                    track.filename = std::move(filename);
+                    track.bitrate = bitrate;
+                    track.is_missing = missing;
+                    return StateProbe::renderStateForTrack(&track);
+                };
+                report.check(stateOf("a.mp3", 128) == RenderState::Subdued && stateOf("A.MP3", 192) == RenderState::Subdued &&
+                                 stateOf("a.mp3", 320) == RenderState::Normal && stateOf("a.Mp3", 128) == RenderState::Normal &&
+                                 stateOf("mp3", 128) == RenderState::Normal && stateOf("aMP3", 128) == RenderState::Normal &&
+                                 stateOf("", 128) == RenderState::Normal && stateOf("a.wav", 128) == RenderState::Normal &&
+                                 stateOf("a.mp3", 128, true) == RenderState::Accent && StateProbe::renderStateForTrack(nullptr) == RenderState::Normal,
+                    "#142: a row is subdued for an .mp3 or .MP3 below 320 kbps, accented when missing, and normal otherwise");
+            }
+
+            // --- A node says which row shows a track without walking its rows (#143) ---
+            //
+            // DataViewComponent::selectTrackById runs for every track that starts playing. It asked the node for
+            // the tracks of each row in turn, which on a paged view is a query per page with a growing OFFSET.
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
+                const auto describe = [](const std::optional<RowIndex_t> &row)
+                {
+                    return row ? std::to_string(*row) : std::string{"none"};
+                };
+
+                // A second node reads the ids, so that the node under test has loaded no page yet.
+                INavigationNode *reference = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseReference{reference};
+                int64_t rows = 0;
+                const bool shown = reference->prepareToShowData() && reference->getNumberOfRows(rows) && rows > 2;
+                const auto lastRow = static_cast<RowIndex_t>(shown ? rows - 1 : 0);
+                const TrackId firstId = shown ? reference->getTrackIdForRow(0) : -1;
+                const TrackId lastId = shown ? reference->getTrackIdForRow(lastRow) : -1;
+
+                INavigationNode *libraryNode = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseLibraryNode{libraryNode};
+                const bool prepared = libraryNode->prepareToShowData();
+                std::optional<RowIndex_t> cold;
+                const auto coldStatements = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                    [&]()
+                    {
+                        cold = libraryNode->getRowForTrackId(lastId);
+                    });
+                report.check(shown && prepared && lastId > 0 && cold == lastRow && coldStatements >= 2 && coldStatements <= 4,
+                    std::format("#143: a library view that has loaded no page finds the row of its last track with the id list and one page (row {} of {}, "
+                                "{} statement(s))",
+                        describe(cold),
+                        rows,
+                        coldStatements));
+
+                const bool pageLoaded = libraryNode->getTrackIdForRow(0) == firstId;
+                std::optional<RowIndex_t> warm;
+                const auto warmStatements = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                    [&]()
+                    {
+                        warm = libraryNode->getRowForTrackId(lastId);
+                    });
+                report.check(pageLoaded && static_cast<size_t>(rows) <= QUERY_PAGE_SIZE && warm == lastRow && warmStatements == 0,
+                    std::format("#143: and with the track's page loaded, with none (row {}, {} statement(s))", describe(warm), warmStatements));
+
+                const auto absent = libraryNode->getRowForTrackId(987654321);
+                const auto negative = libraryNode->getRowForTrackId(-1);
+                report.check(
+                    !absent && !negative, std::format("#143: a track the view does not show has no row ({}, {})", describe(absent), describe(negative)));
+
+                // A folder view shows its track rows after the folder rows; the answer has to count those.
+                const auto firstTrack = theTrackLibrary.getTrackDatabase().getTrackById(firstId);
+                if (const auto trackFolder = firstTrack ? theTrackLibrary.getFolderDatabase().getFolderById(firstTrack->folderId) : std::nullopt)
+                {
+                    INavigationNode *walked = new VirtualFolderNode{nullptr, *trackFolder};
+                    EnsureNodeIsReleased releaseWalked{walked};
+                    int64_t folderRows = 0;
+                    std::optional<RowIndex_t> expected;
+                    if (walked->prepareToShowData() && walked->getNumberOfRows(folderRows))
+                    {
+                        for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(folderRows) && !expected; ++row)
+                        {
+                            if (walked->getTrackIdForRow(row) == firstId)
+                            {
+                                expected = row;
+                            }
+                        }
+                    }
+                    INavigationNode *folderNode = new VirtualFolderNode{nullptr, *trackFolder};
+                    EnsureNodeIsReleased releaseFolderNode{folderNode};
+                    const bool folderPrepared = folderNode->prepareToShowData();
+                    const auto inFolder = folderNode->getRowForTrackId(firstId);
+                    report.check(folderPrepared && expected && *expected > 0 && inFolder == expected,
+                        std::format("#143: a folder view counts the folder rows above its tracks (row {}, walking the rows gives {}, of {} rows)",
+                            describe(inFolder),
+                            describe(expected),
+                            folderRows));
+
+                    // #128: all tracks of a folder view are its track rows, and the rows above them are counted as
+                    // not applicable, as they were when the rows were walked.
+                    std::vector<TrackId> walkedTracks;
+                    int walkedOthers{0};
+                    for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(folderRows); ++row)
+                    {
+                        const TrackId id = walked->getTrackIdForRow(row);
+                        if (id >= 0)
+                        {
+                            walkedTracks.push_back(id);
+                        }
+                        else
+                        {
+                            ++walkedOthers;
+                        }
+                    }
+                    const auto allInFolder = folderNode->getAllTrackInfosForOperation();
+                    std::vector<TrackId> returned;
+                    std::ranges::transform(allInFolder.trackInfos, std::back_inserter(returned), &TrackInfo::trackId);
+                    report.check(!walkedTracks.empty() && walkedOthers > 0 && returned == walkedTracks && allInFolder.nonApplicableCount == walkedOthers,
+                        std::format("#128: all tracks of a folder view are its track rows, the folder rows are counted ({} tracks, {} not "
+                                    "applicable; walking the rows gives {} and {})",
+                            returned.size(),
+                            allInFolder.nonApplicableCount,
+                            walkedTracks.size(),
+                            walkedOthers));
+                }
+                else
+                {
+                    report.check(false, "#143: the folder of the library's first track could be read");
+                }
+
+                // A mix shows its tracks in mix order, which is not the order of a library query.
+                {
+                    auto &mixes = theTrackLibrary.getMixManager();
+                    MixInfo mix{};
+                    mix.name = "SelfTest #143 mix";
+                    std::vector<MixTrack> mixTracks(2);
+                    mixTracks[0].trackId = std::max(firstId, lastId);
+                    mixTracks[0].orderInMix = 0;
+                    mixTracks[1].trackId = std::min(firstId, lastId);
+                    mixTracks[1].orderInMix = 1;
+                    const bool inMix = mixes.createOrUpdateMix(mix, mixTracks) && mix.mixId > 0;
+                    std::optional<RowIndex_t> first;
+                    std::optional<RowIndex_t> second;
+                    std::vector<TrackId> allInMix;
+                    if (inMix)
+                    {
+                        INavigationNode *mixNode = new MixNode{nullptr, mixes.getMix(mix.mixId)};
+                        EnsureNodeIsReleased releaseMixNode{mixNode};
+                        first = mixNode->getRowForTrackId(mixTracks[0].trackId);
+                        second = mixNode->getRowForTrackId(mixTracks[1].trackId);
+                        std::ranges::transform(mixNode->getAllTrackInfosForOperation().trackInfos, std::back_inserter(allInMix), &TrackInfo::trackId);
+                        mixes.removeMix(mix.mixId);
+                    }
+                    report.check(inMix && firstId != lastId && allInMix == std::vector<TrackId>{mixTracks[0].trackId, mixTracks[1].trackId},
+                        std::format("#128: all tracks of a mix view come in mix order, the higher track id first ({} tracks{})",
+                            allInMix.size(),
+                            allInMix.empty() ? std::string{} : std::format(", first {}", allInMix.front())));
+                    report.check(inMix && firstId != lastId && first == RowIndex_t{0} && second == RowIndex_t{1},
+                        std::format("#143: a mix view answers in mix order, the higher track id first as the mix has it (rows {} and {})",
+                            describe(first),
+                            describe(second)));
+                }
+            }
+
+            // --- A scan writes its tracks a batch at a time (#134) ---
+            //
+            // Every track was its own transaction, and a commit waits for the disk. The scanner now collects
+            // what it has read and hands 50 rows at a time to saveScannedTracks, which writes them in one
+            // transaction or not at all; when a batch is refused, its tracks are written one at a time as before.
+            // Counted here by the commits a scan makes, on a scratch library of its own with 450 files.
+            {
+                const auto offlineShownBefore = config::theSettings.uiSettings.showOfflineTracks.get();
+                config::theSettings.uiSettings.showOfflineTracks.set(true);
+
+                const auto batchRoot = selfTestRoot / "scanbatch";
+                std::error_code batchEc;
+                std::filesystem::remove_all(batchRoot, batchEc);
+                std::filesystem::create_directories(batchRoot / "music", batchEc);
+                std::filesystem::create_directories(batchRoot / "cancelled", batchEc);
+                const auto file = [&batchRoot](int n, const char *folder = "music")
+                {
+                    return batchRoot / folder / std::format("t{}.wav", n);
+                };
+                const int fileCount = 450;
+                bool written = true;
+                for (int n = 1; n <= fileCount; ++n)
+                {
+                    written = written && writeSilentWav(file(n), 8);
+                }
+
+                SqliteTrackDatabase batchDb;
+                const bool connected = written && batchDb.connect(batchRoot / "jucyaudio.db").isOk();
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(batchDb);
+                const auto musicRoot = connected ? batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "music") : FolderId{-1};
+                const auto scalar = [&connection](const std::string &sql) -> int64_t
+                {
+                    SqliteStatement stmt{connection, sql};
+                    return stmt.isValid() && stmt.getNextResult() ? stmt.getInt64(0) : int64_t{-1};
+                };
+                std::atomic<bool> neverCancel{false};
+                bool scanSucceeded = false;
+                const auto commitsOfScan =
+                    [&](const std::vector<FolderId> &roots, bool force, ProgressCallback progress = nullptr, std::atomic<bool> *cancel = nullptr)
+                {
+                    return SqliteDatabaseTestAccess::commitsRunBy(connection,
+                        [&]
+                        {
+                            TrackScanner scanner{batchDb};
+                            scanSucceeded = scanner.scan(roots, force, false, progress, nullptr, cancel != nullptr ? cancel : &neverCancel);
+                        });
+                };
+                report.check(connected && musicRoot > 0, std::format("#134: a scratch library with {} files was set up", fileCount));
+
+                if (connected && musicRoot > 0)
+                {
+                    // A first scan: 450 new rows in nine batches. A tenth of one commit per track is far above
+                    // what the batches and the scan's other writes need, and far below what it used to be.
+                    const auto firstCommits = commitsOfScan({musicRoot}, false);
+                    const auto rowsAfterFirst = scalar("SELECT COUNT(*) FROM Tracks");
+                    report.check(scanSucceeded && rowsAfterFirst == fileCount && firstCommits < fileCount / 10,
+                        std::format("#134: a first scan of {} files writes them in batches ({} row(s), {} commit(s), scan said {})",
+                            fileCount,
+                            rowsAfterFirst,
+                            firstCommits,
+                            scanSucceeded));
+
+                    // A forced rescan goes through the same batches, as updates: every row gets its size back,
+                    // and the BPM a scan does not own is left alone.
+                    const bool staged = connection.execute("UPDATE Tracks SET filesize_bytes = 1;") &&
+                                        connection.execute("UPDATE Tracks SET bpm = 123000 WHERE filename = 't7.wav';");
+                    const auto forcedCommits = commitsOfScan({musicRoot}, true);
+                    const auto stillWrongSize = scalar("SELECT COUNT(*) FROM Tracks WHERE filesize_bytes = 1");
+                    const auto keptBpm = scalar("SELECT bpm FROM Tracks WHERE filename = 't7.wav'");
+                    report.check(staged && scanSucceeded && stillWrongSize == 0 && keptBpm == 123000 && scalar("SELECT COUNT(*) FROM Tracks") == fileCount &&
+                                     forcedCommits < fileCount / 10,
+                        std::format("#134: a forced rescan refreshes them in batches ({} row(s) not refreshed, BPM of t7 {}, {} commit(s), scan said {})",
+                            stillWrongSize,
+                            keptBpm,
+                            forcedCommits,
+                            scanSucceeded));
+
+                    // One track the database refuses, among ten new ones. The batch fails as a whole, the ten are
+                    // written one at a time, nine arrive and the scan reports the tenth.
+                    for (int n = fileCount + 1; n <= fileCount + 10; ++n)
+                    {
+                        written = written && writeSilentWav(file(n), 8);
+                    }
+                    const bool refusing = written && connection.execute("CREATE TRIGGER refuse_t455 BEFORE INSERT ON Tracks WHEN NEW.filename = 't455.wav' "
+                                                                        "BEGIN SELECT RAISE(ABORT, 'refused by the self test'); END;");
+                    std::ignore = commitsOfScan({musicRoot}, false);
+                    const auto rowsAfterRefusal = scalar("SELECT COUNT(*) FROM Tracks");
+                    const auto refusedRows = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 't455.wav'");
+                    report.check(refusing && !scanSucceeded && rowsAfterRefusal == fileCount + 9 && refusedRows == 0,
+                        std::format("#134: a batch with one track that cannot be written loses only that track, and the scan says so ({} row(s), wanted {}; "
+                                    "{} row(s) for the refused file; scan said {})",
+                            rowsAfterRefusal,
+                            fileCount + 9,
+                            refusedRows,
+                            scanSucceeded));
+
+                    // saveScannedTracks itself: all of a batch or none of it. An update of t1, a new row, then the
+                    // refused one; afterwards t1 has the size it had and the new row is not there.
+                    {
+                        const auto sizeBefore = scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 't1.wav'");
+                        const auto musicFolder = scalar("SELECT folder_id FROM Tracks WHERE filename = 't1.wav'");
+                        const auto entry = [musicFolder](TrackId id, const char *name)
+                        {
+                            ScannedTrack track{};
+                            track.info.trackId = id;
+                            track.info.folderId = musicFolder;
+                            track.info.filename = name;
+                            track.info.filesize_bytes = 777;
+                            return track;
+                        };
+                        const std::vector<ScannedTrack> refusedBatch{entry(scalar("SELECT track_id FROM Tracks WHERE filename = 't1.wav'"), "t1.wav"),
+                            entry(-1, "new-in-batch.wav"),
+                            entry(-1, "t455.wav")};
+                        const auto refusedResult = batchDb.saveScannedTracks(refusedBatch);
+                        const auto sizeAfter = scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 't1.wav'");
+                        const auto newRows = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'new-in-batch.wav'");
+                        report.check(!refusedResult.isOk() && sizeBefore > 0 && sizeAfter == sizeBefore && newRows == 0,
+                            std::format("#134: a refused batch writes nothing (t1's size {} before and {} after, {} new row(s), said: '{}')",
+                                sizeBefore,
+                                sizeAfter,
+                                newRows,
+                                refusedResult.errorMessage));
+
+                        // And the same two without the refused one are written: the update and the insert both ran.
+                        const std::vector<ScannedTrack> goodBatch{refusedBatch[0], refusedBatch[1]};
+                        const auto goodCommits = SqliteDatabaseTestAccess::commitsRunBy(connection,
+                            [&]
+                            {
+                                std::ignore = batchDb.saveScannedTracks(goodBatch);
+                            });
+                        report.check(goodCommits == 1 && scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 't1.wav'") == 777 &&
+                                         scalar("SELECT filesize_bytes FROM Tracks WHERE filename = 'new-in-batch.wav'") == 777,
+                            std::format("#134: an update and a new row in one batch are one commit ({})", goodCommits));
+
+                        // An id that is neither a track nor -1 is refused, where the single form would update nothing.
+                        const std::vector<ScannedTrack> zeroId{entry(0, "zero-id.wav")};
+                        report.check(!batchDb.saveScannedTracks(zeroId).isOk() && scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'zero-id.wav'") == 0,
+                            "#134: a batch entry whose id is neither a track id nor -1 is refused");
+                    }
+                    std::ignore = connection.execute("DROP TRIGGER refuse_t455;");
+
+                    // A cancelled scan keeps what it had read. The progress callback, which the scanner calls at
+                    // every hundredth file, cancels, and the scanner stops at the next file. The first file it
+                    // visits is in a root of its own and already in the library, so the hundred visited are that
+                    // one and 99 new ones: one full batch written, and 49 that only the flush at the cancellation
+                    // check writes. A hundred new files would be two full batches, with nothing left to flush.
+                    {
+                        bool cancelFilesWritten =
+                            std::filesystem::create_directories(batchRoot / "indexed", batchEc) && writeSilentWav(file(901, "indexed"), 8);
+                        const auto indexedRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "indexed");
+                        std::ignore = commitsOfScan({indexedRoot}, false);
+                        cancelFilesWritten = cancelFilesWritten && scanSucceeded;
+                        for (int n = 1; n <= 150; ++n)
+                        {
+                            cancelFilesWritten = cancelFilesWritten && writeSilentWav(file(n, "cancelled"), 8);
+                        }
+                        const auto cancelRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "cancelled");
+                        const auto rowsBefore = scalar("SELECT COUNT(*) FROM Tracks");
+                        std::atomic<bool> cancel{false};
+                        std::ignore = commitsOfScan(
+                            {indexedRoot, cancelRoot},
+                            false,
+                            [&cancel](int, const std::string &message)
+                            {
+                                if (message.starts_with("Scanned"))
+                                {
+                                    cancel = true;
+                                }
+                            },
+                            &cancel);
+                        const auto keptRows = scalar("SELECT COUNT(*) FROM Tracks") - rowsBefore;
+                        report.check(cancelFilesWritten && indexedRoot > 0 && cancelRoot > 0 && !scanSucceeded && keptRows == 99,
+                            std::format("#134: a scan cancelled after 100 files, 99 of them new, has written those 99 ({} row(s), scan said {})",
+                                keptRows,
+                                scanSucceeded));
+                    }
+
+                    // A scan that stops on a database error keeps what it had read as well. Two roots: five new
+                    // files under the first, and under the second a track flagged missing whose file is there.
+                    // Clearing that flag is refused, which stops the scan; the five are in the database anyway. The flagged file has a name of its own: one
+                    // that matched a new file by name and size would have that file held back as a possible move.
+                    {
+                        bool stopFilesWritten = std::filesystem::create_directories(batchRoot / "kept", batchEc) &&
+                                                std::filesystem::create_directories(batchRoot / "flagged", batchEc) && writeSilentWav(file(900, "flagged"), 8);
+                        for (int n = 1; n <= 5; ++n)
+                        {
+                            stopFilesWritten = stopFilesWritten && writeSilentWav(file(n, "kept"), 8);
+                        }
+                        const auto keptRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "kept");
+                        const auto flaggedRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "flagged");
+                        std::ignore = commitsOfScan({flaggedRoot}, false);
+                        const bool staged = stopFilesWritten && scanSucceeded &&
+                                            connection.execute(std::format("UPDATE Tracks SET is_missing = 1 WHERE folder_id = {};", flaggedRoot)) &&
+                                            connection.execute("CREATE TRIGGER refuse_flag BEFORE UPDATE OF is_missing ON Tracks "
+                                                               "BEGIN SELECT RAISE(ABORT, 'refused by the self test'); END;");
+                        std::ignore = commitsOfScan({keptRoot, flaggedRoot}, false);
+                        const auto keptRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                        report.check(staged && keptRoot > 0 && flaggedRoot > 0 && !scanSucceeded && keptRows == 5,
+                            std::format("#134: a scan stopped by a missing flag it cannot clear has written the 5 files it read before that ({} row(s), "
+                                        "scan said {})",
+                                keptRows,
+                                scanSucceeded));
+                        std::ignore = connection.execute("DROP TRIGGER refuse_flag;");
+                    }
+
+                    // --- What a scan reads about the tracks it already has (#136) ---
+                    //
+                    // It read them through getTracks: whole rows, beat analysis included, and then every tag, to
+                    // use five fields. getTracksForScan reads those five, from exactly the folders it is given. The
+                    // library here has five tracks under "kept" and one under "flagged", still marked missing.
+                    {
+                        const auto keptRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "kept");
+                        const auto flaggedRoot = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "flagged");
+                        const auto wholeTree = batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot);
+
+                        std::vector<ScanIndexEntry> entries;
+                        const auto read = batchDb.getTracksForScan({keptRoot, flaggedRoot}, entries);
+                        int keptRight = 0;
+                        int flaggedRight = 0;
+                        for (const auto &entry : entries)
+                        {
+                            const auto onDisk =
+                                std::filesystem::file_size(batchRoot / (entry.folderId == keptRoot ? "kept" : "flagged") / entry.filename, batchEc);
+                            const bool rowMatches =
+                                scalar(std::format(
+                                    "SELECT COUNT(*) FROM Tracks WHERE track_id = {} AND folder_id = {} AND filename = '{}' AND filesize_bytes = {}",
+                                    entry.trackId,
+                                    entry.folderId,
+                                    entry.filename,
+                                    entry.filesize_bytes)) == 1;
+                            const bool sizeRight = !batchEc && entry.filesize_bytes == onDisk;
+                            keptRight += (entry.folderId == keptRoot && rowMatches && sizeRight && !entry.is_missing) ? 1 : 0;
+                            flaggedRight +=
+                                (entry.folderId == flaggedRoot && rowMatches && sizeRight && entry.is_missing && entry.filename == "t900.wav") ? 1 : 0;
+                        }
+                        report.check(read.isOk() && entries.size() == 6 && keptRight == 5 && flaggedRight == 1,
+                            std::format("#136: the scan read lists the tracks of the folders it is given, with their id, folder, name, size and missing flag "
+                                        "({} entr(ies); {} of 5 and {} of 1 right)",
+                                entries.size(),
+                                keptRight,
+                                flaggedRight));
+
+                        // The folders as given, not what lies below them: the fixture's top folder holds no track
+                        // itself. And no folders is no tracks, where the statement builder would read every track.
+                        std::vector<ScanIndexEntry> topOnly;
+                        std::vector<ScanIndexEntry> none;
+                        const bool topRead = batchDb.getTracksForScan({wholeTree}, topOnly).isOk();
+                        const bool noneRead = batchDb.getTracksForScan({}, none).isOk();
+                        report.check(wholeTree > 0 && topRead && topOnly.empty() && noneRead && none.empty(),
+                            std::format("#136: it does not descend into subfolders, and an empty folder list is no tracks ({} and {} entr(ies))",
+                                topOnly.size(),
+                                none.size()));
+
+                        // The scan's read is not a view (#184). "kept" is listed as offline, as a root is that was
+                        // unplugged when the app started and has been plugged back in since, and offline tracks are
+                        // hidden. The views show none of its tracks; the scan still has to know them, or every file
+                        // in the folder looks new.
+                        {
+                            LibraryRootInfo staleRoot{};
+                            staleRoot.id = 1;
+                            staleRoot.path = pathToString(batchRoot / "kept");
+                            staleRoot.isOnline = false;
+                            FixedRootManager staleRoots{{staleRoot}};
+                            FixedRootManager noRoots{{}};
+                            auto &folders184 = dynamic_cast<SqliteFolderDatabase &>(batchDb.getFolderDatabase());
+                            folders184.rebuildOfflineFoldersTable(staleRoots);
+                            config::theSettings.uiSettings.showOfflineTracks.set(false);
+
+                            TrackQueryArgs viewArgs{};
+                            viewArgs.folderIds = {keptRoot};
+                            const auto shownInView = batchDb.getTotalTrackCount(viewArgs);
+                            std::vector<ScanIndexEntry> knownToScan;
+                            const bool scanRead = batchDb.getTracksForScan({keptRoot, flaggedRoot}, knownToScan).isOk();
+
+                            const auto rowsBefore = scalar("SELECT COUNT(*) FROM Tracks");
+                            const auto newestBefore = scalar("SELECT MAX(track_id) FROM Tracks");
+                            std::vector<std::string> statements184;
+                            {
+                                TrackScanner scanner{batchDb};
+                                statements184 = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                                    [&]
+                                    {
+                                        scanSucceeded = scanner.scan({keptRoot}, false, false, nullptr, nullptr, &neverCancel);
+                                    });
+                            }
+                            const auto inserts184 = std::ranges::count_if(statements184,
+                                [](const std::string &sql)
+                                {
+                                    return sql.find("INSERT INTO Tracks") != std::string::npos;
+                                });
+                            const auto rowsAfter = scalar("SELECT COUNT(*) FROM Tracks");
+                            const auto newestAfter = scalar("SELECT MAX(track_id) FROM Tracks");
+
+                            config::theSettings.uiSettings.showOfflineTracks.set(true);
+                            folders184.rebuildOfflineFoldersTable(noRoots);
+                            const auto offlineLeft = scalar("SELECT COUNT(*) FROM temp.OfflineFolders");
+
+                            report.check(shownInView == 0 && scanRead && knownToScan.size() == 6,
+                                std::format("#184: a scan knows the tracks of a folder that is listed as offline and hidden from the views ({} shown in a "
+                                            "view, {} known to the scan)",
+                                    shownInView,
+                                    knownToScan.size()));
+                            report.check(scanSucceeded && inserts184 == 0 && rowsAfter == rowsBefore && newestAfter == newestBefore && offlineLeft == 0,
+                                std::format("#184: and scanning that folder inserts nothing ({} insert(s) into Tracks, {} row(s) then {}, newest id {} then "
+                                            "{}, scan said {})",
+                                    inserts184,
+                                    rowsBefore,
+                                    rowsAfter,
+                                    newestBefore,
+                                    newestAfter,
+                                    scanSucceeded));
+                        }
+
+                        // A scan that finds nothing new reads no whole track row and no tag.
+                        std::vector<std::string> statements;
+                        {
+                            TrackScanner scanner{batchDb};
+                            statements = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                                [&]
+                                {
+                                    scanSucceeded = scanner.scan({keptRoot}, false, false, nullptr, nullptr, &neverCancel);
+                                });
+                        }
+                        int wholeRowReads = 0;
+                        int tagReads = 0;
+                        int scopeReads = 0;
+                        for (const auto &sql : statements)
+                        {
+                            const bool isSelect = sql.find("SELECT") != std::string::npos && sql.find("INSERT") == std::string::npos;
+                            wholeRowReads += (isSelect && sql.find("beat_locations_json") != std::string::npos) ? 1 : 0;
+                            tagReads += (isSelect && sql.find("FROM TrackTags") != std::string::npos) ? 1 : 0;
+                            scopeReads += (isSelect && sql.find("filesize_bytes, is_missing FROM Tracks") != std::string::npos) ? 1 : 0;
+                        }
+                        report.check(scanSucceeded && scopeReads == 1 && wholeRowReads == 0 && tagReads == 0,
+                            std::format("#136: a scan with nothing new reads its scope once, and no whole row or tag ({} scope read(s), {} whole-row read(s), "
+                                        "{} tag read(s), {} statement(s) in all, scan said {})",
+                                scopeReads,
+                                wholeRowReads,
+                                tagReads,
+                                statements.size(),
+                                scanSucceeded));
+
+                        // A scope that cannot be read stops the scan before it treats known tracks as new files.
+                        // Tracks is renamed aside, so the read fails when it is prepared. (It used to be made to fail
+                        // by hiding offline tracks, which named a temp table this library did not have; the scan's
+                        // read no longer has that filter, #184.) A sixth file is waiting under "kept": a scan that
+                        // went on would insert it, and try to insert the five it could not see. The folder cache is
+                        // built first, for the reason given at the next check.
+                        const bool sixthWritten = writeSilentWav(file(6, "kept"), 8);
+                        const bool asideCacheWarm = batchDb.getFolderDatabase().initialize().isOk();
+                        const bool aside = asideCacheWarm && connection.execute("PRAGMA legacy_alter_table=ON;") &&
+                                           connection.execute("ALTER TABLE Tracks RENAME TO Tracks_aside;");
+                        std::vector<ScanIndexEntry> unreadable{ScanIndexEntry{}};
+                        const auto failedRead = batchDb.getTracksForScan({keptRoot}, unreadable);
+                        std::ignore = commitsOfScan({keptRoot}, false);
+                        const bool refused = aside && !scanSucceeded;
+                        const bool putBack =
+                            aside && connection.execute("ALTER TABLE Tracks_aside RENAME TO Tracks;") && connection.execute("PRAGMA legacy_alter_table=OFF;");
+                        const auto rowsWhileRefused = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                        std::ignore = commitsOfScan({keptRoot}, false);
+                        const auto rowsAfterwards = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                        report.check(sixthWritten && putBack && !failedRead.isOk() && unreadable.empty() && refused && rowsWhileRefused == 5 && scanSucceeded &&
+                                         rowsAfterwards == 6,
+                            std::format("#136: a scan whose scope cannot be read is refused and writes nothing; the next one adds the new file (read said: "
+                                        "'{}'; {} row(s) while refused, {} afterwards)",
+                                failedRead.errorMessage,
+                                rowsWhileRefused,
+                                rowsAfterwards));
+
+                        // The same for a read that fails after it has yielded rows, which is the dangerous one: a
+                        // list that is short looks complete. Tracks becomes a view that hands over the rows of
+                        // t1 to t3 and raises on the next - abs() of the most negative integer is a runtime
+                        // error, and its argument depends on the row, so it is not met before the fourth. The read
+                        // is ordered by folder and filename and walks the index, so nothing is sorted first.
+                        //
+                        // The folder cache is built first. The scan before this one invalidated it, and a rebuild
+                        // reads Tracks: with the view in place that fails too, and the scan would be refused for
+                        // its folders before it ever read its tracks.
+                        const bool cacheWarm = batchDb.getFolderDatabase().initialize().isOk();
+                        const bool broken = cacheWarm && connection.execute("PRAGMA legacy_alter_table=ON;") &&
+                                            connection.execute("ALTER TABLE Tracks RENAME TO Tracks_real;") &&
+                                            connection.execute("CREATE VIEW Tracks AS SELECT * FROM Tracks_real WHERE "
+                                                               "CASE WHEN filename < 't4' THEN 1 ELSE abs(track_id - track_id - 9223372036854775807 - 1) END;");
+                        std::vector<ScanIndexEntry> partial{ScanIndexEntry{}};
+                        DbResult partialRead{DbResult::success()};
+                        const auto scopeStatements = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                            [&]
+                            {
+                                partialRead = batchDb.getTracksForScan({keptRoot}, partial);
+                            });
+                        // How far SQLite got, asked of the statement the read ran: the scope table it names is still
+                        // filled, so the same text runs again as it is.
+                        int rowsBeforeFailure = -1;
+                        bool endedInError = false;
+                        for (const auto &sql : scopeStatements)
+                        {
+                            if (sql.find("is_missing FROM Tracks") != std::string::npos)
+                            {
+                                SqliteStatement again{connection, sql};
+                                rowsBeforeFailure = 0;
+                                while (again.isValid() && again.getNextResult())
+                                {
+                                    ++rowsBeforeFailure;
+                                }
+                                endedInError = again.hasError();
+                            }
+                        }
+                        // The scan itself: it has to get as far as that read, and stop there. Told from the
+                        // statements it runs: the five-column read is the last of them, and nothing before it writes
+                        // except the builder filling its temp scope table. A scan that went on would run more - and
+                        // its inserts would not show, because an insert into a view fails when it is prepared.
+                        const auto realRowsBefore = scalar("SELECT COUNT(*) FROM Tracks_real");
+                        std::vector<std::string> scanStatements;
+                        {
+                            TrackScanner scanner{batchDb};
+                            scanStatements = SqliteDatabaseTestAccess::sqlRunBy(connection,
+                                [&]
+                                {
+                                    scanSucceeded = scanner.scan({keptRoot}, false, false, nullptr, nullptr, &neverCancel);
+                                });
+                        }
+                        const bool partialRefused = !scanSucceeded;
+                        int scanScopeReads = 0;
+                        int scanWrites = 0;
+                        for (const auto &sql : scanStatements)
+                        {
+                            const auto start = sql.find_first_not_of(" \t\r\n");
+                            const auto text = start == std::string::npos ? std::string{} : sql.substr(start);
+                            scanScopeReads += sql.find("is_missing FROM Tracks") != std::string::npos ? 1 : 0;
+                            const bool writes =
+                                text.starts_with("INSERT") || text.starts_with("UPDATE") || text.starts_with("DELETE") || text.starts_with("REPLACE");
+                            scanWrites += (writes && sql.find("temp.QueryScopeFolders") == std::string::npos) ? 1 : 0;
+                        }
+                        const bool stoppedAtScopeRead = !scanStatements.empty() && scanStatements.back().find("is_missing FROM Tracks") != std::string::npos;
+                        const auto realRowsAfter = scalar("SELECT COUNT(*) FROM Tracks_real");
+                        const bool mended = connection.execute("DROP VIEW Tracks;") && connection.execute("ALTER TABLE Tracks_real RENAME TO Tracks;") &&
+                                            connection.execute("PRAGMA legacy_alter_table=OFF;");
+                        report.check(broken && rowsBeforeFailure == 3 && endedInError && !partialRead.isOk() && partial.empty() && mended,
+                            std::format("#136: a scope read that fails after {} row(s) reports failure with no entries ({}; read said: '{}')",
+                                rowsBeforeFailure,
+                                partial.size(),
+                                partialRead.errorMessage));
+                        report.check(
+                            broken && partialRefused && scanScopeReads == 1 && stoppedAtScopeRead && scanWrites == 0 && realRowsAfter == realRowsBefore,
+                            std::format("#136: and a scan that meets it runs that read, is refused there and writes nothing ({} scope read(s), the last "
+                                        "statement it ran: {}; {} writing "
+                                        "statement(s) outside the scope table, {} statement(s) in all, scan said {})",
+                                scanScopeReads,
+                                stoppedAtScopeRead,
+                                scanWrites,
+                                scanStatements.size(),
+                                scanSucceeded));
+                        std::ignore = commitsOfScan({keptRoot}, false);
+                        report.check(mended && scanSucceeded && scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot)) == 6,
+                            "#136: with Tracks put back the same scan runs and the folder still holds its six tracks");
+
+                        // A library root below the one that is scanned, and not there (#184): a drive mounted inside
+                        // another and unplugged. The scan knows its tracks now, whatever the views show, and the
+                        // walk of the root above finds none of its files. With "remove missing files" that must not
+                        // take its tracks out of the library and out of a mix; a file of the scanned root that
+                        // really is gone still goes.
+                        {
+                            // Its name is not ASCII: the scanner has to find this root's folder under the name the
+                            // offline table finds it under.
+                            const auto nestedDir = batchRoot / "kept" / pathFromString("n\xC3\xA4sted");
+                            std::filesystem::create_directories(nestedDir, batchEc);
+                            const bool nestedWritten = writeSilentWav(nestedDir / "n1.wav", 8);
+                            // Stored with a separator at its end, too: the guard has to find the folder the track
+                            // is in, not the empty row that spelling used to name (#191).
+                            const auto nestedRoot = batchDb.getLibraryRootManager().addRoot(
+                                pathToString(nestedDir) + static_cast<char>(std::filesystem::path::preferred_separator));
+                            std::ignore = commitsOfScan({keptRoot}, false);
+                            const auto nestedTrack = scalar("SELECT track_id FROM Tracks WHERE filename = 'n1.wav'");
+                            const bool inMix =
+                                nestedTrack > 0 && connection.execute("INSERT INTO Mixes (mix_id, name) VALUES (184, 'Nested 184');") &&
+                                connection.execute(
+                                    std::format("INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) VALUES (184, {}, 0, '{{}}');", nestedTrack));
+
+                            std::error_code unplugEc;
+                            std::filesystem::rename(nestedDir, batchRoot / "nested-unplugged", unplugEc);
+                            const bool goneDeleted = std::filesystem::remove(file(6, "kept"), batchEc);
+                            const auto scanAndRemove = [&]
+                            {
+                                TrackScanner scanner{batchDb};
+                                return scanner.scan({keptRoot}, false, true, nullptr, nullptr, &neverCancel);
+                            };
+                            const auto nestedRows = [&]
+                            {
+                                return scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND is_missing = 0");
+                            };
+                            const auto mixRows = [&]
+                            {
+                                return scalar("SELECT COUNT(*) FROM MixTracks WHERE mix_id = 184");
+                            };
+
+                            // What the views' filter protected before: the offline table as the app builds it, from
+                            // the root manager's own statuses, lists the folder the track is in.
+                            auto &roots184 = batchDb.getLibraryRootManager();
+                            auto &offlineFolders184 = dynamic_cast<SqliteFolderDatabase &>(batchDb.getFolderDatabase());
+                            roots184.refreshRootStatuses();
+                            offlineFolders184.rebuildOfflineFoldersTable(roots184);
+                            const auto coveredByOfflineTable =
+                                scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND folder_id IN (SELECT folder_id FROM temp.OfflineFolders)");
+
+                            // Without the list of library roots the scan cannot tell which folders are roots, and
+                            // is refused before it removes anything.
+                            const bool listAside = connection.execute("PRAGMA legacy_alter_table=ON;") &&
+                                                   connection.execute("ALTER TABLE LibraryRoots RENAME TO LibraryRoots_aside;");
+                            const bool scanWithoutList = scanAndRemove();
+                            const bool listBack = listAside && connection.execute("ALTER TABLE LibraryRoots_aside RENAME TO LibraryRoots;") &&
+                                                  connection.execute("PRAGMA legacy_alter_table=OFF;");
+                            const auto nestedWithoutList = nestedRows();
+                            const auto mixWithoutList = mixRows();
+                            const auto goneWithoutList =
+                                scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename = 't6.wav'", keptRoot));
+                            report.check(listBack && !scanWithoutList && nestedWithoutList == 1 && mixWithoutList == 1 && goneWithoutList == 1,
+                                std::format("#184: a scan that cannot read the list of library roots is refused and removes nothing (scan said {}; {} track(s) "
+                                            "of the nested root, {} mix row(s), {} row(s) for the deleted file)",
+                                    scanWithoutList,
+                                    nestedWithoutList,
+                                    mixWithoutList,
+                                    goneWithoutList));
+                            const bool firstScan = scanAndRemove();
+                            const auto nestedKept = nestedRows();
+                            const auto mixKept = mixRows();
+                            const auto goneRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename = 't6.wav'", keptRoot));
+                            const auto keptRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", keptRoot));
+                            report.check(nestedWritten && nestedRoot && inMix && !unplugEc && goneDeleted && coveredByOfflineTable == 1 && firstScan &&
+                                             nestedKept == 1 && mixKept == 1 && goneRows == 0 && keptRows == 5,
+                                std::format("#184: scanning a root with removal keeps the track of a library root below it that is not there, and its place "
+                                            "in a mix, and removes a file that is gone (the offline table lists the folder of {} of its track(s); {} track(s) "
+                                            "of the nested root, not missing; {} mix row(s); {} row(s) for the deleted file; {} left in the scanned folder; "
+                                            "scan said {})",
+                                    coveredByOfflineTable,
+                                    nestedKept,
+                                    mixKept,
+                                    goneRows,
+                                    keptRows,
+                                    firstScan));
+
+                            // The other half: the same folder when it is no longer a root is a folder that was
+                            // deleted, and its track goes, as it always did.
+                            const bool unregistered = nestedRoot && roots184.removeRoot(nestedRoot->id);
+                            roots184.refreshRootStatuses();
+                            offlineFolders184.rebuildOfflineFoldersTable(roots184);
+                            const bool secondScan = scanAndRemove();
+                            const auto nestedAfter = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav'");
+                            const auto mixAfter = mixRows();
+                            report.check(unregistered && secondScan && nestedAfter == 0 && mixAfter == 0,
+                                std::format("#184: and once that folder is no longer a library root it is a deleted folder, and its track is removed ({} "
+                                            "track(s), {} mix row(s), scan said {})",
+                                    nestedAfter,
+                                    mixAfter,
+                                    secondScan));
+                        }
+
+                        // The same nested root in a process whose narrow code page is not UTF-8, which the app is
+                        // when it could not set its locale. A std::string made into a path is then read in the ANSI
+                        // code page: the folder rows are filed under that reading, by the walk and by the offline
+                        // table alike, and it names another directory than the one the user registered. Here that
+                        // other directory exists. The scan has to ask the disk about the registered one.
+                        {
+                            const ScopedCTypeLocale notUtf8{"C"};
+
+                            const auto registered = pathToString(batchRoot / "kept" / pathFromString("n\xC3\xA4sted"));
+                            const auto registeredDir = pathFromString(registered);
+                            const std::filesystem::path narrowDir{registered};
+                            const bool pathsDiffer = registeredDir != narrowDir;
+
+                            std::error_code ansiEc;
+                            std::filesystem::create_directories(registeredDir, ansiEc);
+                            const bool written = !ansiEc && writeSilentWav(registeredDir / "n1.wav", 8);
+                            auto &rootsAnsi = batchDb.getLibraryRootManager();
+                            auto &offlineFoldersAnsi = dynamic_cast<SqliteFolderDatabase &>(batchDb.getFolderDatabase());
+                            const auto ansiRoot = rootsAnsi.addRoot(registered);
+                            std::ignore = commitsOfScan({keptRoot}, false);
+                            const auto ansiTrack = scalar("SELECT track_id FROM Tracks WHERE filename = 'n1.wav'");
+                            const bool inMix = ansiTrack > 0 && connection.execute("INSERT INTO Mixes (mix_id, name) VALUES (185, 'Nested 184 ANSI');") &&
+                                               connection.execute(std::format(
+                                                   "INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) VALUES (185, {}, 0, '{{}}');", ansiTrack));
+
+                            // Unplugged, and the directory of the other reading is there.
+                            std::filesystem::rename(registeredDir, batchRoot / "nested-unplugged-ansi", ansiEc);
+                            const bool unplugged = !ansiEc;
+                            if (pathsDiffer)
+                            {
+                                std::filesystem::create_directories(narrowDir, ansiEc);
+                            }
+                            const bool goneDeleted = std::filesystem::remove(file(5, "kept"), ansiEc);
+                            rootsAnsi.refreshRootStatuses();
+                            offlineFoldersAnsi.rebuildOfflineFoldersTable(rootsAnsi);
+                            const auto covered =
+                                scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND folder_id IN (SELECT folder_id FROM temp.OfflineFolders)");
+                            bool scanned = false;
+                            {
+                                TrackScanner scanner{batchDb};
+                                scanned = scanner.scan({keptRoot}, false, true, nullptr, nullptr, &neverCancel);
+                            }
+                            const auto nestedKept = scalar("SELECT COUNT(*) FROM Tracks WHERE filename = 'n1.wav' AND is_missing = 0");
+                            const auto mixKept = scalar("SELECT COUNT(*) FROM MixTracks WHERE mix_id = 185");
+                            const auto goneRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename = 't5.wav'", keptRoot));
+
+                            const bool unregistered = ansiRoot && rootsAnsi.removeRoot(ansiRoot->id);
+                            rootsAnsi.refreshRootStatuses();
+                            offlineFoldersAnsi.rebuildOfflineFoldersTable(rootsAnsi);
+
+                            report.check(written && ansiRoot && inMix && unplugged && goneDeleted && unregistered && covered == 1 && scanned &&
+                                             nestedKept == 1 && mixKept == 1 && goneRows == 0,
+                                std::format(
+                                    "#184: with a narrow code page that is not UTF-8 the scan asks the disk about the registered directory, not the one "
+                                    "its path reads as (the two differ here: {}; the offline table lists the folder of {} of its track(s); {} track(s) "
+                                    "of the nested root, not missing; {} mix row(s); {} row(s) for the deleted file; scan said {})",
+                                    pathsDiffer,
+                                    covered,
+                                    nestedKept,
+                                    mixKept,
+                                    goneRows,
+                                    scanned));
+                        }
+                    }
+                }
+
+                config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
             }
 
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
@@ -7254,6 +11094,12 @@ namespace jucyaudio
                         return;
                     }
 
+                    // The same version-12 file, kept as it is, to be restored as a backup below.
+                    auto asBackup = agedPath;
+                    asBackup += ".as-backup";
+                    std::error_code backupEc;
+                    std::filesystem::copy_file(agedPath, asBackup, std::filesystem::copy_options::overwrite_existing, backupEc);
+
                     {
                         SqliteTrackDatabase aged;
                         const auto climbed = aged.connect(agedPath);
@@ -7340,12 +11186,80 @@ namespace jucyaudio
                             }
                         }
                     }
+
+                    // And as a backup (#113): a restore migrates a copy of it and compares what that holds, by name
+                    // and with the indexes SQLite makes for constraints, against a new library. Twenty-four rungs of
+                    // ALTER TABLE and rebuilt tables must not make an honest old backup look incomplete.
+                    {
+                        auto targetPath = agedPath;
+                        targetPath += ".restore-target";
+                        TrackLibrary target;
+                        std::string error;
+                        const bool restored = !backupEc && target.initialise(targetPath) && target.restoreFromBackup(asBackup, error);
+                        std::vector<MixInfo> mixes;
+                        if (restored)
+                        {
+                            target.getMixManager().getAllMixes(mixes);
+                        }
+                        report.check(restored && mixes.size() == 1 && mixes[0].name == "Aged Mix",
+                            std::format("#113: the {} database is accepted as a backup and restored into a new library ({} mix(es), said '{}')",
+                                label,
+                                mixes.size(),
+                                error));
+                        target.shutdown();
+                    }
                 };
 
                 if (!freshStructure.empty())
                 {
                     climbAndCompare("v12-created-fresh", workRoot / "v12-aged.db", false);
                     climbAndCompare("v12-migrated-up", workRoot / "v12-with-search.db", true);
+                }
+            }
+
+            // --- v36 (#124): three indexes, in a new database and in one that comes from 35, and the queries use them ---
+            {
+                const auto v35Path = workRoot / "v35.db";
+                const auto freshPath = workRoot / "v36-fresh.db";
+                {
+                    SqliteTrackDatabase fresh;
+                    SqliteTrackDatabase toAge;
+                    report.check(fresh.connect(freshPath).isOk() && toAge.connect(v35Path).isOk(), "v36: two scratch databases could be created");
+                }
+                {
+                    SqliteDatabase seed;
+                    const bool seeded = seed.open(pathToString(v35Path)) && seed.execute("DROP INDEX idx_workingsettracks_track;") &&
+                                        seed.execute("DROP INDEX idx_albums_folder;") && seed.execute("DROP INDEX idx_tracks_stats;") &&
+                                        seed.execute("UPDATE SchemaInfo SET value = '35' WHERE key = 'schema_version';");
+                    report.check(seeded, std::format("v36: a v35 database without the three indexes could be seeded ({})", seed.getLastError()));
+                }
+                {
+                    SqliteTrackDatabase migrated;
+                    report.check(migrated.connect(v35Path).isOk(), "v36: it migrates");
+                }
+                for (const auto &[label, path] : {std::pair{"new", freshPath}, std::pair{"migrated", v35Path}})
+                {
+                    SqliteDatabase check;
+                    const bool opened = check.open(pathToString(path));
+                    // The plan of a statement, its detail lines joined.
+                    const auto plan = [&check](const std::string &sql)
+                    {
+                        std::string lines;
+                        SqliteStatement stmt{check, "EXPLAIN QUERY PLAN " + sql};
+                        while (stmt.isValid() && stmt.getNextResult())
+                        {
+                            lines += (lines.empty() ? "" : " | ") + stmt.getText(3);
+                        }
+                        return lines;
+                    };
+                    const auto uses = [&](const std::string &sql, const std::string &index, const std::string &what)
+                    {
+                        const auto lines = opened ? plan(sql) : std::string{"<not opened>"};
+                        report.check(lines.find(index) != std::string::npos, std::format("v36: in a {} database {} uses {} ({})", label, what, index, lines));
+                    };
+                    uses("DELETE FROM WorkingSetTracks WHERE track_id = 1;", "idx_workingsettracks_track", "removing a track's working-set rows");
+                    uses("SELECT album_id, title FROM Albums WHERE folder_id = 1 ORDER BY title COLLATE NOCASE;", "idx_albums_folder", "albums by folder");
+                    uses("SELECT COUNT(*), COALESCE(SUM(filesize_bytes), 0), COALESCE(SUM(duration), 0) FROM Tracks", "idx_tracks_stats", "the library totals");
                 }
             }
 
@@ -7453,6 +11367,376 @@ namespace jucyaudio
                         report.check(false, "the backup file could be opened as a database");
                     }
                 }
+            }
+
+            // #113: restoring from a backup. A restore that fails leaves the library open on the database it had;
+            // one that succeeds opens the backup. Which database is open is told by the mixes it holds.
+            {
+                TrackLibrary library;
+                const auto libraryPath = workRoot / "restore-library.db";
+                const auto mixNames = [&library]()
+                {
+                    std::vector<MixInfo> mixes;
+                    library.getMixManager().getAllMixes(mixes);
+                    std::vector<std::string> names;
+                    for (const auto &mix : mixes)
+                    {
+                        names.push_back(mix.name);
+                    }
+                    std::ranges::sort(names);
+                    return names;
+                };
+                const auto addMix = [](const TrackLibrary &into, const std::string &name)
+                {
+                    MixInfo mix{};
+                    mix.name = name;
+                    std::vector<MixTrack> none;
+                    return into.getMixManager().createOrUpdateMix(mix, none);
+                };
+                // Staging copies are named per attempt; any one left over is a leak - on Windows, typically a
+                // connection to it that was never closed.
+                const auto leftovers = [&workRoot]()
+                {
+                    size_t found = 0;
+                    std::error_code ignored;
+                    for (const auto &entry : std::filesystem::directory_iterator{workRoot, ignored})
+                    {
+                        found += pathToString(entry.path().filename()).find(".restoring") != std::string::npos ? 1 : 0;
+                    }
+                    return found;
+                };
+
+                const bool opened = library.initialise(libraryPath) && addMix(library, "before");
+                config::RootSettings settings;
+                DatabaseBackupManager manager;
+                const auto backup = opened ? manager.performBackupCheck(settings, libraryPath, false, true, true) : BackupOutcome{};
+                const bool prepared = opened && backup.succeeded && addMix(library, "after");
+                report.check(prepared, "#113: a scratch library with mix 'before', backed up, then given mix 'after'");
+                if (prepared)
+                {
+                    const std::vector<std::string> current{"after", "before"};
+                    const auto refused = [&](const std::filesystem::path &from, const std::string &what)
+                    {
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(from, error, std::chrono::milliseconds{300});
+                        const auto left = leftovers();
+                        report.check(!restored && !error.empty() && library.isInitialised() && mixNames() == current && left == 0,
+                            std::format("#113: {} is refused, and the library is open on its own database, with nothing left beside it ({}; {} left)",
+                                what,
+                                error,
+                                left));
+                    };
+
+                    refused(workRoot / "no-such-backup.db", "a missing backup");
+
+                    const auto garbage = workRoot / "not-a-database.db";
+                    {
+                        std::ofstream out{garbage, std::ios::binary};
+                        out << std::string(8192, 'x');
+                    }
+                    refused(garbage, "a backup that is not a database");
+
+                    // Opens as an empty database; connect() would have made a new, empty library of it.
+                    const auto empty = workRoot / "empty.db";
+                    {
+                        std::ofstream out{empty, std::ios::binary};
+                    }
+                    refused(empty, "an empty backup file");
+
+                    // Real SQLite files that say they are a library and are not: SchemaInfo and nothing else. At an
+                    // old version, migrating it fails, and connect() must close its connection doing so. At today's
+                    // version nothing is created or migrated and connect() accepts it; the schema check refuses it.
+                    std::string currentVersion;
+                    {
+                        SqliteDatabase live;
+                        if (live.open(pathToString(libraryPath)))
+                        {
+                            SqliteStatement version{live, "SELECT value FROM SchemaInfo WHERE key = 'schema_version';"};
+                            currentVersion = version.getNextResult() ? version.getText(0) : std::string{};
+                        }
+                    }
+                    for (const auto &version : {std::string{"20"}, currentVersion})
+                    {
+                        const auto broken = workRoot / std::format("schema-info-only-v{}.db", version);
+                        {
+                            SqliteDatabase seed;
+                            const bool seeded = !version.empty() && seed.open(pathToString(broken)) &&
+                                                seed.execute("CREATE TABLE SchemaInfo (key TEXT PRIMARY KEY, value TEXT);") &&
+                                                seed.execute(std::format("INSERT INTO SchemaInfo (key, value) VALUES ('schema_version', '{}');", version));
+                            report.check(seeded, std::format("#113: a SQLite file holding only SchemaInfo, at version '{}', was made", version));
+                        }
+                        refused(broken, std::format("a file holding only SchemaInfo at version {}", version));
+                    }
+
+                    // The good backup, altered. Stamped at today's version, nothing creates or migrates it, so what
+                    // it lacks it goes on lacking: one column, one index or one trigger short of a new library is
+                    // refused, each named in the message. A table more than a new library has is not a reason.
+                    const auto altered = [&](const std::string &name, const std::vector<std::string> &statements)
+                    {
+                        const auto file = workRoot / name;
+                        std::error_code copyEc;
+                        std::filesystem::copy_file(backup.backupFile, file, std::filesystem::copy_options::overwrite_existing, copyEc);
+                        SqliteDatabase alter;
+                        bool made = !copyEc && alter.open(pathToString(file));
+                        for (const auto &statement : statements)
+                        {
+                            made = made && alter.execute(statement);
+                        }
+                        report.check(made, std::format("#113: the backup was copied to {} and altered ({})", name, alter.getLastError()));
+                        return file;
+                    };
+                    const auto refusedNaming = [&](const std::filesystem::path &from, const std::string &what, const std::string &named)
+                    {
+                        // Whatever the library holds by now: earlier restores in this section have replaced it.
+                        const auto before = mixNames();
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(from, error, std::chrono::milliseconds{300});
+                        report.check(!restored && error.find(named) != std::string::npos && library.isInitialised() && mixNames() == before && leftovers() == 0,
+                            std::format("#113: {} is refused, naming '{}', and the library is open on its own database ({})", what, named, error));
+                    };
+                    refusedNaming(altered("no-column.db", {"ALTER TABLE MixRecovery DROP COLUMN restored_at;"}),
+                        "a backup at today's version without MixRecovery.restored_at",
+                        "column MixRecovery.restored_at");
+                    refusedNaming(
+                        altered("no-index.db", {"DROP INDEX idx_tracks_bpm;"}), "a backup at today's version without idx_tracks_bpm", "index idx_tracks_bpm");
+                    refusedNaming(altered("no-trigger.db", {"DROP TRIGGER tracks_search_insert;"}),
+                        "a backup at today's version without the tracks_search_insert trigger",
+                        "trigger tracks_search_insert");
+
+                    // Another connection holds the library's write lock for longer than the restore waits: the write
+                    // fails, and the library - never closed while it waited - is unchanged.
+                    {
+                        SqliteDatabase holder;
+                        const bool locked = holder.open(pathToString(libraryPath)) && holder.execute("BEGIN IMMEDIATE;");
+                        report.check(locked, "#113: a second connection holds the library's write lock");
+                        refused(backup.backupFile, "a restore while another connection holds the write lock");
+                        holder.execute("ROLLBACK;");
+                    }
+
+                    // A good library with a different page size: SQLite will not copy into a WAL database with other
+                    // pages, so the copy is converted first, and the restore succeeds.
+                    const auto otherPageSize = workRoot / "page-size-8192.db";
+                    {
+                        SqliteDatabase seed;
+                        const bool sized = seed.open(pathToString(otherPageSize)) && seed.execute("PRAGMA page_size=8192;") && seed.execute("VACUUM;");
+                        seed.close();
+                        TrackLibrary other;
+                        const bool made = sized && other.initialise(otherPageSize) && addMix(other, "other");
+                        other.shutdown();
+                        report.check(made, "#113: a library with 8192-byte pages was made");
+                    }
+                    {
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(otherPageSize, error);
+                        report.check(restored && library.isInitialised() && mixNames() == std::vector<std::string>{"other"} && leftovers() == 0,
+                            std::format("#113: a library with 8192-byte pages is restored into this one, and nothing is left beside it ({})", error));
+                    }
+
+                    // A table rebuilt without its constraints: every column is there, and the index SQLite keeps for
+                    // UNIQUE(name) is not, so two presets could share a name.
+                    refusedNaming(altered("no-unique.db",
+                                      {"CREATE TABLE EQPresetsRebuilt AS SELECT * FROM EQPresets;",
+                                          "DROP TABLE EQPresets;",
+                                          "ALTER TABLE EQPresetsRebuilt RENAME TO EQPresets;"}),
+                        "a backup whose EQPresets lost its UNIQUE constraint",
+                        "index sqlite_autoindex_EQPresets_1");
+
+                    // The schema whole and the content not: the first page of Mixes overwritten. It opens, answers
+                    // for its version, and compares equal to a new library; the backup API would copy it as it is.
+                    {
+                        const auto damagedFile = altered("damaged-page.db", {});
+                        int64_t rootPage = 0;
+                        int64_t pageBytes = 0;
+                        {
+                            SqliteDatabase look;
+                            if (look.open(pathToString(damagedFile)))
+                            {
+                                SqliteStatement stmt{
+                                    look, "SELECT (SELECT rootpage FROM sqlite_master WHERE name = 'Mixes'), (SELECT page_size FROM pragma_page_size);"};
+                                if (stmt.getNextResult())
+                                {
+                                    rootPage = stmt.getInt64(0);
+                                    pageBytes = stmt.getInt64(1);
+                                }
+                            }
+                        }
+                        bool overwritten = false;
+                        if (rootPage > 1 && pageBytes > 0)
+                        {
+                            std::fstream file{damagedFile, std::ios::in | std::ios::out | std::ios::binary};
+                            file.seekp((rootPage - 1) * pageBytes);
+                            const std::string garbage(static_cast<size_t>(pageBytes), '\xff');
+                            file.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+                            overwritten = file.good();
+                        }
+                        report.check(overwritten, std::format("#113: page {} of a copy of the backup, where Mixes starts, was overwritten", rootPage));
+                        refusedNaming(damagedFile, "a backup with a damaged data page", "is damaged");
+                    }
+
+                    // An older backup: at 35 and without the indexes v36 adds. The copy is migrated before it is
+                    // compared, so it is complete, and it is restored. With a table of its own, which is allowed.
+                    {
+                        const auto older = altered("older-with-extra.db",
+                            {"DROP INDEX idx_workingsettracks_track;",
+                                "DROP INDEX idx_albums_folder;",
+                                "DROP INDEX idx_tracks_stats;",
+                                "UPDATE SchemaInfo SET value = '35' WHERE key = 'schema_version';",
+                                "CREATE TABLE SomethingOfItsOwn (x INTEGER);",
+                                "INSERT INTO Mixes (name) VALUES ('older');"});
+                        std::string error;
+                        const bool restored = library.restoreFromBackup(older, error);
+                        std::string version;
+                        std::string indexes;
+                        {
+                            SqliteDatabase after;
+                            if (after.open(pathToString(libraryPath)))
+                            {
+                                SqliteStatement stmt{after,
+                                    "SELECT (SELECT value FROM SchemaInfo WHERE key = 'schema_version'), (SELECT COUNT(*) FROM sqlite_master WHERE name IN "
+                                    "('idx_workingsettracks_track', 'idx_albums_folder', 'idx_tracks_stats', 'SomethingOfItsOwn'));"};
+                                if (stmt.getNextResult())
+                                {
+                                    version = stmt.getText(0);
+                                    indexes = stmt.getText(1);
+                                }
+                            }
+                        }
+                        report.check(restored && library.isInitialised() && mixNames() == std::vector<std::string>{"before", "older"} &&
+                                         version == currentVersion && indexes == "4" && leftovers() == 0,
+                            std::format("#113: a version-35 backup with a table of its own is migrated and restored (version {}, {} of 4 objects, said '{}')",
+                                version,
+                                indexes,
+                                error));
+                    }
+
+                    // The two halves, as the application runs them (#158): the write, which leaves the library
+                    // object alone - it is const - and after which the library is still open; then the reopen.
+                    // A folder the backup does not hold tells them apart: the write leaves it in the folder cache,
+                    // which still describes the database that was there, and the reopen rebuilds the cache.
+                    const auto onlyNow = library.getFolderDatabase().findOrCreateFolderByPath(workRoot / "a-folder-the-backup-does-not-hold");
+                    const auto cached = [&library, onlyNow]()
+                    {
+                        // By name: the id may be given to another folder later.
+                        const auto folder = library.getFolderDatabase().getFolderById(onlyNow);
+                        return folder.has_value() && folder->name == "a-folder-the-backup-does-not-hold";
+                    };
+                    const auto folderRows = [&libraryPath]()
+                    {
+                        SqliteDatabase file;
+                        if (!file.open(pathToString(libraryPath)))
+                        {
+                            return std::string{"?"};
+                        }
+                        SqliteStatement stmt{file, "SELECT COUNT(*) FROM Folders WHERE name = 'a-folder-the-backup-does-not-hold';"};
+                        return stmt.isValid() && stmt.getNextResult() ? stmt.getText(0) : std::string{"?"};
+                    };
+                    const bool cachedBefore = onlyNow > 0 && cached();
+                    std::string error;
+                    const TrackLibrary &asWorker = library;
+                    const bool written = asWorker.writeBackupIntoLibrary(backup.backupFile, error);
+                    report.check(cachedBefore && written && library.isInitialised() && cached() && leftovers() == 0,
+                        std::format("#158: writing a good backup into the library leaves it open and its caches as they were, with nothing left beside it "
+                                    "(folder cached before: {}, after the write: {}; said '{}')",
+                            cachedBefore,
+                            cached(),
+                            error));
+                    const bool reopened = written && library.reopenAfterRestore(error);
+                    report.check(reopened && library.isInitialised() && !cached() && mixNames() == std::vector<std::string>{"before"},
+                        std::format("#158: and reopened, the library is the backup and its caches are rebuilt (folder still cached: {}, rows in the "
+                                    "file: {}; said '{}')",
+                            cached(),
+                            folderRows(),
+                            error));
+
+                    // The restore as the application runs it, in a TaskDialog, and the dialog closed by its title bar
+                    // while the write is still waiting for another connection's lock. The dialog's own completion
+                    // callback dies with it; the write commits all the same, and the reopen has to follow.
+                    {
+                        const bool changed = addMix(library, "during");
+                        const auto another = library.getFolderDatabase().findOrCreateFolderByPath(workRoot / "another-folder-the-backup-does-not-hold");
+                        const auto anotherCached = [&library, another]()
+                        {
+                            const auto folder = library.getFolderDatabase().getFolderById(another);
+                            return folder.has_value() && folder->name == "another-folder-the-backup-does-not-hold";
+                        };
+                        const auto windowNamed = [](const juce::String &name)
+                        {
+                            for (int i = 0; i < juce::TopLevelWindow::getNumTopLevelWindows(); ++i)
+                            {
+                                if (auto *window = juce::TopLevelWindow::getTopLevelWindow(i); window != nullptr && window->getName() == name)
+                                {
+                                    return window;
+                                }
+                            }
+                            return static_cast<juce::TopLevelWindow *>(nullptr);
+                        };
+
+                        SqliteDatabase holder;
+                        const bool locked = holder.open(pathToString(libraryPath)) && holder.execute("BEGIN IMMEDIATE;");
+
+                        // What the posted call does, and whether this block is still there for it to do it to.
+                        struct AfterWrite
+                        {
+                            bool alive{true};
+                            int calls{0};
+                            bool reopened{false};
+                            std::string error;
+                        };
+                        const auto afterWrite = std::make_shared<AfterWrite>();
+                        auto *task = new jucyaudio::ui::DatabaseRestoreTask{library,
+                            backup.backupFile,
+                            [afterWrite, &library]()
+                            {
+                                if (afterWrite->alive)
+                                {
+                                    ++afterWrite->calls;
+                                    afterWrite->reopened = library.reopenAfterRestore(afterWrite->error);
+                                }
+                            }};
+                        const juce::String dialogTitle{"SelfTest Restore"};
+                        jucyaudio::ui::TaskDialog::launch(dialogTitle, task);
+                        task->release(REFCOUNT_DEBUG_ARGS);
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(300);
+
+                        auto *dialog = dynamic_cast<juce::DocumentWindow *>(windowNamed(dialogTitle));
+                        const bool stillWaiting = changed && locked && another > 0 && anotherCached() && dialog != nullptr && afterWrite->calls == 0 &&
+                                                  mixNames() == std::vector<std::string>{"before", "during"};
+                        report.check(stillWaiting,
+                            std::format("#113: a restore runs in its dialog and waits for a lock another connection holds (dialog: {}, posted calls: {})",
+                                dialog != nullptr,
+                                afterWrite->calls));
+
+                        // The lock goes shortly after the close: the dialog's destructor is by then waiting for the
+                        // worker, which is waiting for the lock.
+                        std::thread releaser{[&holder]()
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{500});
+                                holder.execute("ROLLBACK;");
+                            }};
+                        if (dialog != nullptr)
+                        {
+                            dialog->closeButtonPressed();
+                        }
+                        for (int waited = 0; waited < 300 && afterWrite->calls == 0; ++waited)
+                        {
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                        }
+                        releaser.join();
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+
+                        report.check(afterWrite->calls == 1 && afterWrite->reopened && windowNamed(dialogTitle) == nullptr && library.isInitialised() &&
+                                         !anotherCached() && mixNames() == std::vector<std::string>{"before"} && leftovers() == 0,
+                            std::format("#113: closed by its title bar while it waited, the restore still commits and the library is reopened on it "
+                                        "(posted calls: {}, reopened: {}, dialog gone: {}, folder still cached: {}, said '{}')",
+                                afterWrite->calls,
+                                afterWrite->reopened,
+                                windowNamed(dialogTitle) == nullptr,
+                                anotherCached(),
+                                afterWrite->error));
+                        afterWrite->alive = false;
+                    }
+                }
+                library.shutdown();
             }
 
             writeResultsFile(resultsPath, "jucyaudio backup self test", report);
@@ -7923,6 +12207,308 @@ namespace jucyaudio
                         joined(xExpected)));
             }
 
+            // --- 3b. A track that is not at 44.1 kHz is resampled at each sample's own position (#197) ---
+            //
+            // The exporter resampled such a track one 4096-sample block at a time, from a whole number of
+            // source samples and a start position rounded down. The position was wrong by up to a source
+            // sample and was set again at every block, which a tone shows as an error of 0.15 of its
+            // amplitude at 1 kHz. Linear interpolation at the right position is within 0.003.
+            {
+                // A library of one file, a mix of that one track, exported to WAV and read back whole.
+                struct ExportedTrack
+                {
+                    bool exported{false};
+                    std::filesystem::path sourceFile;
+                    double sampleRate{0.0};
+                    juce::AudioBuffer<float> audio;
+                };
+                const auto exportOneTrack = [&](const std::string &name,
+                                                const std::string &fileName,
+                                                const std::function<bool(const std::filesystem::path &)> &writeFixture,
+                                                Duration_t cueStart,
+                                                Duration_t startsAt = Duration_t{0}) -> std::optional<ExportedTrack>
+                {
+                    const auto root = selfTestRoot / std::format("timeline-resample-{}", name);
+                    std::error_code rootEc;
+                    std::filesystem::remove_all(root, rootEc);
+                    std::filesystem::create_directories(root, rootEc);
+                    ExportedTrack result;
+                    result.sourceFile = root / fileName;
+                    const std::string leadInName{"leadin.wav"};
+                    const bool leadInWritten =
+                        startsAt <= Duration_t{0} || writeSilentWav(root / leadInName, static_cast<uint32_t>(44100 * (startsAt.count() / 1000 + 1)));
+                    if (rootEc || !leadInWritten || !writeFixture(result.sourceFile) || !db.getLibraryRootManager().addRoot(pathToString(root)).has_value())
+                    {
+                        return std::nullopt;
+                    }
+                    const auto folderId = db.getFolderDatabase().findOrCreateFolderByPath(root);
+                    if (folderId <= 0 || !runScan({folderId}, false, report, std::format("{} fixture discovery", name)))
+                    {
+                        return std::nullopt;
+                    }
+                    const auto tracks = tracksUnder(db, folderId);
+                    if (tracks.size() != (startsAt > Duration_t{0} ? 2u : 1u) || !tracks.contains(fileName))
+                    {
+                        return std::nullopt;
+                    }
+
+                    std::vector<MixTrack> rows;
+                    if (startsAt > Duration_t{0})
+                    {
+                        // Silence in front, so that the track starts somewhere else than at sample 0.
+                        MixTrack lead{};
+                        lead.trackId = tracks.at(leadInName).trackId;
+                        lead.orderInMix = 0;
+                        lead.attachTo = startsAt;
+                        lead.attachFrom = Duration_t{0};
+                        rows.push_back(lead);
+                    }
+                    MixTrack row{};
+                    row.trackId = tracks.at(fileName).trackId;
+                    row.orderInMix = static_cast<int>(rows.size());
+                    row.cueStart = cueStart;
+                    row.attachTo = Duration_t{1000};
+                    row.attachFrom = Duration_t{0};
+                    rows.push_back(row);
+                    MixInfo mixInfo{};
+                    mixInfo.name = std::format("SelfTest Export Resample Mix {}", name);
+                    if (!mixManager.createOrUpdateMix(mixInfo, rows) || mixInfo.mixId <= 0)
+                    {
+                        return std::nullopt;
+                    }
+
+                    audio::ActiveExportSettings settings{};
+                    settings.outputPath = selfTestRoot / std::format("timeline-resample-{}.wav", name);
+                    std::filesystem::remove(settings.outputPath, rootEc);
+                    const auto exportResult = audio::MixExporter{}.exportMixToFile(mixInfo.mixId, settings, nullptr);
+                    result.exported = exportResult.success;
+
+                    juce::AudioFormatManager formatsForReading;
+                    formatsForReading.registerBasicFormats();
+                    std::unique_ptr<juce::AudioFormatReader> reader{
+                        formatsForReading.createReaderFor(juce::File{juce::String{pathToString(settings.outputPath)}})};
+                    if (exportResult.success && reader != nullptr)
+                    {
+                        result.sampleRate = reader->sampleRate;
+                        result.audio.setSize(static_cast<int>(reader->numChannels), static_cast<int>(reader->lengthInSamples));
+                        result.exported = reader->read(&result.audio, 0, static_cast<int>(reader->lengthInSamples), 0, true, true);
+                    }
+                    return result;
+                };
+
+                // 48 kHz PCM, a 1 kHz tone.
+                constexpr double kToneHz = 1000.0;
+                const auto sine = exportOneTrack(
+                    "pcm48k",
+                    "sine48k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 48000, 2 * 48000, kToneHz, 12000.0);
+                    },
+                    Duration_t{0});
+                if (!sine)
+                {
+                    return stop("Could not set up the 48 kHz export fixture.");
+                }
+                report.check(sine->exported && sine->sampleRate == 44100.0 && sine->audio.getNumSamples() >= 2 * 44100 - 4410,
+                    std::format("#197: a mix of one 48 kHz track exports at 44.1 kHz, about two seconds long ({} Hz, {} samples)",
+                        sine->sampleRate,
+                        sine->audio.getNumSamples()));
+                if (sine->audio.getNumSamples() >= 2 * 44100 - 4410)
+                {
+                    // The middle of the track, clear of any fade at its ends, and across sixteen block borders.
+                    constexpr int kFirst = 4410;
+                    constexpr int kCount = 44100 + 44100 / 2;
+
+                    // The tone the track holds, at the time of each output sample. Its level in the export is
+                    // whatever the exporter's gain made it, so the level is fitted and the shape is compared.
+                    const auto toneAt = [](int sample)
+                    {
+                        return std::sin(2.0 * std::numbers::pi * kToneHz * sample / 44100.0);
+                    };
+                    double dot{0.0};
+                    double power{0.0};
+                    for (int i = kFirst; i < kFirst + kCount; ++i)
+                    {
+                        dot += sine->audio.getSample(0, i) * toneAt(i);
+                        power += toneAt(i) * toneAt(i);
+                    }
+                    const double level = dot / power;
+                    double worst{0.0};
+                    for (int i = kFirst; i < kFirst + kCount; ++i)
+                    {
+                        worst = std::max(worst, std::abs(sine->audio.getSample(0, i) - level * toneAt(i)));
+                    }
+                    const double relative = level > 0.0 ? worst / level : 1.0;
+                    report.check(level > 0.05 && relative < 0.02,
+                        std::format(
+                            "#197: every exported sample is the tone at that sample's time (level {:.3f}, largest error {:.4f} of it; under 0.02 wanted)",
+                            level,
+                            relative));
+                }
+
+                // 32 kHz, starting 10 ms before its first sample (a negative cue start), and that first sample
+                // is loud: a cosine. Output samples 0 to 440 lie before the file and are silent; sample 441 is
+                // the file's first sample exactly (441 * 32000 / 44100 - 320 = 0). Interpolating towards the
+                // first sample from the silence in front of it would put 27% of it into sample 440.
+                const auto early = exportOneTrack(
+                    "presilence",
+                    "cosine32k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 32000, 32000, 500.0, 12000.0, std::numbers::pi / 2.0);
+                    },
+                    Duration_t{-10});
+                if (!early)
+                {
+                    return stop("Could not set up the pre-silence export fixture.");
+                }
+                if (early->exported && early->audio.getNumSamples() > 441)
+                {
+                    float loudestBefore{0.0f};
+                    for (int i = 0; i <= 440; ++i)
+                    {
+                        loudestBefore = std::max(loudestBefore, std::abs(early->audio.getSample(0, i)));
+                    }
+                    const float first = early->audio.getSample(0, 441);
+                    report.check(loudestBefore < 1.0e-4f && first > 0.3f,
+                        std::format("#197: a resampled track with a negative cue start is silent up to its first sample (loudest of samples 0 to 440: {:.4f}; "
+                                    "sample 441: {:.3f}, the file's first sample at 0.366)",
+                            loudestBefore,
+                            first));
+                }
+                else
+                {
+                    report.check(false, std::format("#197: the pre-silence mix exports ({} samples)", early->audio.getNumSamples()));
+                }
+
+                // The export against the source file itself: the file decoded in one sequential read and
+                // interpolated at each output sample's position, compared with every sample the export wrote,
+                // through the end of the file.
+                //
+                // This is what shows whether the exporter reads the source in sequence. A block needs the
+                // source sample its predecessor ended on, and JUCE's MP3 reader does not return the same
+                // samples for a read that goes back, or skips, as for one that continues: asked for the
+                // ranges this resampler needs, each starting a sample or two before the last one ended, it
+                // returned other samples from the third block on. So the resampler keeps what it has read
+                // and continues, and for an MP3 this comparison fails when it does not.
+                const auto compareWithSequentialDecode = [&report](const ExportedTrack &track, const std::string &what, double sourceRate, int startSample = 0)
+                {
+                    juce::AudioFormatManager formatsForReading;
+                    formatsForReading.registerBasicFormats();
+                    std::unique_ptr<juce::AudioFormatReader> source{
+                        formatsForReading.createReaderFor(juce::File{juce::String{pathToString(track.sourceFile)}})};
+                    const bool readable = track.exported && source != nullptr && source->sampleRate == sourceRate && source->lengthInSamples > 0 &&
+                                          track.audio.getNumSamples() > 44100;
+                    report.check(readable,
+                        std::format("#197: a mix of one {} exports ({} Hz source, {} source samples, {} exported)",
+                            what,
+                            source ? source->sampleRate : 0.0,
+                            source ? source->lengthInSamples : 0,
+                            track.audio.getNumSamples()));
+                    if (!readable)
+                    {
+                        return;
+                    }
+
+                    const auto sourceLength = static_cast<int>(source->lengthInSamples);
+                    // Two samples of silence after the end, for the interpolation's upper neighbour.
+                    juce::AudioBuffer<float> decoded{1, sourceLength + 2};
+                    decoded.clear();
+                    if (!source->read(&decoded, 0, sourceLength, 0, true, false))
+                    {
+                        report.check(false, std::format("#197: the {} could be decoded in one read", what));
+                        return;
+                    }
+                    const float *in = decoded.getReadPointer(0);
+
+                    double worst{0.0};
+                    int worstAt{-1};
+                    double loudest{0.0};
+                    for (int i = 0; i < track.audio.getNumSamples(); ++i)
+                    {
+                        // Silence in front of the track, where it does not start the mix.
+                        const double position = (i - startSample) * sourceRate / 44100.0;
+                        const auto index = static_cast<int>(position);
+                        double expected{0.0};
+                        if (i >= startSample && index < sourceLength)
+                        {
+                            const double fraction = position - index;
+                            expected = in[index] + fraction * (in[index + 1] - in[index]);
+                        }
+                        const double error = std::abs(track.audio.getSample(0, i) - expected);
+                        if (error > worst)
+                        {
+                            worst = error;
+                            worstAt = i;
+                        }
+                        loudest = std::max(loudest, std::abs(expected));
+                    }
+                    const auto lastSourceSampleReached = static_cast<juce::int64>((track.audio.getNumSamples() - 1 - startSample) * sourceRate / 44100.0);
+                    // 16-bit output: half a step is 0.000015.
+                    report.check(worst < 1.0e-4 && loudest > 0.1,
+                        std::format("#197: the export of the {} is its sequential decode at each sample's position ({} samples compared, largest "
+                                    "difference {:.6f} at sample {}, loudest {:.3f}; the export reaches source sample {} of {})",
+                            what,
+                            track.audio.getNumSamples(),
+                            worst,
+                            worstAt,
+                            loudest,
+                            lastSourceSampleReached,
+                            sourceLength));
+                };
+
+                // 48 kHz MP3: the reader that does not seek exactly.
+                const auto mp3 = exportOneTrack(
+                    "mp3",
+                    "tones48k.mp3",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeTwoToneMp3(file, 48000, 2 * 48000);
+                    },
+                    Duration_t{0});
+                // 96 kHz: more than two source samples per output sample, so a block starts past the sample
+                // the last one ended on, and the samples between are read and not used.
+                const auto fast = exportOneTrack(
+                    "pcm96k",
+                    "sine96k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 96000, 2 * 96000, 1000.0, 12000.0);
+                    },
+                    Duration_t{0});
+                // 32 kHz: fewer source samples than output samples, so a block starts up to two samples
+                // before the end of the last one.
+                const auto slow = exportOneTrack(
+                    "pcm32k",
+                    "sine32k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 32000, 2 * 32000, 1000.0, 12000.0);
+                    },
+                    Duration_t{0});
+                // 32 kHz again, starting at 10,031 ms: output sample 442,367, the last sample of a block. The
+                // track's first block is that one sample, made from source samples 0 and 1, and the second
+                // block starts between those two and keeps both.
+                const auto late = exportOneTrack(
+                    "late32k",
+                    "sine32k.wav",
+                    [](const std::filesystem::path &file)
+                    {
+                        return writeSineWav(file, 32000, 2 * 32000, 1000.0, 12000.0, std::numbers::pi / 2.0);
+                    },
+                    Duration_t{0},
+                    Duration_t{10031});
+                if (!mp3 || !fast || !slow || !late)
+                {
+                    return stop("Could not set up the MP3, 96 kHz and 32 kHz export fixtures.");
+                }
+                compareWithSequentialDecode(*mp3, "48 kHz MP3", 48000.0);
+                compareWithSequentialDecode(*fast, "96 kHz WAV", 96000.0);
+                compareWithSequentialDecode(*slow, "32 kHz WAV", 32000.0);
+                compareWithSequentialDecode(*late, "32 kHz WAV that starts on the last sample of a block", 32000.0, 442367);
+            }
+
             // --- 4. The exported file, against real PCM ---
             //
             // Two separate statements, and the second is not the one you would guess.
@@ -8286,6 +12872,82 @@ namespace jucyaudio
                     report.check(!std::filesystem::exists(partialPath, ec), "and the finished render was discarded rather than committed");
                 }
 
+                // --- The mixing loop reports its first and last block, and otherwise at most every 50 ms (#153) ---
+                //
+                // It used to report every block, about thirty times for this mix. The bound is taken from the
+                // time the export really took, so a slow machine is allowed the reports it is due.
+                const auto countRenderReports = [&](audio::ActiveExportSettings settings, const std::filesystem::path &target, std::string_view prefix)
+                {
+                    settings.outputPath = target;
+                    int renderReports{0};
+                    float firstProgress{-1.0f};
+                    float lastProgress{-1.0f};
+                    const auto started = std::chrono::steady_clock::now();
+                    const auto counted = toneExporter.exportMixToFile(toneMixInfo.mixId,
+                        settings,
+                        [&](float progress, const std::string &message)
+                        {
+                            if (message.starts_with(prefix))
+                            {
+                                firstProgress = renderReports == 0 ? progress : firstProgress;
+                                lastProgress = progress;
+                                ++renderReports;
+                            }
+                            return true;
+                        });
+                    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                    const auto allowed = elapsedMs / 50 + 2;
+                    report.check(counted.success && renderReports >= 1 && renderReports <= allowed && firstProgress < 0.5f && lastProgress >= 1.0f,
+                        std::format("#153: '{}' is reported for the first block, the last block and at most every 50 ms between ({} reports in "
+                                    "{} ms, {} allowed; first at {:.2f}, last at {:.2f}; said: '{}')",
+                            prefix,
+                            renderReports,
+                            elapsedMs,
+                            allowed,
+                            firstProgress,
+                            lastProgress,
+                            counted.message));
+
+                    // A cancel through a report the interval lets through. The first render report waits out the
+                    // interval, so the next block is due; that report is refused. It has to arrive before the last
+                    // block, the export has to fail, and the file the export above left has to stay as it was.
+                    std::error_code sizeEc;
+                    const auto sizeBefore = std::filesystem::file_size(target, sizeEc);
+                    int cancelReports{0};
+                    float refusedAt{-1.0f};
+                    const auto cancelled = toneExporter.exportMixToFile(toneMixInfo.mixId,
+                        settings,
+                        [&](float progress, const std::string &message)
+                        {
+                            if (!message.starts_with(prefix))
+                            {
+                                return true;
+                            }
+                            if (++cancelReports == 1)
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{80});
+                                return true;
+                            }
+                            refusedAt = progress;
+                            return false;
+                        });
+                    const auto sizeAfter = std::filesystem::file_size(target, sizeEc);
+                    report.check(!cancelled.success && cancelReports == 2 && refusedAt > 0.0f && refusedAt < 1.0f && !sizeEc && sizeBefore > 0 &&
+                                     sizeAfter == sizeBefore,
+                        std::format("#153: a block due by the interval is reported before the last one, and refusing it cancels the export and "
+                                    "keeps the previous file ({} render reports, refused at {:.2f}, cancelled: {}, {} bytes before, {} after)",
+                            cancelReports,
+                            refusedAt,
+                            !cancelled.success,
+                            sizeBefore,
+                            sizeAfter));
+
+                    std::error_code removeEc;
+                    std::filesystem::remove(target, removeEc);
+                    std::filesystem::remove(audio::companionM3UPathFor(target), removeEc);
+                };
+                countRenderReports(toneSettings, exportRoot / "counted-153.wav", "Exporting WAV...");
+
                 // --- A write that fails part way through leaves the previous export alone ---
                 //
                 // The propagation this proves: a refused write makes the mixing loop fail, run()
@@ -8459,6 +13121,7 @@ namespace jucyaudio
                             std::format("the MP3 that was already there is untouched ({} bytes)", mp3SizeBefore));
                         report.check(!std::filesystem::exists(mp3Partial, ec), "and the cancelled MP3 render left no partial behind");
                     }
+                    countRenderReports(mp3Settings, exportRoot / "counted-153.mp3", "Exporting MP3...");
 
                     // --- A refused write, through the MP3 path ---
                     //
@@ -8793,15 +13456,20 @@ namespace jucyaudio
                 // is the whole point, and the same technique the folder cache suite uses.
                 {
                     SqliteDatabase saboteur;
-                    // The first branch deliberately withholds the last track, so what comes out before
-                    // the failure is a genuine prefix - fewer rows than the clean read gave - and not
-                    // the whole answer with an error stapled to the end. A check that could not tell
-                    // those apart would pass on a read that had finished and then tripped.
-                    const bool broken = saboteur.open(pathToString(partialDbPath)) &&
-                        saboteur.execute("PRAGMA legacy_alter_table=ON;") &&
-                        saboteur.execute("ALTER TABLE Tracks RENAME TO Tracks_real;") &&
-                        saboteur.execute("CREATE VIEW Tracks AS SELECT * FROM Tracks_real WHERE track_id < 602 "
-                                         "UNION ALL SELECT * FROM Tracks_real WHERE track_id = abs(-9223372036854775807 - 1);");
+                    // The failure is the last track itself, so what comes out before it is a genuine
+                    // prefix - fewer rows than the clean read gave - and not the whole answer with an
+                    // error stapled to the end. A check that could not tell those apart would pass on a
+                    // read that had finished and then tripped.
+                    //
+                    // One SELECT over the table, so that the read, which is ordered by track_id, still
+                    // walks the table row by row and meets the failure third. A view that SQLite has to
+                    // sort - the UNION ALL this was before every read had an order (#143) - fails while
+                    // sorting, before the first row. The argument of abs() depends on the row, so it is
+                    // not evaluated once up front, and CASE keeps it from the rows that are let through.
+                    const bool broken = saboteur.open(pathToString(partialDbPath)) && saboteur.execute("PRAGMA legacy_alter_table=ON;") &&
+                                        saboteur.execute("ALTER TABLE Tracks RENAME TO Tracks_real;") &&
+                                        saboteur.execute("CREATE VIEW Tracks AS SELECT * FROM Tracks_real WHERE "
+                                                         "CASE WHEN track_id < 602 THEN 1 ELSE abs(track_id - 602 - 9223372036854775807 - 1) END;");
                     report.check(broken, "Tracks was replaced by one that answers with part of itself and then fails");
                 }
 
@@ -10169,6 +14837,123 @@ namespace jucyaudio
             // file while load() looked under the parent section: a configured column layout never came back.
             // A scratch file, so the app's own config is not involved.
             {
+                // #112: asString copies by length. It no longer appends a NUL to find the end, which on a full buffer
+                // needed an allocation that could fail. By length, a NUL written into the content is kept, and a
+                // buffer filled to the last byte of its built-in storage comes back whole.
+                {
+                    const std::string_view withNulContent{"before\0after", 12};
+                    StringWriter withNul;
+                    const bool appended = withNul.append(withNulContent);
+                    const auto withNulText = withNul.asString();
+                    StringWriter full;
+                    bool filled = true;
+                    for (int i = 0; i < 1024; ++i)
+                    {
+                        filled = full.append('x') && filled;
+                    }
+                    const auto fullText = full.asString();
+                    // #174: a writer at exactly that size moves and copies whole; the old moves asserted on it.
+                    StringWriter moved{std::move(full)};
+                    StringWriter copied{moved};
+                    StringWriter assigned;
+                    assigned = std::move(copied);
+                    report.check(moved.asString() == fullText && assigned.asString() == fullText,
+                        std::format("#174: a 1024-byte writer survives a move, a copy and a move assignment ({} and {} bytes)",
+                            moved.asString().size(),
+                            assigned.asString().size()));
+                    report.check(appended && withNulText == withNulContent && filled && fullText == std::string(1024, 'x'),
+                        std::format("#112: asString returns every written character (NUL kept: {}, full buffer: {} of 1024)",
+                            withNulText.size() == withNulContent.size(),
+                            fullText.size()));
+                }
+
+                // #141: TransitionCalculator scores every pair of a second in A's outro and a second in B's intro.
+                // A's contour is 0.9 except 0.6 at 25 s, which is on a phrase boundary; B's is 0.1 except 0.6 at 4 s,
+                // also on one. The only pair with equal energy and both on a phrase is (25 s, 4 s), scoring 1.0.
+                {
+                    using jucyaudio::database::background_tasks::TransitionCalculator;
+                    jucyaudio::database::background_tasks::EnergyAnalysisResult energyA{};
+                    energyA.energyContour.assign(30, 0.9f);
+                    energyA.energyContour[25] = 0.6f;
+                    energyA.phraseBoundaries = {Duration_t{25000}};
+                    energyA.outroStart = Duration_t{20000};
+                    energyA.isValid = true;
+                    jucyaudio::database::background_tasks::EnergyAnalysisResult energyB{};
+                    energyB.energyContour.assign(20, 0.1f);
+                    energyB.energyContour[4] = 0.6f;
+                    energyB.phraseBoundaries = {Duration_t{4000}};
+                    energyB.introEnd = Duration_t{10000};
+                    energyB.isValid = true;
+                    const auto transition = TransitionCalculator::calculate(energyA, Duration_t{30000}, energyB, Duration_t{20000}, Duration_t{2000});
+                    report.check(transition.isValid && transition.attachToA == Duration_t{25000} && transition.attachFromB == Duration_t{4000} &&
+                                     transition.score > 0.99f,
+                        std::format("#141: the transition joins the two matching phrase points (A at {} ms, B at {} ms, score {:.2f})",
+                            transition.attachToA.count(),
+                            transition.attachFromB.count(),
+                            transition.score));
+
+                    // #178: an outro marker at the end of A (a track shortened by a rescan keeps its old marker) leaves no
+                    // point in A to search. The result is then the fixed fallback with the crossfade the caller gave -
+                    // 2 s here: the end of A over the start of B, score 0.5 - not an unscored pair with score -1.
+                    auto endedA = energyA;
+                    endedA.outroStart = Duration_t{30000};
+                    const auto noSearch = TransitionCalculator::calculate(endedA, Duration_t{30000}, energyB, Duration_t{20000}, Duration_t{2000});
+                    report.check(noSearch.isValid && noSearch.attachToA == Duration_t{28000} && noSearch.attachFromB == Duration_t{2000} &&
+                                     noSearch.crossfadeDuration == Duration_t{2000} && noSearch.score == 0.5f,
+                        std::format("#178: with no point in A to search, the transition is the fallback with the caller's crossfade (A at {} ms, B at {} "
+                                    "ms, crossfade {} ms, score {:.2f})",
+                            noSearch.attachToA.count(),
+                            noSearch.attachFromB.count(),
+                            noSearch.crossfadeDuration.count(),
+                            noSearch.score));
+
+                    // #178: a track B that starts at full energy has an intro of length 0. Its start is then the one
+                    // candidate: A is attached where its outro matches B's opening energy (25 s, 0.6 against 0.6, both on
+                    // a phrase boundary), not at its outro marker; the score is a real one and the crossfade the short
+                    // one a good match gets (3 s), not the long one the unscored placeholders gave.
+                    auto loudStartB = energyB;
+                    loudStartB.energyContour.assign(20, 0.6f);
+                    loudStartB.phraseBoundaries = {Duration_t{0}};
+                    loudStartB.introEnd = Duration_t{0};
+                    const auto loudStart = TransitionCalculator::calculate(energyA, Duration_t{30000}, loudStartB, Duration_t{20000}, Duration_t{2000});
+                    report.check(loudStart.isValid && loudStart.attachToA == Duration_t{25000} && loudStart.attachFromB == Duration_t{0} &&
+                                     loudStart.score > 0.99f && loudStart.score <= 1.0f && loudStart.energyDifference < 0.01f &&
+                                     loudStart.crossfadeDuration == Duration_t{3000},
+                        std::format("#178: a track that starts at full energy is joined at its start, where A's outro matches it (A at {} ms, B at {} "
+                                    "ms, score {:.2f}, energy difference {:.2f}, crossfade {} ms)",
+                            loudStart.attachToA.count(),
+                            loudStart.attachFromB.count(),
+                            loudStart.score,
+                            loudStart.energyDifference,
+                            loudStart.crossfadeDuration.count()));
+                }
+
+                // #166: a TOML integer that does not fit an int32_t is refused, not narrowed. The target keeps
+                // the value it had, which for a setting is its default.
+                {
+                    const auto rangeFile = pathToString(selfTestRoot / "int-range.toml");
+                    {
+                        std::ofstream out{rangeFile, std::ios::trunc};
+                        out << "[Range]\nTooLarge = 4294967296\nTooSmall = -2147483649\nFits = -2147483648\n";
+                    }
+                    config::TomlBackend backend{rangeFile};
+                    int32_t tooLarge = 5;
+                    int32_t tooSmall = 5;
+                    int32_t fits = 5;
+                    const bool loadedTooLarge = backend.load("Range/TooLarge", tooLarge);
+                    const bool loadedTooSmall = backend.load("Range/TooSmall", tooSmall);
+                    const bool loadedFits = backend.load("Range/Fits", fits);
+                    report.check(!loadedTooLarge && tooLarge == 5 && !loadedTooSmall && tooSmall == 5 && loadedFits && fits == INT32_MIN,
+                        std::format("#166: integers outside int32_t are refused and leave the value alone; the smallest int32_t loads "
+                                    "(too large: {}/{}, too small: {}/{}, fits: {}/{})",
+                            loadedTooLarge,
+                            tooLarge,
+                            loadedTooSmall,
+                            tooSmall,
+                            loadedFits,
+                            fits));
+                }
+
                 const auto columnsFile = pathToString(selfTestRoot / "columns-roundtrip.toml");
                 {
                     // What every config file written before #80 holds: the defaults, at the top level.
@@ -10265,6 +15050,12 @@ namespace jucyaudio
                         return row >= 1 && row <= static_cast<RowIndex_t>(tracks.size()) ? &tracks[static_cast<size_t>(row - 1)] : nullptr;
                     }
 
+                    bool getNumberOfRows(int64_t &outCount) const override
+                    {
+                        outCount = static_cast<int64_t>(tracks.size()) + 1;
+                        return true;
+                    }
+
                     // What VirtualFolderNode does for a folder row: every track under it.
                     TrackInfosForOperationResult getTrackInfosForOperation(const std::vector<RowIndex_t> &rows) const override
                     {
@@ -10290,6 +15081,11 @@ namespace jucyaudio
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 2, 501), "another track's row is not");
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 0, 501), "nor is a folder row, even when the folder holds the playing track");
                 report.check(!ui::DataViewComponent::isPlayingRow(*node, 1, -1), "and with nothing playing no row is");
+                // #143: the same node asked where a track is. A node that holds its rows walks them, by track id.
+                const auto rowOfSecond = node->getRowForTrackId(502);
+                report.check(node->getRowForTrackId(501) == RowIndex_t{1} && rowOfSecond == RowIndex_t{2} && !node->getRowForTrackId(999),
+                    std::format("#143: a node that holds its rows finds a track's row and none for a track it does not show (502 is on row {})",
+                        rowOfSecond ? std::to_string(*rowOfSecond) : std::string{"none"}));
                 report.check(node->bulkLookups == 0, std::format("no row needed the node's bulk track lookup ({} lookups)", node->bulkLookups));
                 node->release(REFCOUNT_DEBUG_ARGS);
             }
@@ -10419,6 +15215,174 @@ namespace jucyaudio
                 }
             }
 
+            // --- 9a. The drag marker follows the pointer across the middle of a row (#121) ---
+            //
+            // The drop inserts above a row from its upper half and below it from its lower half. Crossing the middle
+            // of the same row changed the side the drop would use, but not the marker drawn for it.
+            {
+                struct Rows : juce::TableListBoxModel
+                {
+                    int getNumRows() override
+                    {
+                        return 5;
+                    }
+                    void paintRowBackground(juce::Graphics &, int, int, int, bool) override
+                    {
+                    }
+                    void paintCell(juce::Graphics &, int, int, int, int, bool) override
+                    {
+                    }
+                };
+
+                Rows rows;
+                ui::ScalableTableListBox list{{}, &rows};
+                list.getHeader().addColumn("Title", 1, 200);
+                list.setRowHeight(20);
+                list.setSize(400, 300);
+                list.updateContent();
+                const auto row = list.getRowPosition(2, true);
+                const auto dragTo = [&list](int y)
+                {
+                    list.itemDragMove(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, y}});
+                    return list.getDropOverlay().getDropPosition();
+                };
+                list.itemDragEnter(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, row.getY() + 3}});
+                const auto upper = dragTo(row.getY() + 3);
+                const auto lower = dragTo(row.getBottom() - 3);
+                const auto upperAgain = dragTo(row.getY() + 3);
+                report.check(upper == row.getY() && lower == row.getBottom() && upperAgain == row.getY(),
+                    std::format("#121: the marker moves to the edge the drop will use as the pointer crosses the middle of a row "
+                                "({}, {}, {}; row edges {} and {})",
+                        upper,
+                        lower,
+                        upperAgain,
+                        row.getY(),
+                        row.getBottom()));
+
+                // #161: below the last row there is no row to drop at. The marker goes, and so does the target the
+                // drop would have used: a release there moves nothing. The model has no mix, so a drop that did use
+                // a target would only log; the target itself is what is checked.
+                const auto lastRow = list.getRowPosition(rows.getNumRows() - 1, true);
+                const auto overBlank = dragTo(lastRow.getBottom() + 40);
+                report.check(lastRow.getBottom() + 40 < list.getHeight() && overBlank == -1 && ui::ScalableTableListBoxTestAccess::dropTargetRow(list) == -1,
+                    std::format("#161: over the blank space below the last row there is no marker and no drop target (marker {}, target {})",
+                        overBlank,
+                        ui::ScalableTableListBoxTestAccess::dropTargetRow(list)));
+
+                // And a release there, straight after a move over a row: JUCE calls itemDropped on mouse-up without
+                // another move, so the drop itself must go by where the release is. Row 0 dragged; the reorders asked
+                // for are recorded instead of applied.
+                std::vector<std::pair<std::vector<int>, int>> reorders;
+                ui::ScalableTableListBoxTestAccess::requestReorder(list) = [&reorders](const std::vector<int> &sourceRows, int targetRow)
+                {
+                    reorders.emplace_back(sourceRows, targetRow);
+                };
+                const auto dropAt = [&list](int y)
+                {
+                    list.itemDropped(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, y}});
+                };
+                std::ignore = dragTo(row.getY() + 3);
+                dropAt(lastRow.getBottom() + 40);
+                const auto afterBlankDrop = reorders.size();
+                // A release over the bottom of the column header, with no target from a move before it (the drag
+                // came in from outside the table): the header is not a row, and the drop moves nothing.
+                list.itemDragEnter(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, 0}});
+                const auto viewportTop = list.getViewport()->getY();
+                dropAt(viewportTop - 2);
+                const auto afterHeaderDrop = reorders.size();
+                report.check(viewportTop > 2 && afterHeaderDrop == 0,
+                    std::format("#161: a release over the bottom of the column header moves nothing (rows start at y={}, {} reorder(s))",
+                        viewportTop,
+                        afterHeaderDrop));
+
+                // A release on the vertical scrollbar, again with no target from a move: the scrollbar is inside the
+                // viewport but over no row. A list long enough to have one.
+                {
+                    struct ManyRows : juce::TableListBoxModel
+                    {
+                        int getNumRows() override
+                        {
+                            return 50;
+                        }
+                        void paintRowBackground(juce::Graphics &, int, int, int, bool) override
+                        {
+                        }
+                        void paintCell(juce::Graphics &, int, int, int, int, bool) override
+                        {
+                        }
+                    };
+                    ManyRows manyRows;
+                    ui::ScalableTableListBox longList{{}, &manyRows};
+                    longList.getHeader().addColumn("Title", 1, 200);
+                    longList.setRowHeight(20);
+                    longList.setSize(400, 300);
+                    longList.updateContent();
+                    int scrollbarReorders = 0;
+                    ui::ScalableTableListBoxTestAccess::requestReorder(longList) = [&scrollbarReorders](const std::vector<int> &, int)
+                    {
+                        ++scrollbarReorders;
+                    };
+                    auto *longViewport = longList.getViewport();
+                    const auto &scrollbar = longViewport->getVerticalScrollBar();
+                    const auto onScrollbar = scrollbar.getBounds().getCentre() + longViewport->getPosition();
+                    longList.itemDragEnter(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, juce::Point<int>{50, 0}});
+                    longList.itemDropped(juce::DragAndDropTarget::SourceDetails{juce::var{"MixTrackDrag:0"}, nullptr, onScrollbar});
+                    report.check(scrollbar.isVisible() && longList.getRowContainingPosition(onScrollbar.x, onScrollbar.y) >= 0 && scrollbarReorders == 0,
+                        std::format("#161: a release on the vertical scrollbar moves nothing (scrollbar visible={}, at ({}, {}), {} reorder(s))",
+                            scrollbar.isVisible(),
+                            onScrollbar.x,
+                            onScrollbar.y,
+                            scrollbarReorders));
+                }
+
+                std::ignore = dragTo(row.getY() + 3);
+                dropAt(row.getY() + 3);
+                // Row 0 dropped above row 2: index 2 with row 0 taken out is 1.
+                report.check(afterBlankDrop == 0 && reorders.size() == 1 && reorders[0].first == std::vector<int>{0} && reorders[0].second == 1,
+                    std::format("#161: a release over the blank space moves nothing, and a release over a row moves the dragged row there "
+                                "({} reorder(s) after the blank drop, {} in all{})",
+                        afterBlankDrop,
+                        reorders.size(),
+                        reorders.empty() ? std::string{} : std::format(", last to {}", reorders.back().second)));
+            }
+
+            // --- 9b. A track change asks the GL thread for a new preset and leaves its counter alone (#162) ---
+            //
+            // The auto-switch counter is read and written by renderOpenGL on the GL thread. onTrackChanged runs on the
+            // message thread; resetting the counter there was a data race. The GL thread resets it itself when it
+            // applies the queued preset change. No GL context is needed: nothing here renders.
+            {
+                ui::ProjectMComponent visualizer;
+                ui::ProjectMComponentTestAccess::framesSinceLastSwitch(visualizer) = 77;
+                visualizer.lockPreset(false);
+                visualizer.onTrackChanged();
+                const auto counter = ui::ProjectMComponentTestAccess::framesSinceLastSwitch(visualizer);
+                const bool queued = ui::ProjectMComponentTestAccess::randomPresetPending(visualizer);
+                const bool switchesOnTrackChange = config::theSettings.audioSettings.visualizerSwitchPresetOnTrackChange;
+                report.check(!switchesOnTrackChange || (queued && counter == 77),
+                    std::format("#162: a track change queues a preset change for the GL thread and does not write its counter "
+                                "(queued={}, counter={}, switch on track change={})",
+                        queued,
+                        counter,
+                        switchesOnTrackChange));
+                report.check(switchesOnTrackChange, "#162: the setting that makes a track change switch presets is on, so the check above tested something");
+            }
+
+            // --- 9c. An auto-switch interval too large for the frame count is capped, not overflowed (#164) ---
+            {
+                auto &interval = config::theSettings.audioSettings.visualizerPresetAutoSwitchSeconds;
+                const auto intervalBefore = interval.get();
+                interval.set(100000000);
+                int frames = 0;
+                {
+                    ui::ProjectMComponent visualizer;
+                    frames = ui::ProjectMComponentTestAccess::framesPerAutoSwitch(visualizer);
+                }
+                interval.set(intervalBefore);
+                report.check(frames == 30 * 24 * 60 * 60,
+                    std::format("#164: an interval of 100000000 s is capped at a day, and the frame count is 30 fps times that ({} frames)", frames));
+            }
+
             // --- 10. A timeline rebuilds itself when its mix's rows change under it (#37) ---
             //
             // Before, it found out only when an edit was refused as stale, so until then it showed rows the
@@ -10508,6 +15472,212 @@ namespace jucyaudio
                     std::format("#60: (the level is back to {} for the rest of the run)", spdlog::level::to_string_view(levelBefore).data()));
             }
 
+            // --- 11b. A VU meter falls by time, not by the number of timer calls (#145) ---
+            {
+                using Meter = ui::VUMeterTestAccess;
+                // Through update(), as the timer drives it: a reading of 1.0, then silence for half a second, in steps of
+                // 50 ms and in steps of a 30th. The bar falls the same either way.
+                const auto levelAfter = [](double step, int steps)
+                {
+                    ui::VUMeterComponent meter;
+                    meter.update(1.0f, step);
+                    for (int i = 0; i < steps; ++i)
+                    {
+                        meter.update(0.0f, step);
+                    }
+                    return Meter::level(meter);
+                };
+                const auto atTwenty = levelAfter(1.0 / 20.0, 10);
+                const auto atThirty = levelAfter(1.0 / 30.0, 15);
+                const auto expected = std::pow(0.7f, 10.0f);
+                // The peak is held for two seconds of ticks at 30 Hz, the rate the multiplexer runs the meters at.
+                ui::VUMeterComponent held;
+                held.update(1.0f, 1.0 / 30.0);
+                for (int i = 0; i < 57; ++i)
+                {
+                    held.update(0.0f, 1.0 / 30.0);
+                }
+                const auto peakAt1900ms = Meter::peak(held);
+                for (int i = 0; i < 6; ++i)
+                {
+                    held.update(0.0f, 1.0 / 30.0);
+                }
+                const auto peakAt2100ms = Meter::peak(held);
+                report.check(std::abs(atTwenty - expected) < 1e-4f && std::abs(atThirty - expected) < 1e-4f && peakAt1900ms == 1.0f && peakAt2100ms < 1.0f,
+                    std::format("#145: a VU meter falls by elapsed time and holds its peak two seconds whatever the call rate (level after 0.5 s: {:.4f} "
+                                "at 20 Hz, {:.4f} at 30 Hz, expected {:.4f}; peak at 1.9 s {:.3f}, at 2.1 s {:.3f})",
+                        atTwenty,
+                        atThirty,
+                        expected,
+                        peakAt1900ms,
+                        peakAt2100ms));
+
+                // A tick after a gap: the reading taken on it is shown as read, and a peak first seen on it is held two
+                // seconds from then. The gap belongs to what was shown before.
+                ui::VUMeterComponent late;
+                late.update(0.2f, 1.0 / 30.0);
+                late.update(1.0f, 0.25);
+                const auto freshLevel = Meter::level(late);
+                for (int i = 0; i < 57; ++i)
+                {
+                    late.update(0.0f, 1.0 / 30.0);
+                }
+                const auto latePeakAt1900ms = Meter::peak(late);
+                report.check(freshLevel == 1.0f && latePeakAt1900ms == 1.0f,
+                    std::format("#145: after a late tick the new reading is shown as read and its peak is held the full two seconds (shown {:.3f}, "
+                                "peak 1.9 s later {:.3f})",
+                        freshLevel,
+                        latePeakAt1900ms));
+
+                // A steady 1.0 until its hold runs out, then two seconds of a steady 0.6, or of silence. The lower
+                // reading starts a new hold at its own level, not at the falling bar's; silence starts none.
+                const auto afterExpiry = [](float reading)
+                {
+                    ui::VUMeterComponent meter;
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        meter.update(1.0f, 1.0 / 30.0);
+                    }
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        meter.update(reading, 1.0 / 30.0);
+                    }
+                    return std::pair{Meter::peak(meter), Meter::peakHoldTime(meter)};
+                };
+                const auto [lowerPeak, lowerHold] = afterExpiry(0.6f);
+                const auto [silentPeak, silentHold] = afterExpiry(0.0f);
+                report.check(lowerPeak == 0.6f && lowerHold > 0.0f && silentPeak == 0.0f && silentHold == 0.0f,
+                    std::format("#145: after a peak's hold runs out, a lower steady reading starts a new hold at its own level and silence starts "
+                                "none (0.6: peak {:.3f}, hold {:.3f} s; silence: peak {:.3f}, hold {:.3f} s)",
+                        lowerPeak,
+                        lowerHold,
+                        silentPeak,
+                        silentHold));
+            }
+
+            // --- 11c. Playheads repaint when they move on screen, not at every timer tick (#146) ---
+            {
+                // Each is set at its timer's rate; a repaint is asked for only when a pixel changes, or the line appears or goes.
+                ui::PlayheadOverlay overlay;
+                overlay.setSize(1000, 100);
+                // Pixel values half way between whole pixels, so that no product lands just below one.
+                const std::vector<bool> overlayRepaints{overlay.setPlayheadPosition(1.02, 10.0),
+                    overlay.setPlayheadPosition(1.08, 10.0),
+                    overlay.setPlayheadPosition(1.15, 10.0),
+                    overlay.setPlayheadPosition(1.15, 20.0),
+                    overlay.setPlayheadPosition(-1.0, 20.0),
+                    overlay.setPlayheadPosition(-1.0, 20.0)};
+
+                ui::MarkerRulerComponent ruler;
+                ruler.setSize(1000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                ruler.setMixDuration(std::chrono::milliseconds{100000});
+                const std::vector<bool> rulerRepaints{ruler.setPlaybackPosition(1020.0),
+                    ruler.setPlaybackPosition(1080.0),
+                    ruler.setPlaybackPosition(1150.0),
+                    ruler.setPlaybackPosition(0.0),
+                    ruler.setPlaybackPosition(0.0)};
+
+                // A position far past a duration that is out of date: 12 minutes on a ruler of 3,000 px that still
+                // thinks the mix is 1 ms long. The line's pixel would be 2,160,000,000, which no int holds; it is off
+                // the ruler, so no line is drawn and nothing is repainted. Paint it, too.
+                ui::MarkerRulerComponent staleRuler;
+                staleRuler.setSize(3000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                staleRuler.setMixDuration(std::chrono::milliseconds{1});
+                const bool offRulerRepainted = staleRuler.setPlaybackPosition(12.0 * 60.0 * 1000.0);
+                juce::Image staleImage{juce::Image::ARGB, 3000, ui::MarkerRulerComponent::RULER_HEIGHT, true};
+                {
+                    juce::Graphics staleGraphics{staleImage};
+                    staleRuler.paint(staleGraphics);
+                }
+                report.check(!offRulerRepainted,
+                    std::format(
+                        "#146: a playback position far past the ruler's duration draws no line and asks for no repaint (repainted: {})", offRulerRepainted));
+
+                // #205: the line follows a new duration without a new position, which only arrives while the mix
+                // plays. 2 s into a mix of 4 s is half way across 1,000 px; once the mix is 6 s long, a third.
+                ui::MarkerRulerComponent growingRuler;
+                growingRuler.setSize(1000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                growingRuler.setMixDuration(std::chrono::milliseconds{4000});
+                growingRuler.setPlaybackPosition(2000.0);
+                const auto lineBefore = ui::MarkerRulerTestAccess::lineX(growingRuler);
+                growingRuler.setMixDuration(std::chrono::milliseconds{6000});
+                const auto lineAfter = ui::MarkerRulerTestAccess::lineX(growingRuler);
+                report.check(lineBefore == 500 && lineAfter == 333,
+                    std::format("#205: the ruler's playback line moves with a new mix length, without a new position (at {} px, then {} px)",
+                        lineBefore.value_or(-1),
+                        lineAfter.value_or(-1)));
+
+                // #205: the ruler keeps its markers while the mix is shortened under them. A marker at 10 h on a mix of
+                // 20 h is half way across; once the mix is 10 ms long its pixel would be 3,600,000,000, which no int
+                // holds, and with no length at all it used to be 0, where it could still be clicked. Off the mix, it is
+                // neither drawn nor found. Painted in each state.
+                using Ruler = ui::MarkerRulerTestAccess;
+                constexpr std::chrono::milliseconds tenHours{10LL * 3600 * 1000};
+                ui::MarkerRulerComponent shrinkingRuler;
+                shrinkingRuler.setSize(1000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                MixMarker farMarker{};
+                farMarker.marker_id = 1;
+                farMarker.position = tenHours;
+                shrinkingRuler.setMarkers({farMarker});
+                juce::Image shrinkingImage{juce::Image::ARGB, 1000, ui::MarkerRulerComponent::RULER_HEIGHT, true};
+                const auto paintShrinking = [&]
+                {
+                    juce::Graphics shrinkingGraphics{shrinkingImage};
+                    shrinkingRuler.paint(shrinkingGraphics);
+                };
+                shrinkingRuler.setMixDuration(2 * tenHours);
+                paintShrinking();
+                const auto xOnMix = Ruler::markerX(shrinkingRuler, tenHours);
+                const bool foundOnMix = Ruler::markerAt(shrinkingRuler, 500);
+                shrinkingRuler.setMixDuration(std::chrono::milliseconds{10});
+                paintShrinking();
+                const auto xShortened = Ruler::markerX(shrinkingRuler, tenHours);
+                const bool foundShortened = Ruler::markerAt(shrinkingRuler, 0) || Ruler::markerAt(shrinkingRuler, 1000);
+                shrinkingRuler.setMixDuration(std::chrono::milliseconds{0});
+                paintShrinking();
+                const auto xEmpty = Ruler::markerX(shrinkingRuler, tenHours);
+                const bool foundEmpty = Ruler::markerAt(shrinkingRuler, 0);
+                report.check(xOnMix == 500 && foundOnMix && !xShortened && !foundShortened && !xEmpty && !foundEmpty,
+                    std::format("#205: a marker past the end of a shortened mix is neither drawn nor clicked (20 h: {} px, found {}; 10 ms: {}, "
+                                "found {}; empty: {}, found {})",
+                        xOnMix.value_or(-1),
+                        foundOnMix,
+                        xShortened ? std::to_string(*xShortened) + " px" : std::string{"off"},
+                        foundShortened,
+                        xEmpty ? std::to_string(*xEmpty) + " px" : std::string{"off"},
+                        foundEmpty));
+
+                juce::AudioFormatManager formats;
+                juce::AudioThumbnailCache thumbnails{1};
+                ui::EnhancedPlayerTestAccess::Waveform waveform{formats, thumbnails};
+                waveform.setSize(104, 40); // 100 px of waveform inside a 2 px margin
+                const std::vector<bool> waveformRepaints{waveform.setPlaybackPosition(0.001),
+                    waveform.setPlaybackPosition(0.005),
+                    waveform.setPlaybackPosition(0.012),
+                    waveform.setPlaybackPosition(1.0),
+                    waveform.setPlaybackPosition(1.5),
+                    waveform.setPlaybackPosition(0.0)};
+
+                const auto asText = [](const std::vector<bool> &repaints)
+                {
+                    std::string text;
+                    for (const auto repainted : repaints)
+                    {
+                        text += repainted ? '1' : '0';
+                    }
+                    return text;
+                };
+                const auto overlayText = asText(overlayRepaints);
+                const auto rulerText = asText(rulerRepaints);
+                const auto waveformText = asText(waveformRepaints);
+                report.check(overlayText == "101110" && rulerText == "10110" && waveformText == "101101",
+                    std::format("#146: the mix playhead, the ruler and the player waveform repaint only when the playhead moves on screen "
+                                "(overlay {}, expected 101110; ruler {}, expected 10110; waveform {}, expected 101101)",
+                        overlayText,
+                        rulerText,
+                        waveformText));
+            }
+
             // --- 12. The filter box takes the toolbar's free width, and clears with one click (#71) ---
             {
                 using Toolbar = ui::DynamicToolbarTestAccess;
@@ -10531,12 +15701,136 @@ namespace jucyaudio
                     std::format("#71: and never gets narrower than {} px ({} px in a 500 px toolbar)", Toolbar::minimumWidth(), narrow));
                 report.check(Toolbar::clear(toolbar).getX() >= Toolbar::filter(toolbar).getRight(), "#71: the clear button sits right of the box");
 
+                // #84: shrinking the toolbar hides the action buttons that no longer fit, rather than leaving them at the
+                // bounds the wider toolbar gave them, over the always-visible buttons. Widening it shows them again.
+                {
+                    const auto buttons = Toolbar::actionButtons(toolbar);
+                    const auto countVisible = [&buttons]()
+                    {
+                        return std::ranges::count_if(buttons,
+                            [](juce::Component *button)
+                            {
+                                return button->isVisible();
+                            });
+                    };
+                    toolbar.setSize(1800, 40);
+                    const auto visibleWhenWide = countVisible();
+                    toolbar.setSize(500, 40);
+                    const auto visibleWhenNarrow = countVisible();
+                    const auto boundary = Toolbar::alwaysVisibleLeft(toolbar);
+                    const bool noneOverlaps = std::ranges::none_of(buttons,
+                        [boundary](juce::Component *button)
+                        {
+                            return button->isVisible() && button->getRight() > boundary;
+                        });
+                    // A width where some fit and some do not: the ones shown are the first ones, side by side, and
+                    // none of them reaches the always-visible buttons.
+                    int partialWidth = 0;
+                    for (int width = 500; width <= 1800 && partialWidth == 0; width += 10)
+                    {
+                        toolbar.setSize(width, 40);
+                        const auto visible = countVisible();
+                        if (visible > 0 && visible < std::ssize(buttons))
+                        {
+                            partialWidth = width;
+                        }
+                    }
+                    const auto visibleWhenPartial = countVisible();
+                    const auto partialBoundary = Toolbar::alwaysVisibleLeft(toolbar);
+                    // The first visibleWhenPartial buttons are shown, every later one is hidden.
+                    bool shownArePrefix = true;
+                    for (size_t i = 0; i < buttons.size(); ++i)
+                    {
+                        shownArePrefix = shownArePrefix && buttons[i]->isVisible() == (static_cast<std::ptrdiff_t>(i) < visibleWhenPartial);
+                    }
+                    const bool partialNoneOverlaps = std::ranges::none_of(buttons,
+                        [partialBoundary](juce::Component *button)
+                        {
+                            return button->isVisible() && button->getRight() > partialBoundary;
+                        });
+                    report.check(partialWidth > 0 && shownArePrefix && partialNoneOverlaps,
+                        std::format("#84: where only some fit, the first {} of {} are shown and none overlaps the always-visible ones ({} px)",
+                            visibleWhenPartial,
+                            buttons.size(),
+                            partialWidth));
+
+                    toolbar.setSize(1800, 40);
+                    const auto visibleWhenWideAgain = countVisible();
+                    report.check(!buttons.empty() && visibleWhenWide == std::ssize(buttons) && visibleWhenNarrow < visibleWhenWide && noneOverlaps &&
+                                     visibleWhenWideAgain == visibleWhenWide,
+                        std::format("#84: action buttons that do not fit are hidden, none overlaps the always-visible ones, and they come back "
+                                    "(visible: {} of {} wide, {} narrow, {} wide again; overlap: {})",
+                            visibleWhenWide,
+                            buttons.size(),
+                            visibleWhenNarrow,
+                            visibleWhenWideAgain,
+                            !noneOverlaps));
+                }
+
+                // #176: at the narrowest the main window can get, the toolbar's fixed controls still sit side by side:
+                // the always-visible buttons start right of the help button. Below about 510 px they do not.
+                {
+                    using jucyaudio::ui::MainComponent;
+                    toolbar.setSize(MainComponent::minimumWindowWidth, 40);
+                    const auto helpRight = Toolbar::help(toolbar).getRight();
+                    const auto fixedLeft = Toolbar::alwaysVisibleLeft(toolbar);
+                    report.check(Toolbar::clear(toolbar).getRight() <= Toolbar::help(toolbar).getX() && helpRight <= fixedLeft,
+                        std::format("#176: at the main window's minimum width ({} px) the always-visible buttons do not overlap the filter's clear "
+                                    "and help buttons (help ends at {}, they start at {})",
+                            MainComponent::minimumWindowWidth,
+                            helpRight,
+                            fixedLeft));
+
+                    // The window gets that minimum as its resize limit. Asked of the constrainer, so that it does not
+                    // depend on the display the test happens to run on.
+                    juce::DocumentWindow limited{"selftest-176", juce::Colours::black, 0, false};
+                    limited.setResizable(true, true);
+                    MainComponent::applyMinimumWindowSize(limited);
+                    const auto *constrainer = limited.getConstrainer();
+                    const int limitWidth = constrainer != nullptr ? constrainer->getMinimumWidth() : -1;
+                    const int limitHeight = constrainer != nullptr ? constrainer->getMinimumHeight() : -1;
+                    report.check(limitWidth == MainComponent::minimumWindowWidth && limitHeight == MainComponent::minimumWindowHeight,
+                        std::format("#176: the main window's resize limit is its minimum size ({} x {})", limitWidth, limitHeight));
+                }
+
                 Toolbar::filter(toolbar).setText("bpm:>120", false);
                 Toolbar::clear(toolbar).triggerClick();
                 juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
                 report.check(Toolbar::filter(toolbar).isEmpty(), "#71: the clear button empties the filter box");
                 report.check(applied == std::vector<std::string>{""},
                     std::format("#71: and applies the empty filter once, as Return would ({} call(s))", applied.size()));
+
+                // The text deleted by hand before the click: the click still drops the undo history, so Undo cannot
+                // bring back a filter the view no longer applies.
+                auto &filterBox = Toolbar::filter(toolbar);
+                filterBox.setText("bpm:>120", false);
+                filterBox.selectAll();
+                filterBox.insertTextAtCaret({});
+                const bool deletedByHand = filterBox.isEmpty();
+                Toolbar::clear(toolbar).triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                std::ignore = filterBox.undo();
+                const auto afterUndo = filterBox.getText().toStdString();
+                report.check(deletedByHand && afterUndo.empty(),
+                    std::format("#71: after the text was deleted by hand, the clear button still leaves nothing to undo (deleted: {}, after "
+                                "Undo '{}')",
+                        deletedByHand,
+                        afterUndo));
+
+                // #204: Show Track in Library clears the box with setFilterText(..., sendNotification) and looks for the
+                // track at once. The filter has to be applied by then, not only the box emptied.
+                applied.clear();
+                toolbar.setFilterText("year:1991", juce::sendNotification);
+                toolbar.setFilterText({}, juce::sendNotification);
+                const auto appliedWhenNotifying = applied;
+                toolbar.setFilterText("year:1991", juce::dontSendNotification);
+                const auto textShown = Toolbar::filter(toolbar).getText().toStdString();
+                report.check(appliedWhenNotifying == std::vector<std::string>{"year:1991", ""} && applied == appliedWhenNotifying && textShown == "year:1991",
+                    std::format("#204: setting the filter text with a notification applies it at once, without one only shows it ({} applied with, "
+                                "{} without, box '{}')",
+                        appliedWhenNotifying.size(),
+                        applied.size() - appliedWhenNotifying.size(),
+                        textShown));
             }
 
             // --- 13. The scan dialog can back the database up first, and a failed backup stops the scan (#69) ---
@@ -10590,6 +15884,147 @@ namespace jucyaudio
                     report.check(refusals.size() == 1 && refusals.front().find("so the scan was not started") != std::string::npos,
                         std::format("#69: a failed backup says the scan was not started ({} message(s))", refusals.size()));
                     report.check(windowNamed("Scanning Library") == nullptr, "#69: and no scan was started");
+                }
+            }
+
+            // --- 13a. A track removal the database refuses leaves playback running (#107) ---
+            //
+            // The timeline stopped playback before it saved the mix without the selected row, and on a failed save
+            // called play(), which starts the mix from the beginning. A trigger refuses the save; a real
+            // PlaybackController plays the mix (its state machine needs no audio device).
+            {
+                MixId playMixId{0};
+                {
+                    std::vector<MixTrack> playRows;
+                    for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
+                    {
+                        MixTrack row{};
+                        row.trackId = entry.second.trackId;
+                        row.orderInMix = static_cast<int>(playRows.size());
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        playRows.push_back(row);
+                    }
+                    MixInfo playMix{};
+                    playMix.name = "SelfTest Refused Removal";
+                    if (playRows.size() >= 2 && theTrackLibrary.getMixManager().createOrUpdateMix(playMix, playRows))
+                    {
+                        playMixId = playMix.mixId;
+                    }
+                }
+                SqliteDatabase direct;
+                const bool armed = playMixId > 0 && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                   direct.execute(std::format("CREATE TRIGGER selftest_refuse_removal BEFORE DELETE ON MixTracks WHEN OLD.mix_id = {} "
+                                                              "BEGIN SELECT RAISE(ABORT, 'selftest refuses the removal'); END;",
+                                       playMixId));
+                report.check(armed, "#107: a mix whose rows cannot be deleted was set up");
+                if (armed)
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(playMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    ui::PlaybackController controller;
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.setPlaybackController(&controller);
+                        editor.loadMix(node);
+                        auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+                        ui::MixTrackComponent *second = nullptr;
+                        for (int i = 0; second == nullptr && i < timeline.getNumChildComponents(); ++i)
+                        {
+                            auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                            if (component != nullptr && component->getOrderInMix() == 1)
+                            {
+                                second = component;
+                            }
+                        }
+                        // The engine applies a seek in its audio callback, and there is no audio device here,
+                        // so the callback is called by hand: once to apply the start position, and once after
+                        // the removal, to apply whatever seek the removal asked for.
+                        controller.prepareToPlay(512, 44100.0);
+                        juce::AudioBuffer<float> block{2, 512};
+                        const auto runAudioBlock = [&controller, &block]()
+                        {
+                            controller.getNextAudioBlock(juce::AudioSourceChannelInfo{&block, 0, block.getNumSamples()});
+                        };
+                        const bool loaded = controller.loadMix(&node->getMixProjectLoader());
+                        controller.playMixFrom(0.5);
+                        runAudioBlock();
+                        const bool playingBefore = controller.isPlaying();
+                        report.check(second != nullptr && loaded && playingBefore,
+                            std::format("#107: the mix is playing with its second track selected (track {}, loaded={}, playing={})",
+                                second != nullptr ? "found" : "missing",
+                                loaded,
+                                playingBefore));
+                        if (second != nullptr && playingBefore)
+                        {
+                            // Through TimelineComponent::deleteSelectedTrack, which Delete, Backspace and the track's
+                            // context menu all call.
+                            const auto positionBefore = controller.getCurrentPositionSeconds();
+                            const auto storedBefore = theTrackLibrary.getMixManager().getMixTracks(playMixId).size();
+                            const auto loadedBefore = node->getMixProjectLoader().getMixTracks().size();
+                            timeline.setSelectedTrack(second);
+                            const bool deleted = timeline.deleteSelectedTrack();
+                            runAudioBlock();
+                            const auto positionAfter = controller.getCurrentPositionSeconds();
+                            const auto storedAfter = theTrackLibrary.getMixManager().getMixTracks(playMixId).size();
+                            const auto loadedAfter = node->getMixProjectLoader().getMixTracks().size();
+                            report.check(!deleted && controller.isPlaying() && positionBefore >= 0.5 && positionAfter >= positionBefore &&
+                                             storedAfter == storedBefore && loadedAfter == loadedBefore,
+                                std::format("#107: the refused removal leaves the mix playing where it was, its rows in place "
+                                            "(deleted={}, playing={}, position {} -> {} s, {} -> {} rows stored, {} -> {} loaded)",
+                                    deleted,
+                                    controller.isPlaying(),
+                                    positionBefore,
+                                    positionAfter,
+                                    storedBefore,
+                                    storedAfter,
+                                    loadedBefore,
+                                    loadedAfter));
+
+                            // And once the database lets it: the same row is removed while the mix plays - exactly
+                            // that row, from storage and from the loader - and playback resumes where it was.
+                            const auto trackIdsOf = [](const std::vector<MixTrack> &rows)
+                            {
+                                std::vector<TrackId> ids;
+                                for (const auto &row : rows)
+                                {
+                                    ids.push_back(row.trackId);
+                                }
+                                return ids;
+                            };
+                            auto expectedIds = trackIdsOf(theTrackLibrary.getMixManager().getMixTracks(playMixId));
+                            if (expectedIds.size() == 3)
+                            {
+                                expectedIds.erase(expectedIds.begin() + 1);
+                            }
+                            std::ignore = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_removal;");
+                            const auto resumeFrom = controller.getCurrentPositionSeconds();
+                            const bool removed = timeline.deleteSelectedTrack();
+                            runAudioBlock();
+                            const auto positionResumed = controller.getCurrentPositionSeconds();
+                            const auto storedIds = trackIdsOf(theTrackLibrary.getMixManager().getMixTracks(playMixId));
+                            const auto loadedIds = trackIdsOf(node->getMixProjectLoader().getMixTracks());
+                            report.check(removed && expectedIds.size() == 2 && storedIds == expectedIds && loadedIds == expectedIds,
+                                std::format("#107: a removal the database accepts takes exactly the selected row, from storage and the loader "
+                                            "(removed={}, {} stored, {} loaded)",
+                                    removed,
+                                    storedIds.size(),
+                                    loadedIds.size()));
+                            report.check(controller.isPlaying() && positionResumed >= resumeFrom && positionResumed < resumeFrom + 0.1,
+                                std::format("#107: and playback resumes where it was (playing={}, position {} -> {} s)",
+                                    controller.isPlaying(),
+                                    resumeFrom,
+                                    positionResumed));
+                        }
+                        controller.stop();
+                        controller.releaseResources();
+                        editor.setPlaybackController(nullptr);
+                    }
+                }
+                std::ignore = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_removal;");
+                if (playMixId > 0)
+                {
+                    theTrackLibrary.getMixManager().removeMix(playMixId);
                 }
             }
 
@@ -10785,11 +16220,127 @@ namespace jucyaudio
                                     ui::MixTrackComponentTestAccess::gainSlider(*view).setValue(1.5, juce::sendNotificationSync);
                                     report.check(commits == 1, std::format("#96: a change that is not a gesture is committed at once ({} commits)", commits));
                                 }
+
+                                // #208: a cue end dragged to a point is stored as that point. Its marker is at the track's
+                                // length plus the cue end, in the track's own time, which xToTime gives with the cue start
+                                // included; the cue start used to be subtracted a second time. A 1 s cue start, the view
+                                // 1,000 px wide, and the marker dragged 300 px past the view's right edge, where it starts.
+                                {
+                                    auto mixTrack = loader.getMixTracks().front();
+                                    mixTrack.cueStart = Duration_t{1000};
+                                    mixTrack.cueEnd = Duration_t{0};
+                                    ui::MixTrackComponent view{mixTrack, *trackInfo, formats, thumbnails};
+                                    view.setSize(1000, ui::MixTrackComponent::TOTAL_COMPONENT_HEIGHT);
+                                    std::optional<Duration_t> storedCueEnd;
+                                    view.onCueAttachChanged = [&storedCueEnd](int, const MixTrack &updated)
+                                    {
+                                        storedCueEnd = updated.cueEnd;
+                                    };
+                                    const auto cueMouse = [&mouse, &view](float x, float downX, bool dragged)
+                                    {
+                                        const auto now = juce::Time::getCurrentTime();
+                                        const auto y = static_cast<float>(view.getHeight() - 10); // in the waveform area
+                                        return juce::MouseEvent{mouse,
+                                            {x, y},
+                                            juce::ModifierKeys{juce::ModifierKeys::leftButtonModifier},
+                                            juce::MouseInputSource::defaultPressure,
+                                            juce::MouseInputSource::defaultOrientation,
+                                            juce::MouseInputSource::defaultRotation,
+                                            juce::MouseInputSource::defaultTiltX,
+                                            juce::MouseInputSource::defaultTiltY,
+                                            &view,
+                                            &view,
+                                            now,
+                                            {downX, y},
+                                            now,
+                                            1,
+                                            dragged};
+                                    };
+                                    // The handlers are private overrides; juce::Component's are public and dispatch to them.
+                                    juce::Component &asComponent = view;
+                                    asComponent.mouseDown(cueMouse(998.0f, 998.0f, false));
+                                    asComponent.mouseUp(cueMouse(1300.0f, 998.0f, true));
+                                    // The time xToTime gives at 1,300 px: the cue start plus 1.3 times the shown length.
+                                    const auto shown = mixTrack.getEffectiveDuration(trackInfo->duration);
+                                    const auto dropTime = mixTrack.cueStart + std::chrono::duration_cast<Duration_t>(std::chrono::duration<double>(
+                                                                                  1.3 * std::chrono::duration<double>(shown).count()));
+                                    const auto expected = dropTime - trackInfo->duration;
+                                    report.check(storedCueEnd.has_value() && std::chrono::abs(*storedCueEnd - expected) <= Duration_t{1},
+                                        std::format("#208: a cue end dragged with a cue start of 1 s is stored where it was dropped ({} ms, expected {} ms)",
+                                            storedCueEnd ? std::to_string(storedCueEnd->count()) : std::string{"none"},
+                                            expected.count()));
+                                }
                             }
                         }
+                        // #205: an attach-point edit lays the tracks out again, and the ruler, which spans the whole
+                        // mix, follows. It used to get its length only when the mix was loaded. The first row's edit
+                        // moves every later track; the last row's moves no other track.
+                        // The ruler is set to a length nothing would compute before each.
+                        if (loader.getMixTracks().size() >= 3)
+                        {
+                            const auto attachEdit = [&](size_t row, Duration_t attachTo)
+                            {
+                                auto edited = loader.getMixTracks()[row];
+                                edited.attachTo = attachTo;
+                                Editor::setRulerLength(editor, std::chrono::milliseconds{1});
+                                timeline.onCueAttachChanged(edited.orderInMix, edited);
+                                return Editor::rulerLength(editor);
+                            };
+                            const auto lengthBefore = loader.calculateMixDuration();
+                            const auto afterFirst = attachEdit(0, loader.getMixTracks()[0].attachTo + Duration_t{2000});
+                            const auto lengthAfterFirst = loader.calculateMixDuration();
+                            const auto lastRow = loader.getMixTracks().size() - 1;
+                            const auto afterLast = attachEdit(lastRow, loader.getMixTracks()[lastRow].attachTo + Duration_t{1000});
+                            const auto lengthAfterLast = loader.calculateMixDuration();
+                            report.check(lengthAfterFirst != lengthBefore && afterFirst == lengthAfterFirst && afterLast == lengthAfterLast,
+                                std::format("#205: an attach-point edit sets the ruler to the mix's new length (first row: mix {} -> {} ms, ruler {} ms; "
+                                            "last row: mix {} ms, ruler {} ms)",
+                                    lengthBefore.count(),
+                                    lengthAfterFirst.count(),
+                                    afterFirst.count(),
+                                    lengthAfterLast.count(),
+                                    afterLast.count()));
+
+                            // #206: extending the last track's cue end past its audio makes it end after every other
+                            // track. Its view takes the new bounds and the timeline grows to hold it.
+                            auto extended = loader.getMixTracks()[lastRow];
+                            extended.cueEnd += Duration_t{3000};
+                            timeline.onCueAttachChanged(extended.orderInMix, extended);
+                            const auto &lastRowNow = loader.getMixTracks()[lastRow];
+                            const auto lastInfo = theTrackLibrary.getTrackById(lastRowNow.trackId);
+                            const auto pps = timeline.getPixelsPerSecond();
+                            const auto seconds = [](Duration_t d)
+                            {
+                                return std::chrono::duration<double>(d).count();
+                            };
+                            const auto lastStart = calculateMixTrackStarts(loader.getMixTracks())[lastRow] + lastRowNow.cueStart;
+                            const auto expectedX = static_cast<int>(seconds(lastStart) * pps);
+                            const auto expectedWidth = lastInfo ? static_cast<int>(seconds(lastRowNow.getEffectiveDuration(lastInfo->duration)) * pps) : -1;
+                            const auto expectedTimelineWidth = static_cast<int>(seconds(loader.calculateMixDuration()) * pps) + 200;
+                            ui::MixTrackComponent *lastView = nullptr;
+                            for (int i = 0; lastView == nullptr && i < timeline.getNumChildComponents(); ++i)
+                            {
+                                auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                                if (component != nullptr && component->getOrderInMix() == static_cast<int>(lastRow))
+                                {
+                                    lastView = component;
+                                }
+                            }
+                            const auto lastBounds = lastView ? lastView->getBounds() : juce::Rectangle<int>{};
+                            report.check(lastView != nullptr && lastBounds.getX() == expectedX && lastBounds.getWidth() == expectedWidth &&
+                                             timeline.getWidth() == expectedTimelineWidth,
+                                std::format("#206: a cue edit on the last track moves its view and widens the timeline (view x {} w {}, expected {} {}; "
+                                            "timeline {} px, expected {})",
+                                    lastBounds.getX(),
+                                    lastBounds.getWidth(),
+                                    expectedX,
+                                    expectedWidth,
+                                    timeline.getWidth(),
+                                    expectedTimelineWidth));
+                        }
+
                         const auto rowsBefore = loader.getMixTracks().size();
-                        // A value nothing would compute: the rows here all start at zero, so the mix is as long with
-                        // one track as with three, and only a refresh can put the computed length back.
+                        // A value nothing would compute, so only a refresh can put the computed length back.
                         Editor::setRulerLength(editor, std::chrono::milliseconds{1});
 
                         if (first != nullptr)
@@ -10814,6 +16365,299 @@ namespace jucyaudio
                             std::format("#85: and the removal is undone once Undo is asked for ({} rows)", theTrackLibrary.getMixManager().getMixTracks(undoMixId).size()));
                     }
                     node->release(REFCOUNT_DEBUG_ARGS);
+                }
+            }
+
+            // --- 14b. Removing a mix's last track sets the ruler to zero (#205) ---
+            //
+            // The timeline lays out no tracks then, and the ruler used to keep the length the mix had before.
+            {
+                MixId soloMixId{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo soloMix{};
+                    soloMix.name = "SelfTest Last Track Removed";
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(soloMix, rows))
+                        {
+                            soloMixId = soloMix.mixId;
+                        }
+                    }
+                }
+                report.check(soloMixId > 0, "#205: a mix of one track was created");
+                if (soloMixId > 0)
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(soloMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(node);
+                        const auto lengthLoaded = ui::MixEditorTestAccess::rulerLength(editor);
+                        // Cut (Ctrl+X) on the only track: what the timeline does with it is remove it from the mix.
+                        auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+                        ui::MixTrackComponent *only = nullptr;
+                        for (int i = 0; only == nullptr && i < timeline.getNumChildComponents(); ++i)
+                        {
+                            only = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                        }
+                        if (only != nullptr)
+                        {
+                            timeline.setSelectedTrack(only);
+                            timeline.cutSelectedTrackToClipboard();
+                        }
+                        const auto lengthAfter = ui::MixEditorTestAccess::rulerLength(editor);
+                        const auto rowsLeft = node->getMixProjectLoader().getMixTracks().size();
+                        report.check(lengthLoaded.count() > 0 && only != nullptr && rowsLeft == 0 && lengthAfter.count() == 0,
+                            std::format("#205: removing a mix's only track sets the ruler's length to zero (loaded {} ms, track shown: {}, {} rows "
+                                        "left, then {} ms)",
+                                lengthLoaded.count(),
+                                only != nullptr,
+                                rowsLeft,
+                                lengthAfter.count()));
+                    }
+                    theTrackLibrary.getMixManager().removeMix(soloMixId);
+                }
+            }
+
+            // --- 14c. A cue end edit reaches the playback engine (#207) ---
+            //
+            // The engine takes the mix's length when the mix is loaded, and the editor reloaded it after an attach edit
+            // or a cue start edit on the first row only. A one-track mix is as long as its track plus the cue end, an
+            // offset from the track's end, so extending that cue end has to make the loaded mix longer. A real PlaybackController, as in 13a.
+            {
+                MixId cueMixId{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo cueMix{};
+                    cueMix.name = "SelfTest Cue End Reload";
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(cueMix, rows))
+                        {
+                            cueMixId = cueMix.mixId;
+                        }
+                    }
+                }
+                report.check(cueMixId > 0, "#207: a mix of one track was created");
+                if (cueMixId > 0)
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(cueMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    ui::PlaybackController controller;
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.setPlaybackController(&controller);
+                        editor.loadMix(node);
+                        controller.prepareToPlay(512, 44100.0);
+                        juce::AudioBuffer<float> block{2, 512};
+                        const auto runAudioBlock = [&controller, &block]()
+                        {
+                            controller.getNextAudioBlock(juce::AudioSourceChannelInfo{&block, 0, block.getNumSamples()});
+                        };
+                        auto &loader = node->getMixProjectLoader();
+                        auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+                        const auto rowTrack =
+                            loader.getMixTracks().size() == 1 ? theTrackLibrary.getTrackById(loader.getMixTracks().front().trackId) : std::nullopt;
+                        const bool hasRow = rowTrack.has_value();
+                        report.check(hasRow, std::format("#207: the editor read the mix's one row and its track ({} rows)", loader.getMixTracks().size()));
+                        const auto editCueEnd = [&](Duration_t cueEnd)
+                        {
+                            auto edited = loader.getMixTracks().front();
+                            edited.cueEnd = cueEnd;
+                            timeline.onCueAttachChanged(edited.orderInMix, edited);
+                        };
+                        if (hasRow)
+                        {
+                            // A library track is playing, not the mix: a cue end edit leaves it playing.
+                            const auto trackFile = juce::File{pathToString(rowTrack->reconstructFullPath(theTrackLibrary.getTrackDatabase()))};
+                            const bool trackPlaying = controller.loadAndPlayFile(trackFile);
+                            editCueEnd(loader.getMixTracks().front().cueEnd + Duration_t{1000});
+                            const bool stillTrack =
+                                !controller.isMixMode() && controller.isPlaying() && controller.getCurrentFilepath() == trackFile.getFullPathName();
+                            report.check(trackPlaying && stillTrack,
+                                std::format("#207: a cue edit leaves a library track that is playing alone (loaded: {}, still that track: {})",
+                                    trackPlaying,
+                                    stillTrack));
+
+                            // #209: a seek while the track is paused moves the position it reports, and leaves it paused.
+                            controller.pause();
+                            controller.seek(1.0);
+                            const auto pausedTrackAt = controller.getCurrentPositionSeconds();
+                            const bool trackStillPaused = !controller.isMixMode() && !controller.isPlaying();
+                            report.check(std::abs(pausedTrackAt - 1.0) < 0.01 && trackStillPaused,
+                                std::format(
+                                    "#209: seeking a paused track moves the position it reports (at {:.3f} s, paused: {})", pausedTrackAt, trackStillPaused));
+                            controller.stop();
+
+                            // The mix loaded: extending its only track's cue end lengthens it by as much.
+                            const bool loaded = controller.loadMix(&loader);
+                            const auto lengthBefore = controller.getLengthInSeconds();
+                            editCueEnd(loader.getMixTracks().front().cueEnd + Duration_t{3000});
+                            const auto lengthAfter = controller.getLengthInSeconds();
+                            report.check(loaded && std::abs(lengthAfter - (lengthBefore + 3.0)) < 0.01,
+                                std::format("#207: extending the cue end of a mix's last track lengthens the loaded mix by as much (loaded: {}, {:.3f} s, "
+                                            "then {:.3f} s)",
+                                    loaded,
+                                    lengthBefore,
+                                    lengthAfter));
+
+                            // Paused near the end, then shortened under the playhead to the track's own end (a cue end of
+                            // 0): the mix stays paused, and the position it reports is inside the shorter mix.
+                            controller.playMixFrom(lengthAfter - 0.5);
+                            runAudioBlock();
+                            controller.pause();
+                            const auto pausedAt = controller.getCurrentPositionSeconds();
+                            editCueEnd(Duration_t{0});
+                            const auto trackSeconds = std::chrono::duration<double>(rowTrack->duration).count();
+                            const auto shortLength = controller.getLengthInSeconds();
+                            const auto positionNow = controller.getCurrentPositionSeconds();
+                            const bool stillPaused = controller.isMixMode() && !controller.isPlaying();
+                            // Paused at the new end, not stopped at 0.
+                            const bool shortened = std::abs(shortLength - trackSeconds) < 0.01;
+                            const bool atNewEnd = std::abs(positionNow - shortLength) < 0.01;
+                            report.check(pausedAt > trackSeconds + 0.5 && shortened && atNewEnd && stillPaused,
+                                std::format("#207: shortening a paused mix under its playhead keeps the position inside it (paused at {:.3f} s; "
+                                            "{:.3f} s long, at {:.3f} s, paused: {})",
+                                    pausedAt,
+                                    shortLength,
+                                    positionNow,
+                                    stillPaused));
+                        }
+                        controller.stop();
+                        controller.releaseResources();
+                        editor.setPlaybackController(nullptr);
+                    }
+                    theTrackLibrary.getMixManager().removeMix(cueMixId);
+                }
+            }
+
+            // --- 14d. A trim past an attach point carries the point with it (#210) ---
+            //
+            // Attach points have to lie within the track's segment, from its cue start to its cue end. A cue edit used
+            // to keep them where they were, outside the trimmed track. Through the editor's handler, as a drag ends.
+            // The row starts with attachTo past the track's end, as a mix saved before this could hold it.
+            {
+                MixId trimMixId{0};
+                Duration_t trackLength{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo trimMix{};
+                    trimMix.name = "SelfTest Trim Past Attach";
+                    if (!tracks.empty())
+                    {
+                        trackLength = tracks.begin()->second.duration;
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.attachTo = trackLength + Duration_t{1000};
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(trimMix, rows))
+                        {
+                            trimMixId = trimMix.mixId;
+                        }
+                    }
+                }
+                report.check(trimMixId > 0 && trackLength > Duration_t{1000}, "#210: a mix of one track was created");
+                if (trimMixId > 0 && trackLength > Duration_t{1000})
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(trimMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(node);
+                        auto &loader = node->getMixProjectLoader();
+                        const bool hasRow = loader.getMixTracks().size() == 1 && loader.getTrackInfoForRow(0) != nullptr;
+                        report.check(hasRow, std::format("#210: the editor read the mix's one row and its track ({} rows)", loader.getMixTracks().size()));
+                        if (hasRow)
+                        {
+                            const auto end = trackLength; // a cue end of 0 is the track's own end
+                            const auto edit = [&](const std::function<void(MixTrack &)> &change)
+                            {
+                                auto edited = loader.getMixTracks().front();
+                                change(edited);
+                                ui::MixEditorTestAccess::timeline(editor).onCueAttachChanged(edited.orderInMix, edited);
+                                return loader.getMixTracks().front();
+                            };
+
+                            // An attach drop moves its own point and leaves the other, even where that one is out of
+                            // place: only a cue edit carries attach points.
+                            const auto attachDropped = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.attachFrom = Duration_t{100};
+                                });
+                            const bool otherLeft = attachDropped.attachFrom == Duration_t{100} && attachDropped.attachTo == end + Duration_t{1000};
+                            report.check(otherLeft,
+                                std::format("#210: an attach drop leaves the other attach point where it was (attachFrom {} ms, attachTo {} ms)",
+                                    attachDropped.attachFrom.count(),
+                                    attachDropped.attachTo.count()));
+
+                            // The track is rescanned as 300 ms longer while the mix is open. The trim is laid out and
+                            // played with the length the open mix has, and the attach point is kept to that.
+                            edit(
+                                [&](MixTrack &t)
+                                {
+                                    t.attachTo = end - Duration_t{200};
+                                });
+                            auto &trackDb = theTrackLibrary.getTrackDatabase();
+                            auto rescanned = trackDb.getTrackById(attachDropped.trackId);
+                            const bool lengthened = rescanned && (rescanned->duration = end + Duration_t{300}, trackDb.saveTrackInfo(*rescanned).isOk());
+                            const auto endTrimmed = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueEnd = Duration_t{-500};
+                                });
+                            if (rescanned)
+                            {
+                                rescanned->duration = end;
+                                trackDb.saveTrackInfo(*rescanned);
+                            }
+                            report.check(lengthened && endTrimmed.attachTo == end - Duration_t{500},
+                                std::format("#210: trimming the end past attachTo moves it to the end the open mix shows (rescanned: {}, attachTo {} ms, "
+                                            "expected {} ms)",
+                                    lengthened,
+                                    endTrimmed.attachTo.count(),
+                                    (end - Duration_t{500}).count()));
+
+                            const auto startTrimmed = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueStart = Duration_t{300};
+                                });
+                            report.check(startTrimmed.attachFrom == Duration_t{300} && startTrimmed.attachTo == end - Duration_t{500},
+                                std::format("#210: trimming the start past attachFrom moves it to the start (attachFrom {} ms, attachTo {} ms)",
+                                    startTrimmed.attachFrom.count(),
+                                    startTrimmed.attachTo.count()));
+
+                            // A cue start dragged past the end leaves no segment: refused, the row stays as it was.
+                            const auto inverted = edit(
+                                [&](MixTrack &t)
+                                {
+                                    t.cueStart = end;
+                                });
+                            const bool refused = inverted.cueStart == Duration_t{300} && inverted.cueEnd == Duration_t{-500};
+                            const auto storedRows = theTrackLibrary.getMixManager().getMixTracks(trimMixId);
+                            const bool storedMatches = storedRows.size() == 1 && storedRows.front().cueStart == Duration_t{300} &&
+                                                       storedRows.front().attachFrom == Duration_t{300} && storedRows.front().attachTo == end - Duration_t{500};
+                            report.check(refused && storedMatches,
+                                std::format("#210: cues that leave no segment are refused, and the stored row is the last good one (cue start {} ms, "
+                                            "stored as expected: {})",
+                                    inverted.cueStart.count(),
+                                    storedMatches));
+                        }
+                    }
+                    theTrackLibrary.getMixManager().removeMix(trimMixId);
                 }
             }
 
@@ -11368,6 +17212,9 @@ namespace jucyaudio
                             // halves differ only in whether the cache behind them could be built.
                             const auto healthyFolder = healthy.getFolderDatabase().findOrCreateFolderByPath(healthyDbPath.parent_path() / "one");
                             report.check(healthyFolder > 0, std::format("a folder could be created in it (id {})", healthyFolder));
+                            // With the setting as it is, offline tracks hidden or not: a scan does not read through
+                            // the views' offline filter (#184), so it does not need the temp table that filter names,
+                            // which this library does not have.
                             report.check(runScan(healthy, {healthyFolder}),
                                 "and the same scan runs against it, so the refusal is the broken cache and not scanning as such");
                         }
@@ -11735,6 +17582,20 @@ namespace jucyaudio
                     report.check(!scanSucceeded, "#43: the scan refuses");
                     report.check(logged("Scan refused: the folders under root", pathToString(rootB)),
                         "#43: and it is the per-root guard that refused, for the second root, not some other failure");
+
+                    // What the first root's walk read is written before the scan gives up (#134): the scanner
+                    // collects its writes, and a refusal must not drop the ones it holds.
+                    {
+                        SqliteDatabase reader;
+                        int64_t firstRootRows{-1};
+                        if (reader.open(pathToString(guardDbPath)))
+                        {
+                            SqliteStatement stmt{reader, "SELECT COUNT(*) FROM Tracks WHERE filename = 'a.wav'"};
+                            firstRootRows = stmt.isValid() && stmt.getNextResult() ? stmt.getInt64(0) : int64_t{-1};
+                        }
+                        report.check(
+                            firstRootRows == 1, std::format("#134: the first root's track was written before the scan refused ({} row(s))", firstRootRows));
+                    }
                 }
             }
 
@@ -11782,6 +17643,29 @@ namespace jucyaudio
                     SqliteStatement countOffline{connection, "SELECT COUNT(*) FROM temp.OfflineFolders"};
                     const auto offlineRows = (countOffline.isValid() && countOffline.getNextResult()) ? countOffline.getInt64(0) : -1;
                     report.check(offlineRows == 4, std::format("and the table lists the root and the three folders under it ({} rows)", offlineRows));
+
+                    // The same root stored with a separator at its end (#191). That spelling was looked up as a folder
+                    // of its own, a new and empty row below the real one, and the table listed that row alone.
+                    const auto count = [&connection](const char *sql)
+                    {
+                        SqliteStatement statement{connection, sql};
+                        return statement.isValid() && statement.getNextResult() ? statement.getInt64(0) : int64_t{-1};
+                    };
+                    const auto foldersBefore = count("SELECT COUNT(*) FROM Folders");
+                    root.path += static_cast<char>(std::filesystem::path::preferred_separator);
+                    FixedRootManager trailingRoots{{root}};
+                    folders.rebuildOfflineFoldersTable(trailingRoots);
+                    const auto trailingRows = count("SELECT COUNT(*) FROM temp.OfflineFolders");
+                    const auto foldersAfter = count("SELECT COUNT(*) FROM Folders");
+                    const auto drive = offlineRoot.root_path();
+                    const bool driveKept = libraryRootFolderPath(pathToString(drive)) == drive;
+                    report.check(trailingRows == 4 && foldersAfter == foldersBefore && driveKept,
+                        std::format("#191: a root stored with a separator at its end lists the same folders, and no folder is made for that spelling "
+                                    "({} row(s); folders {} then {}; a drive's root keeps its separator: {})",
+                            trailingRows,
+                            foldersBefore,
+                            foldersAfter,
+                            driveKept));
                 }
 
                 {
@@ -12072,11 +17956,164 @@ namespace jucyaudio
                 SqliteTransaction refused{db};
                 report.check(!refused, "BEGIN IMMEDIATE was refused while another connection held the write lock");
 
+                // #169: execute can hand back its own error, taken before the connection is released. A later
+                // failure on the connection does not reach the copy.
+                {
+                    std::string firstError;
+                    const bool firstOk = db.execute("SELECT * FROM NoSuchTableForTheFirstStatement;", firstError);
+                    std::ignore = db.execute("SELECT * FROM NoSuchTableForTheSecondStatement;");
+                    std::string untouched{"unchanged"};
+                    const bool okStatement = db.execute("SELECT 1;", untouched);
+                    report.check(!firstOk && firstError.find("NoSuchTableForTheFirstStatement") != std::string::npos &&
+                                     firstError.find("Second") == std::string::npos && okStatement && untouched == "unchanged",
+                        std::format("#169: a failed statement's own error is handed back, and a successful one leaves it alone ('{}')", firstError));
+                }
+
+                // #159: why it was refused is kept from the moment it happened. Once the transaction let go of the
+                // connection, anything else can fail on it and replace the connection's error.
+                std::ignore = db.execute("SELECT * FROM NoSuchTableAfterTheRefusedBegin;");
+                report.check(refused.beginError().find("locked") != std::string::npos && refused.beginError().find("NoSuchTable") == std::string::npos,
+                    std::format("#159: the refused BEGIN keeps its own reason after a later failure on the connection ('{}')", refused.beginError()));
+
                 report.check(blocker.execute("ROLLBACK;"), "the second connection released the write lock");
 
                 report.check(!refused.execute("INSERT INTO Marks (name) VALUES ('orphan');"),
                     "a write through a transaction that never began is refused");
                 report.check(countOf("orphan") == 0, "nothing reached the table through the refused transaction");
+            }
+
+            // #173: a statement that makes SQLite roll the transaction back by itself, here RAISE(ROLLBACK) in a trigger.
+            // The rollback that follows must not issue a ROLLBACK of its own, whose "no transaction is active" would
+            // replace the statement's error, and must still hand the connection back.
+            {
+                const bool setUp = db.execute("CREATE TABLE RolledBackBySqlite (x INTEGER); "
+                                              "CREATE TRIGGER RolledBackBySqliteTrigger BEFORE INSERT ON RolledBackBySqlite "
+                                              "BEGIN SELECT RAISE(ROLLBACK, 'the original cause'); END;");
+                // Whether another thread can take the connection right now. The mutex is recursive, so this
+                // thread taking it would prove nothing.
+                const auto connectionIsFree = [&db]() -> bool
+                {
+                    bool taken = false;
+                    std::thread probe{[&]()
+                        {
+                            taken = db.getMutex().try_lock();
+                            if (taken)
+                            {
+                                db.getMutex().unlock();
+                            }
+                        }};
+                    probe.join();
+                    return taken;
+                };
+                const auto beginsAfterwards = [&db]() -> bool
+                {
+                    SqliteTransaction next{db};
+                    const bool began = static_cast<bool>(next);
+                    next.rollback();
+                    return began;
+                };
+
+                // An explicit rollback: the wrapper is finished and the connection handed back at once, not at scope exit.
+                {
+                    bool insertFailed = false;
+                    bool inactive = false;
+                    bool freed = false;
+                    std::string error;
+                    {
+                        SqliteTransaction transaction{db};
+                        insertFailed = transaction && !transaction.execute("INSERT INTO RolledBackBySqlite VALUES (1);");
+                        transaction.rollback();
+                        inactive = !transaction;
+                        freed = connectionIsFree();
+                        error = db.getLastError();
+                    }
+                    const bool nextBegan = beginsAfterwards();
+                    report.check(setUp && insertFailed && inactive && freed && error.find("the original cause") != std::string::npos && nextBegan,
+                        std::format("#173: after SQLite rolled back by itself, rollback() keeps the statement's error and ends the transaction "
+                                    "(set up={}, insert failed={}, inactive={}, connection free={}, next began={}, error '{}')",
+                            setUp,
+                            insertFailed,
+                            inactive,
+                            freed,
+                            nextBegan,
+                            error));
+                }
+
+                // No rollback() call: the destructor does the cleanup, and must not issue the failing ROLLBACK either.
+                {
+                    bool insertFailed = false;
+                    {
+                        SqliteTransaction transaction{db};
+                        insertFailed = transaction && !transaction.execute("INSERT INTO RolledBackBySqlite VALUES (1);");
+                    }
+                    const auto error = db.getLastError();
+                    const bool nextBegan = beginsAfterwards();
+                    report.check(insertFailed && error.find("the original cause") != std::string::npos && nextBegan,
+                        std::format("#173: so does the destructor (insert failed={}, next began={}, error '{}')", insertFailed, nextBegan, error));
+                }
+
+                // The destructor still rolls back a transaction that is open: its pending write is discarded.
+                {
+                    bool wrote = false;
+                    {
+                        SqliteTransaction transaction{db};
+                        wrote = transaction && transaction.execute("INSERT INTO Marks (name) VALUES ('abandoned');");
+                    }
+                    const bool nextBegan = beginsAfterwards();
+                    report.check(wrote && countOf("abandoned") == 0 && nextBegan,
+                        std::format("#173: the destructor still rolls back an open transaction (wrote={}, rows left={}, next began={})",
+                            wrote,
+                            countOf("abandoned"),
+                            nextBegan));
+                }
+            }
+
+            // #172: maintenance skips the search index only where it does not exist. A rebuild that fails on an index
+            // that does exist - here its content table has lost the column the index is built from - fails the
+            // maintenance instead of being skipped and reported as success.
+            {
+                const auto maintenanceRoot = workRoot / "maintenance";
+                std::filesystem::create_directories(maintenanceRoot, ec);
+                const auto runMaintenanceOn = [&](const std::string &name, const std::string &damage) -> std::pair<bool, bool>
+                {
+                    const auto path = maintenanceRoot / (name + ".db");
+                    std::filesystem::remove(path, ec);
+                    {
+                        SqliteTrackDatabase fresh;
+                        if (!fresh.connect(path).isOk())
+                        {
+                            return {false, false};
+                        }
+                    }
+                    SqliteDatabase side;
+                    const bool damaged = side.open(pathToString(path)) && side.execute(damage);
+                    side.close();
+                    SqliteTrackDatabase library;
+                    if (!damaged || !library.connect(path).isOk())
+                    {
+                        return {false, false};
+                    }
+                    std::atomic<bool> cancel{false};
+                    return {true, library.runMaintenanceTasks(cancel)};
+                };
+                const auto [brokenSetUp, brokenSucceeded] =
+                    runMaintenanceOn("broken-index", "ALTER TABLE TracksSearchData RENAME COLUMN search_content TO renamed_content;");
+                report.check(brokenSetUp && !brokenSucceeded,
+                    std::format(
+                        "#172: maintenance fails when the search index exists and its rebuild fails (set up={}, succeeded={})", brokenSetUp, brokenSucceeded));
+                // The same index declared with its name in lower case: SQLite resolves table names regardless of
+                // case, so the statements reach it and the rebuild fails the same way - and the lookup must find it.
+                const auto [casedSetUp, casedSucceeded] = runMaintenanceOn("lower-case-index",
+                    "DROP TABLE TracksSearchFTS; "
+                    "CREATE VIRTUAL TABLE trackssearchfts USING fts5(search_content, content='TracksSearchData', content_rowid='track_id', "
+                    "tokenize='unicode61'); "
+                    "ALTER TABLE TracksSearchData RENAME COLUMN search_content TO renamed_content;");
+                report.check(casedSetUp && !casedSucceeded,
+                    std::format("#172: so it does when the index's name is declared in another case (set up={}, succeeded={})", casedSetUp, casedSucceeded));
+                const auto [missingSetUp, missingSucceeded] = runMaintenanceOn("no-index", "DROP TABLE TracksSearchFTS;");
+                report.check(missingSetUp && missingSucceeded,
+                    std::format(
+                        "#172: and still succeeds where there is no search index to maintain (set up={}, succeeded={})", missingSetUp, missingSucceeded));
             }
 
             writeResultsFile(resultsPath, "jucyaudio transaction self test", report);
@@ -12658,7 +18695,640 @@ namespace jucyaudio
                     const std::vector<SortOrderInfo> bpmDescending{SortOrderInfo{"bpm", true}};
                     report.check(node->setSortOrder(bpmDescending) && displayed(wsId) == membersOrderedBy(wsId, "t.bpm DESC, t.track_id"),
                         "T5: a different sort through the node does renumber the set");
+
+                    // #143: where a track is, in a view of more than two pages with only the first one loaded.
+                    {
+                        const auto shown = displayed(wsId);
+                        const INavigationNode *asNode = node;
+                        const bool firstPageLoaded = shown.size() > 2 * QUERY_PAGE_SIZE && asNode->getTrackIdForRow(0) == shown.front();
+                        const size_t farIndex = shown.empty() ? 0 : shown.size() - 5;
+                        const auto farRow = firstPageLoaded ? asNode->getRowForTrackId(shown[farIndex]) : std::nullopt;
+                        const auto nearRow = firstPageLoaded ? asNode->getRowForTrackId(shown[7]) : std::nullopt;
+                        report.check(firstPageLoaded && farRow == RowIndex_t{farIndex} && nearRow == RowIndex_t{7},
+                            std::format("#143: a working set view finds a track on its last page and one on the loaded page (rows {} and {}, "
+                                        "expected {} and 7, of {})",
+                                farRow ? std::to_string(*farRow) : std::string{"none"},
+                                nearRow ? std::to_string(*nearRow) : std::string{"none"},
+                                farIndex,
+                                shown.size()));
+
+                        // And with the last page the loaded one: the answer is the row in the view, not the place on the page.
+                        const bool lastPageLoaded = firstPageLoaded && asNode->getTrackIdForRow(farIndex) == shown[farIndex];
+                        std::optional<RowIndex_t> neighbour;
+                        const auto statements =
+                            SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb)),
+                                [&]()
+                                {
+                                    neighbour = lastPageLoaded ? asNode->getRowForTrackId(shown[farIndex - 1]) : std::nullopt;
+                                });
+                        report.check(lastPageLoaded && neighbour == RowIndex_t{farIndex - 1} && statements == 0,
+                            std::format("#143: and a track on a loaded page that is not the first, without a statement (row {}, expected {}, "
+                                        "{} statement(s))",
+                                neighbour ? std::to_string(*neighbour) : std::string{"none"},
+                                farIndex - 1,
+                                statements));
+                    }
+
+                    // #143: the page the node holds is older than a change to the order. The fourth track is moved
+                    // to the end behind the node, as playing a track moves it in a view sorted by last played.
+                    // The answer has to be a row that shows the track when the node is asked for it.
+                    {
+                        const INavigationNode *asNode = node;
+                        const auto before = displayed(wsId);
+                        const TrackId moved = before.size() > 3 ? before[3] : -1;
+                        const bool lastPageHeld = moved > 0 && asNode->getTrackIdForRow(before.size() - 1) == before.back();
+                        // Only the last page held. The first page, which the earlier lookups left as the other page,
+                        // has the track at its old row, and a held page is taken as it is (#144): the node would answer
+                        // with the row it still shows the track on. What is checked here is the lookup of a track
+                        // that no held page has.
+                        if (lastPageHeld)
+                        {
+                            asNode->refreshCache(true);
+                        }
+                        const bool reordered =
+                            lastPageHeld && direct.execute(std::format("UPDATE WorkingSetTracks SET position = (SELECT MAX(position) + 1 FROM "
+                                                                       "WorkingSetTracks WHERE ws_id = {0}) WHERE ws_id = {0} AND track_id = {1};",
+                                                wsId,
+                                                moved));
+                        const auto after = displayed(wsId);
+                        const auto row = reordered ? asNode->getRowForTrackId(moved) : std::nullopt;
+                        const TrackId shownThere = row ? asNode->getTrackIdForRow(*row) : -1;
+                        report.check(reordered && !after.empty() && after.back() == moved && row == RowIndex_t{after.size() - 1} && shownThere == moved,
+                            std::format("#143: a track that moved onto the page the node holds is found where the node now shows it (row {}, "
+                                        "expected {}, the node shows track {} there, wanted {})",
+                                row ? std::to_string(*row) : std::string{"none"},
+                                after.empty() ? 0 : after.size() - 1,
+                                shownThere,
+                                moved));
+                    }
+
+                    // #128: all tracks of a working set come in the order of its positions, with one statement for
+                    // the tracks and one for the tags of each 1,024 of them, and the page the node holds stays held.
+                    // Walking the rows took a track statement for each page, each skipping the rows before it, and
+                    // left the node on the last page.
+                    {
+                        const INavigationNode *asNode = node;
+                        const auto shown = displayed(wsId);
+                        const bool firstPageHeld = !shown.empty() && asNode->getTrackIdForRow(0) == shown.front();
+                        TrackInfosForOperationResult all;
+                        const auto statements =
+                            SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb)),
+                                [&]()
+                                {
+                                    all = asNode->getAllTrackInfosForOperation();
+                                });
+                        const auto statementsAfter =
+                            SqliteDatabaseTestAccess::statementsRunBy(SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb)),
+                                [&]()
+                                {
+                                    std::ignore = asNode->getTrackIdForRow(0);
+                                });
+                        std::vector<TrackId> returned;
+                        std::ranges::transform(all.trackInfos, std::back_inserter(returned), &TrackInfo::trackId);
+                        const auto statementsAllowed = static_cast<int>(1 + (shown.size() + QUERY_PAGE_SIZE - 1) / QUERY_PAGE_SIZE);
+                        report.check(firstPageHeld && shown.size() > 2 * QUERY_PAGE_SIZE && returned == shown && all.nonApplicableCount == 0 &&
+                                         statements <= statementsAllowed && statementsAfter == 0,
+                            std::format("#128: all tracks of a working set view come in position order with at most {} statements, and the "
+                                        "first page stays loaded ({} of {} tracks, {} statement(s), {} more to show row 0 again)",
+                                statementsAllowed,
+                                returned.size(),
+                                shown.size(),
+                                statements,
+                                statementsAfter));
+                    }
                     node->release(REFCOUNT_DEBUG_ARGS);
+                }
+            }
+
+            // --- #143: with equal sort keys, a track is found on the row that shows it, with a bounded number of statements ---
+            //
+            // Sorted by year, duration or BPM the fixture's tracks tie in groups, and with no sort every row ties.
+            // The statement that lists the ids and the statement that loads a page have to order a group the same
+            // way, or the track is on another page than its rank says and the pages are read one after another to
+            // find it. Each answer is checked against what the node shows on that row, and the statements each
+            // lookup runs are counted: the id list and one page with its tags, however many pages the view has.
+            // That is three statements, and nine in a folder view, where the id list and the page each fill the
+            // table of folders in scope first, with three more.
+            //
+            // BPM descending is the case that went wrong: a third of the fixture has no BPM, those rows come last
+            // as one group of ties wider than a page, and the page statement walks the BPM index backwards and has
+            // them by falling track id. The folder view with no sort is the other: this database reads its pages
+            // from the table, by track id, and its id list from the folder index, by filename, which is another
+            // order here ('wso10.wav' sorts before 'wso2.wav').
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb));
+                FolderInfo fixtureFolder{};
+                fixtureFolder.folderId = folderId;
+                fixtureFolder.name = "wsorder";
+
+                // #128: a tag on the tracks at both sides of each 1,024-track boundary of the library in track id
+                // order, which is where an unpaged read of the unsorted library view splits its tag reads, and on the
+                // first and the last track. Every view below has to return these tracks with the tag and no others.
+                const bool tagged =
+                    direct.execute("INSERT INTO Tags (tag_id, name) VALUES (128, 'selftest-128');") &&
+                    direct.execute("INSERT INTO TrackTags (track_id, tag_id) SELECT track_id, 128 FROM (SELECT track_id, ROW_NUMBER() OVER (ORDER BY "
+                                   "track_id) - 1 AS n, COUNT(*) OVER () AS total FROM Tracks) WHERE n IN (0, 1023, 1024, 1025, 2047, 2048) OR n = total - 1;");
+                std::set<TrackId> taggedIds;
+                {
+                    SqliteStatement readTagged{direct, "SELECT track_id FROM TrackTags WHERE tag_id = 128;"};
+                    while (tagged && readTagged.isValid() && readTagged.getNextResult())
+                    {
+                        taggedIds.insert(readTagged.getInt64(0));
+                    }
+                }
+                report.check(taggedIds.size() == 7, std::format("#128: seven tracks around the tag read boundaries carry a tag ({})", taggedIds.size()));
+                struct View final
+                {
+                    std::string name;
+                    bool folderView;
+                    std::vector<SortOrderInfo> sort;
+                    std::string search{};
+                };
+                const std::vector<View> views{{"a library view with no sort", false, {}},
+                    {"a library view by year ascending", false, {SortOrderInfo{"year", false}}},
+                    {"a library view by year descending", false, {SortOrderInfo{"year", true}}},
+                    {"a library view by duration ascending", false, {SortOrderInfo{"duration", false}}},
+                    {"a library view by BPM ascending", false, {SortOrderInfo{"bpm", false}}},
+                    {"a library view by BPM descending", false, {SortOrderInfo{"bpm", true}}},
+                    {"a folder view with no sort", true, {}},
+                    {"a folder view by year descending", true, {SortOrderInfo{"year", true}}},
+                    // Half of the fixture's titles begin with 'even': 1,050 matches, on two pages.
+                    {"a search in the library with no sort", false, {}, "even"},
+                    {"a search in a folder view with no sort", true, {}, "even"},
+                    {"a search in the library by year descending", false, {SortOrderInfo{"year", true}}, "even"}};
+                for (const auto &view : views)
+                {
+                    const auto make = [&]() -> INavigationNode *
+                    {
+                        if (view.folderView)
+                        {
+                            return new VirtualFolderNode{nullptr, fixtureFolder};
+                        }
+                        return new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    };
+                    INavigationNode *reference = make();
+                    EnsureNodeIsReleased releaseReference{reference};
+                    INavigationNode *asked = make();
+                    EnsureNodeIsReleased releaseAsked{asked};
+                    int64_t rows = 0;
+                    const auto searchTerms = view.search.empty() ? std::vector<std::string>{} : std::vector<std::string>{view.search};
+                    const bool shown = reference->prepareToShowData() && reference->setSearchTerms(searchTerms) && reference->setSortOrder(view.sort) &&
+                                       reference->getNumberOfRows(rows) && asked->prepareToShowData() && asked->setSearchTerms(searchTerms) &&
+                                       asked->setSortOrder(view.sort);
+                    int lookedUp{0};
+                    int answered{0};
+                    int wrong{0};
+                    int mostStatements{0};
+                    for (RowIndex_t row = 0; shown && row < static_cast<RowIndex_t>(rows); ++row)
+                    {
+                        const auto nearBoundary = (row + 20) % QUERY_PAGE_SIZE < 40;
+                        if (row % 7 != 0 && !nearBoundary)
+                        {
+                            continue;
+                        }
+                        const TrackId id = reference->getTrackIdForRow(row);
+                        if (id < 0)
+                        {
+                            continue; // a folder row
+                        }
+                        std::optional<RowIndex_t> found;
+                        mostStatements = std::max(mostStatements,
+                            SqliteDatabaseTestAccess::statementsRunBy(connection,
+                                [&]()
+                                {
+                                    found = asked->getRowForTrackId(id);
+                                }));
+                        ++lookedUp;
+                        answered += found == row ? 1 : 0;
+                        wrong += found && asked->getTrackIdForRow(*found) != id ? 1 : 0;
+                    }
+                    const int statementsAllowed{view.folderView ? 9 : 3};
+                    report.check(shown && static_cast<size_t>(rows) > (view.search.empty() ? 2 : 1) * QUERY_PAGE_SIZE && lookedUp > 150 &&
+                                     answered == lookedUp && wrong == 0 && mostStatements <= statementsAllowed,
+                        std::format("#143: {}: every track is found on the row that shows it, with at most {} statements ({} looked up in {} "
+                                    "rows, {} found on their row, {} wrong, at most {} statement(s) for one)",
+                            view.name,
+                            statementsAllowed,
+                            lookedUp,
+                            rows,
+                            answered,
+                            wrong,
+                            mostStatements));
+
+                    // #128: all tracks of the view, in the order its rows show them and with their tags, with one
+                    // statement for the tracks and one for the tags of each 1,024 of them (three more to fill the folder
+                    // scope), and the page the node holds for display still held afterwards. Walking the rows took a
+                    // track statement for each page, each skipping the rows before it, and left the node on the last page.
+                    std::vector<TrackId> walkedIds;
+                    for (RowIndex_t row = 0; shown && row < static_cast<RowIndex_t>(rows); ++row)
+                    {
+                        if (const TrackId id = reference->getTrackIdForRow(row); id >= 0)
+                        {
+                            walkedIds.push_back(id);
+                        }
+                    }
+                    const bool firstPageHeld = shown && !walkedIds.empty() && asked->getTrackIdForRow(0) == walkedIds.front();
+                    TrackInfosForOperationResult all;
+                    const auto allStatements = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            all = asked->getAllTrackInfosForOperation();
+                        });
+                    TrackId firstAgain{-1};
+                    const auto statementsAfter = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            firstAgain = asked->getTrackIdForRow(0);
+                        });
+                    std::vector<TrackId> returned;
+                    std::ranges::transform(all.trackInfos, std::back_inserter(returned), &TrackInfo::trackId);
+                    std::set<TrackId> expectedTagged;
+                    for (const auto id : walkedIds)
+                    {
+                        if (taggedIds.contains(id))
+                        {
+                            expectedTagged.insert(id);
+                        }
+                    }
+                    std::set<TrackId> returnedTagged;
+                    for (const auto &track : all.trackInfos)
+                    {
+                        if (std::ranges::find(track.tag_ids, TagId{128}) != track.tag_ids.end())
+                        {
+                            returnedTagged.insert(track.trackId);
+                        }
+                    }
+                    const auto allStatementsAllowed =
+                        static_cast<int>(1 + (walkedIds.size() + QUERY_PAGE_SIZE - 1) / QUERY_PAGE_SIZE + (view.folderView ? 3 : 0));
+                    report.check(firstPageHeld && walkedIds.size() > QUERY_PAGE_SIZE && returned == walkedIds && !expectedTagged.empty() &&
+                                     returnedTagged == expectedTagged && allStatements <= allStatementsAllowed && statementsAfter == 0 &&
+                                     firstAgain == walkedIds.front(),
+                        std::format("#128: {}: all tracks come in the order of the rows and with their tags, with at most {} statements, and "
+                                    "the first page stays loaded ({} of {} tracks, {} of {} tagged, {} statement(s), {} more to show row 0 again)",
+                            view.name,
+                            allStatementsAllowed,
+                            returned.size(),
+                            walkedIds.size(),
+                            returnedTagged.size(),
+                            expectedTagged.size(),
+                            allStatements,
+                            statementsAfter));
+                }
+            }
+
+            // --- #127: a library view holds two pages, so rows on both sides of a page boundary load each page once ---
+            {
+                auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(trackDb));
+                const std::vector<SortOrderInfo> byYear{SortOrderInfo{"year", false}};
+                const auto idsOf = [&](const std::vector<SortOrderInfo> &sort, const std::vector<RowIndex_t> &rowsWanted)
+                {
+                    // A node of its own for each row, so nothing it answers comes from a page held for another row.
+                    std::vector<TrackId> ids;
+                    for (const auto row : rowsWanted)
+                    {
+                        INavigationNode *fresh = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                        EnsureNodeIsReleased releaseFresh{fresh};
+                        ids.push_back(fresh->prepareToShowData() && fresh->setSortOrder(sort) ? fresh->getTrackIdForRow(row) : -1);
+                    }
+                    return ids;
+                };
+                INavigationNode *node = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                EnsureNodeIsReleased releaseNode{node};
+                int64_t rows = 0;
+                const bool shown = node->prepareToShowData() && node->setSortOrder(byYear) && node->getNumberOfRows(rows) &&
+                                   static_cast<size_t>(rows) > 2 * QUERY_PAGE_SIZE + 10;
+                const RowIndex_t lastOfFirst{QUERY_PAGE_SIZE - 1};
+                const RowIndex_t firstOfSecond{QUERY_PAGE_SIZE};
+                const RowIndex_t onThird{2 * QUERY_PAGE_SIZE + 5};
+                const auto statementsFor = [&](RowIndex_t row, TrackId &shownThere)
+                {
+                    return SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            shownThere = node->getTrackIdForRow(row);
+                        });
+                };
+
+                // Twenty paints of a viewport across the boundary: each page and its tags are read once.
+                const auto expected = idsOf(byYear, {lastOfFirst, firstOfSecond, onThird});
+                int acrossBoundary{0};
+                bool rightRows{shown};
+                for (int paint = 0; shown && paint < 20; ++paint)
+                {
+                    TrackId above{-1};
+                    TrackId below{-1};
+                    acrossBoundary += statementsFor(lastOfFirst, above);
+                    acrossBoundary += statementsFor(firstOfSecond, below);
+                    rightRows = rightRows && above == expected[0] && below == expected[1];
+                }
+                report.check(shown && rightRows && acrossBoundary == 4,
+                    std::format("#127: twenty paints of the rows on both sides of a page boundary read each page once ({} statement(s), rows {})",
+                        acrossBoundary,
+                        rightRows ? "right" : "wrong"));
+
+                // Two pages, not more: a third page takes the place of the one used longest ago.
+                TrackId third{-1};
+                TrackId second{-1};
+                TrackId first{-1};
+                const auto forThird = shown ? statementsFor(onThird, third) : -1;
+                const auto forSecondAgain = shown ? statementsFor(firstOfSecond, second) : -1;
+                const auto forFirstAgain = shown ? statementsFor(lastOfFirst, first) : -1;
+                report.check(shown && forThird == 2 && forSecondAgain == 0 && forFirstAgain == 2 && third == expected[2] && second == expected[1] &&
+                                 first == expected[0],
+                    std::format("#127: a third page is loaded, the page left for it is still held and the one before that is not ({}, {} and {} "
+                                "statement(s))",
+                        forThird,
+                        forSecondAgain,
+                        forFirstAgain));
+
+                // A page whose read failed is not kept. Held now: the first page, with the second as the other one.
+                // The offline-folder table every track statement names is moved aside, so the read of the third
+                // page fails; then it is put back, the view goes to the first page and returns to the third. That
+                // has to read the third page again, where keeping the failed page would show its nothing.
+                {
+                    const bool broken = shown && connection.execute("ALTER TABLE temp.OfflineFolders RENAME TO OfflineFoldersAside;");
+                    TrackId duringFailure{-1};
+                    if (broken)
+                    {
+                        std::ignore = statementsFor(onThird, duringFailure);
+                    }
+                    const bool mended = broken && connection.execute("ALTER TABLE temp.OfflineFoldersAside RENAME TO OfflineFolders;");
+                    TrackId back{-1};
+                    TrackId retried{-1};
+                    const auto forBack = mended ? statementsFor(lastOfFirst, back) : -1;
+                    const auto forRetry = mended ? statementsFor(onThird, retried) : -1;
+                    report.check(broken && mended && duringFailure != expected[2] && back == expected[0] && retried == expected[2] && forRetry == 2,
+                        std::format("#127: a page whose read failed is read again when the view returns to it (showed track {} while it failed, "
+                                    "{} afterwards, wanted {}; {} statement(s) to go back to the first page, {} to return)",
+                            duringFailure,
+                            retried,
+                            expected[2],
+                            forBack,
+                            forRetry));
+
+                    // And refreshCache(true): its page is no more reusable than any other when its read failed.
+                    const bool brokenAgain = mended && connection.execute("ALTER TABLE temp.OfflineFolders RENAME TO OfflineFoldersAside;");
+                    if (brokenAgain)
+                    {
+                        node->refreshCache(true); // reads the third page, and fails
+                    }
+                    const bool mendedAgain = brokenAgain && connection.execute("ALTER TABLE temp.OfflineFoldersAside RENAME TO OfflineFolders;");
+                    TrackId backAgain{-1};
+                    TrackId retriedAgain{-1};
+                    const auto forBackAgain = mendedAgain ? statementsFor(lastOfFirst, backAgain) : -1;
+                    const auto forRetryAgain = mendedAgain ? statementsFor(onThird, retriedAgain) : -1;
+                    report.check(
+                        brokenAgain && mendedAgain && backAgain == expected[0] && forBackAgain == 2 && retriedAgain == expected[2] && forRetryAgain == 2,
+                        std::format("#127: and so is a page that refreshCache(true) failed to read (track {} afterwards, wanted {}; {} and {} "
+                                    "statement(s))",
+                            retriedAgain,
+                            expected[2],
+                            forBackAgain,
+                            forRetryAgain));
+
+                    // Back to the first page held and the second as the other one, for what follows.
+                    std::ignore = node->getTrackIdForRow(firstOfSecond);
+                    std::ignore = node->getTrackIdForRow(lastOfFirst);
+                }
+
+                // A new sort order drops both pages. Held now: the first page, and the second as the other one.
+                const std::vector<SortOrderInfo> byYearDescending{SortOrderInfo{"year", true}};
+                const auto expectedDescending = idsOf(byYearDescending, {lastOfFirst, firstOfSecond});
+                const bool resorted = shown && node->setSortOrder(byYearDescending);
+                TrackId aboveResorted{-1};
+                TrackId belowResorted{-1};
+                // The first page first: the stale page a missing drop would leave behind is the second one, and it is only served when asked for after another
+                // page was loaded.
+                const auto forFirstResorted = resorted ? statementsFor(lastOfFirst, aboveResorted) : -1;
+                const auto forSecondResorted = resorted ? statementsFor(firstOfSecond, belowResorted) : -1;
+                const auto afterSort = forFirstResorted + forSecondResorted;
+                report.check(resorted && afterSort == 4 && aboveResorted == expectedDescending[0] && belowResorted == expectedDescending[1] &&
+                                 expectedDescending[0] != expected[0] && expectedDescending[1] != expected[1],
+                    std::format("#127: a new sort order drops both pages; the rows across the boundary are read again and are the new ones ({} "
+                                "statement(s))",
+                        afterSort));
+
+                // refreshCache(true) drops the other page too. The track on the third page is given the highest
+                // year behind the node's back, which makes it row 0 of this descending view; the node holds the
+                // second page (held, asked for last) and the first (other). refreshCache reads the held page again,
+                // so row 0 is only right if the other page was dropped: it has to be read again and show that track.
+                {
+                    const bool pagesHeld = resorted && node->getTrackIdForRow(lastOfFirst) == expectedDescending[0] &&
+                                           node->getTrackIdForRow(firstOfSecond) == expectedDescending[1];
+                    const TrackId moved = pagesHeld ? idsOf(byYearDescending, {onThird})[0] : -1;
+                    int originalYear{-1};
+                    {
+                        SqliteStatement readYear{direct, std::format("SELECT year FROM Tracks WHERE track_id = {};", moved)};
+                        if (readYear.isValid() && readYear.getNextResult())
+                        {
+                            originalYear = readYear.getInt32(0);
+                        }
+                    }
+                    const bool changed =
+                        moved > 0 && originalYear > 0 && direct.execute(std::format("UPDATE Tracks SET year = 9999 WHERE track_id = {};", moved));
+                    if (changed)
+                    {
+                        node->refreshCache(true);
+                    }
+                    const TrackId nowFirst = changed ? node->getTrackIdForRow(0) : -1;
+                    const bool restored = !changed || direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", originalYear, moved));
+                    report.check(changed && nowFirst == moved && restored,
+                        std::format(
+                            "#127: refreshCache(true) drops the other page as well (row 0 shows track {}, the track moved there is {})", nowFirst, moved));
+                }
+
+                // #144: playing a track read the view's page again, one statement over the whole view when the
+                // sort column has no index. The node now reads the one track and puts it where it is on the pages
+                // it holds, unless the view is sorted by what playing changes.
+                {
+                    INavigationNode *played = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    EnsureNodeIsReleased releasePlayed{played};
+                    const bool ready = shown && played->prepareToShowData() && played->setSortOrder(byYear);
+                    const auto above = ready ? played->getTrackIdForRow(lastOfFirst) : -1;
+                    const auto below = ready ? played->getTrackIdForRow(firstOfSecond) : -1;
+                    const auto lastPlayedOnRow = [&](RowIndex_t row)
+                    {
+                        // The public way to a row's track, which the UI uses to play it.
+                        const auto infos = played->getTrackInfosForOperation({row}).trackInfos;
+                        return infos.empty() ? Timestamp_t{} : infos.front().last_played;
+                    };
+                    const auto aboveBefore = lastPlayedOnRow(lastOfFirst);
+                    const auto belowBefore = lastPlayedOnRow(firstOfSecond);
+                    const auto playCountOnRow = [&](RowIndex_t row)
+                    {
+                        const auto infos = played->getTrackInfosForOperation({row}).trackInfos;
+                        return infos.empty() ? -1 : infos.front().play_count;
+                    };
+                    const auto abovePlaysBefore = playCountOnRow(lastOfFirst);
+
+                    // Something other than playing changes the track's sort key after its page was read, as a
+                    // background analysis can. Taking it into the held row would show it out of the held order.
+                    const auto yearOnRow = [&](RowIndex_t row)
+                    {
+                        const auto infos = played->getTrackInfosForOperation({row}).trackInfos;
+                        return infos.empty() ? -1 : infos.front().year;
+                    };
+                    const auto aboveYear = yearOnRow(lastOfFirst);
+                    const bool yearChanged =
+                        ready && aboveYear >= 0 && direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", aboveYear + 500, above));
+
+                    bool reread{true};
+                    int statements{0};
+                    for (const auto trackId : {above, below})
+                    {
+                        const bool counted = ready && trackDb.incrementTrackPlayCount(trackId).isOk();
+                        statements += SqliteDatabaseTestAccess::statementsRunBy(connection,
+                            [&]()
+                            {
+                                reread = played->refreshAfterTrackPlayed(trackId) || !counted;
+                            });
+                    }
+                    Timestamp_t aboveAfter{};
+                    Timestamp_t belowAfter{};
+                    std::optional<RowIndex_t> aboveRow;
+                    std::optional<RowIndex_t> belowRow;
+                    // What the UI does next: show the rows, and find the playing track's row to highlight it.
+                    const auto statementsToShow = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            aboveAfter = lastPlayedOnRow(lastOfFirst);
+                            belowAfter = lastPlayedOnRow(firstOfSecond);
+                            aboveRow = played->getRowForTrackId(above);
+                            belowRow = played->getRowForTrackId(below);
+                        });
+                    report.check(ready && !reread && aboveAfter > aboveBefore && belowAfter > belowBefore && statements == 4 && statementsToShow == 0 &&
+                                     aboveRow == lastOfFirst && belowRow == firstOfSecond,
+                        std::format("#144: after a track is played, a view not sorted by play shows its new last-played time on both held pages, and finds "
+                                    "both tracks' rows, without reading a page (read again: {}, {} statement(s) for two tracks, {} to show them and find "
+                                    "their rows, newer: {} and {}, rows {} and {})",
+                            reread,
+                            statements,
+                            statementsToShow,
+                            aboveAfter > aboveBefore,
+                            belowAfter > belowBefore,
+                            aboveRow.value_or(-1),
+                            belowRow.value_or(-1)));
+
+                    // #203: the count is read with the row, updated with the play, and shown in its column.
+                    const auto &playColumns = played->getColumns();
+                    const auto playCountColumn = std::ranges::find(playColumns, std::string{"play_count"}, &DataColumn::sqlId);
+                    const auto abovePlaysAfter = playCountOnRow(lastOfFirst);
+                    const auto playCountText =
+                        playCountColumn == playColumns.end() ? std::string{"(no column)"} : played->getCellRenderInfo(lastOfFirst, playCountColumn->index).text;
+                    report.check(ready && abovePlaysBefore >= 0 && abovePlaysAfter == abovePlaysBefore + 1 && playCountText == std::to_string(abovePlaysAfter),
+                        std::format("#203: a row holds the track's play count, a play updates it, and the Play Count column shows it (before {}, after "
+                                    "{}, shown '{}')",
+                            abovePlaysBefore,
+                            abovePlaysAfter,
+                            playCountText));
+
+                    // saveTrackInfo's UPDATE writes every column from the TrackInfo; it used to write 0 for this one.
+                    // The count is read with SQL before and after, so the check does not rest on the decoder.
+                    const auto storedPlays = [&]()
+                    {
+                        SqliteStatement read{connection, std::format("SELECT play_count FROM Tracks WHERE track_id = {};", above)};
+                        return read.isValid() && read.getNextResult() ? read.getInt32(0) : -1;
+                    };
+                    const auto playsBeforeSave = storedPlays();
+                    auto aboveSaved = trackDb.getTrackById(above);
+                    const bool resaved = aboveSaved && trackDb.saveTrackInfo(*aboveSaved).isOk();
+                    const auto playsAfterSave = storedPlays();
+                    report.check(resaved && playsBeforeSave > 0 && playsAfterSave == playsBeforeSave,
+                        std::format("#203: saving a track read from the database keeps its play count (saved: {}, stored {} before, {} after)",
+                            resaved,
+                            playsBeforeSave,
+                            playsAfterSave));
+
+                    const auto yearShown = yearOnRow(lastOfFirst);
+                    const bool yearRestored = !yearChanged || direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", aboveYear, above));
+                    report.check(yearChanged && yearRestored && yearShown == aboveYear,
+                        std::format("#144: of the played track's row only what playing wrote is taken; a sort key changed meanwhile is not (year "
+                                    "on the page {}, in the database {}, shown {})",
+                            aboveYear,
+                            aboveYear + 500,
+                            yearShown));
+
+                    // Sorted by last played, newest first: the track played now moves to row 0, so the page is read again.
+                    const bool sortedByPlay = ready && played->setSortOrder({SortOrderInfo{"last_played", true}});
+                    const auto firstBefore = sortedByPlay ? played->getTrackIdForRow(0) : -1;
+                    const auto movingId = expected[2] != firstBefore ? expected[2] : expected[0];
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1100}); // last_played is kept in whole seconds
+                    const bool countedMoving = sortedByPlay && trackDb.incrementTrackPlayCount(movingId).isOk();
+                    const bool rereadWhenSorted = countedMoving && played->refreshAfterTrackPlayed(movingId);
+                    const auto firstAfter = sortedByPlay ? played->getTrackIdForRow(0) : -1;
+                    report.check(rereadWhenSorted && firstAfter == movingId,
+                        std::format("#144: a view sorted by last played is read again, and the track played now is its first row (read again: {}, row "
+                                    "0 was track {}, is {}, played {})",
+                            rereadWhenSorted,
+                            firstBefore,
+                            firstAfter,
+                            movingId));
+
+                    // Filtered by play count: a track played once more no longer matches, and leaves the view.
+                    INavigationNode *filtered = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    EnsureNodeIsReleased releaseFiltered{filtered};
+                    const auto playsBefore = [&]() -> int
+                    {
+                        SqliteStatement read{connection, std::format("SELECT play_count FROM Tracks WHERE track_id = {};", expected[1])};
+                        return read.isValid() && read.getNextResult() ? read.getInt32(0) : -1;
+                    }();
+                    const bool filterReady = shown && playsBefore >= 0 && filtered->prepareToShowData() && filtered->setSortOrder(byYear) &&
+                                             filtered->setSearchTerms({std::format("play_count:<{}", playsBefore + 1)});
+                    const bool listedBefore = filterReady && filtered->getRowForTrackId(expected[1]).has_value();
+                    const bool countedFiltered = listedBefore && trackDb.incrementTrackPlayCount(expected[1]).isOk();
+                    const bool rereadWhenFiltered = countedFiltered && filtered->refreshAfterTrackPlayed(expected[1]);
+                    // The held page is looked at first, so a page that kept the track would still name a row for it.
+                    const bool shownAfterPlay = !rereadWhenFiltered || filtered->getRowForTrackId(expected[1]).has_value();
+                    report.check(listedBefore && rereadWhenFiltered && !shownAfterPlay,
+                        std::format("#144: a view filtered by play count is read again, and a track that no longer matches is not on its pages (listed "
+                                    "before: {}, read again: {}, still shown: {}, track {})",
+                            listedBefore,
+                            rereadWhenFiltered,
+                            shownAfterPlay,
+                            expected[1]));
+
+                    // A working set sorted by last played is in its stored positions, which playing does not change:
+                    // the row is updated where it is, nothing is read again, and the set keeps its order.
+                    const std::vector<TrackId> members{allIds.begin(), allIds.begin() + 40};
+                    const auto wsId = createSet("WsOrder 144", members);
+                    const auto sets = wsManager.getWorkingSets(TrackQueryArgs{});
+                    const auto wsInfo = std::ranges::find_if(sets,
+                        [wsId](const WorkingSetInfo &ws)
+                        {
+                            return ws.id == wsId;
+                        });
+                    INavigationNode *wsNode = wsInfo != sets.end() ? new WorkingSetNode{nullptr, *wsInfo} : nullptr;
+                    EnsureNodeIsReleased releaseWsNode{wsNode};
+                    const bool wsReady = wsNode != nullptr && wsNode->prepareToShowData() && wsNode->setSortOrder({SortOrderInfo{"last_played", true}});
+                    const auto wsRows = [&]()
+                    {
+                        std::vector<TrackId> ids;
+                        for (RowIndex_t row = 0; wsReady && row < members.size(); ++row)
+                        {
+                            ids.push_back(wsNode->getTrackIdForRow(row));
+                        }
+                        return ids;
+                    };
+                    const auto wsOrderBefore = wsRows();
+                    const auto wsPositionsBefore = wsReady ? positions(wsId) : decltype(positions(wsId)){};
+                    const RowIndex_t wsLast{members.size() - 1};
+                    const auto wsTrack = wsReady ? wsNode->getTrackIdForRow(wsLast) : -1;
+                    const auto wsLastPlayed = [&]()
+                    {
+                        const auto infos = wsReady ? wsNode->getTrackInfosForOperation({wsLast}).trackInfos : std::vector<TrackInfo>{};
+                        return infos.empty() ? Timestamp_t{} : infos.front().last_played;
+                    };
+                    const auto wsPlayedBefore = wsLastPlayed();
+                    const bool wsCounted = wsReady && trackDb.incrementTrackPlayCount(wsTrack).isOk();
+                    const bool wsReread = !wsCounted || wsNode->refreshAfterTrackPlayed(wsTrack);
+                    const auto wsPlayedAfter = wsLastPlayed();
+                    report.check(wsReady && !wsReread && wsPlayedAfter > wsPlayedBefore && wsRows() == wsOrderBefore && positions(wsId) == wsPositionsBefore,
+                        std::format("#144: a working set sorted by last played keeps its rows after a play and shows the new time where the track is "
+                                    "(read again: {}, newer: {}, same order: {}, same positions: {})",
+                            wsReread,
+                            wsPlayedAfter > wsPlayedBefore,
+                            wsRows() == wsOrderBefore,
+                            positions(wsId) == wsPositionsBefore));
                 }
             }
 
@@ -13141,6 +19811,33 @@ namespace jucyaudio
                 const std::vector<std::string> remaining{"good.wav", "lowrate.mp3", "padded.mp3"};
                 report.check(membersOf(analyzed.id) == remaining, "Remove takes the unreadable tracks out of the analyzed set, and keeps the policy skip");
                 report.check(membersOf(other.id) == all, "and leaves every membership of the other working set alone");
+
+                // Finalizing a mix takes its tracks out of the working set it was built from. The DELETE that does it
+                // lists the track ids in SQL text built with StringWriter (#174/#175 rewrote StringWriter). Two of the
+                // six go into a mix built from one set; afterwards that set holds the other four, and a second set
+                // holding all six is untouched.
+                WorkingSetInfo source{}, bystander{};
+                const bool setsCreated = wsManager.createWorkingSetFromTrackInfos(tracks, "BpmSkip finalize source", source) &&
+                    wsManager.createWorkingSetFromTrackInfos(tracks, "BpmSkip finalize bystander", bystander);
+                MixInfo finalized{};
+                finalized.name = "BpmSkip finalized mix";
+                finalized.source_ws_id = source.id;
+                std::vector<MixTrack> mixTracks(2);
+                mixTracks[0].trackId = idOf["good.wav"];
+                mixTracks[0].orderInMix = 0;
+                mixTracks[1].trackId = idOf["padded.mp3"];
+                mixTracks[1].orderInMix = 1;
+                const bool mixCreated = setsCreated && theTrackLibrary.getMixManager().createOrUpdateMix(finalized, mixTracks) && finalized.mixId > 0;
+                const bool finalizedOk = mixCreated && theTrackLibrary.getMixManager().finalizeMix(finalized.mixId);
+                const std::vector<std::string> afterFinalize{"bogus.mp3", "lowrate.mp3", "missing.wav", "noise.wav"};
+                const auto sourceMembers = membersOf(source.id);
+                report.check(finalizedOk && sourceMembers == afterFinalize && membersOf(bystander.id) == all,
+                    std::format("finalizing a mix removes exactly its tracks from its source working set and no other "
+                                "(sets={}, mix={}, finalized={}, source keeps {} of 6)",
+                        setsCreated,
+                        mixCreated,
+                        finalizedOk,
+                        sourceMembers.size()));
             }
 
             const auto summary = background_tasks::summarizeSkippedTracks(skipped);
@@ -13340,6 +20037,210 @@ namespace jucyaudio
                         std::format("#93: the run was cancelled after a timed write, before finishing ('{}')", finalMessage));
                     report.check(reportedWritten > 0 && stored >= static_cast<int64_t>(reportedWritten) && stored < 40,
                         std::format("#93: and the {} tracks it reported written are in the database ({} with a BPM, of 40)", reportedWritten, stored));
+                }
+            }
+
+            // --- #114: analysed tracks whose save failed are not reported as saved ---
+            //
+            // Three short tracks, and a trigger that refuses any BPM written to them. The run analyses all three and
+            // cannot save them: it must end as a failure that says so, not "Successfully analyzed 3 / 3 tracks".
+            {
+                const auto refusedRoot = workRoot / "refused";
+                std::filesystem::create_directories(refusedRoot, ec);
+                bool staged = true;
+                for (int i = 0; staged && i < 3; ++i)
+                {
+                    staged = writeSilentWav(refusedRoot / std::format("refused-{}.wav", i), 44100 * 3);
+                }
+                const auto refusedFolder = staged ? trackDb.getFolderDatabase().findOrCreateFolderByPath(refusedRoot) : FolderId{-1};
+                SqliteDatabase direct;
+                const bool armed = refusedFolder > 0 && direct.open(pathToString(databasePath)) &&
+                                   direct.execute(std::format("INSERT INTO Tracks (folder_id, filename) VALUES ({0}, 'refused-0.wav'), ({0}, "
+                                                              "'refused-1.wav'), ({0}, 'refused-2.wav');",
+                                       refusedFolder)) &&
+                                   direct.execute(std::format("CREATE TRIGGER bpmskip_refuse_bpm BEFORE UPDATE OF bpm ON Tracks WHEN NEW.folder_id = {} "
+                                                              "BEGIN SELECT RAISE(ABORT, 'bpmskip self test'); END;",
+                                       refusedFolder));
+                report.check(armed, "#114: three tracks were staged whose BPM cannot be saved");
+                if (armed)
+                {
+                    TrackQueryArgs refusedArgs{};
+                    refusedArgs.folderIds = {refusedFolder};
+                    refusedArgs.usePaging = false;
+                    auto *task = new background_tasks::BpmAnalysisTask{trackDb.getTracks(refusedArgs)};
+                    std::atomic<bool> cancel{false};
+                    bool succeeded = true;
+                    std::string finalMessage;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run([](int, const std::string &) {},
+                        [&succeeded, &finalMessage](bool success, const std::string &message)
+                        {
+                            succeeded = success;
+                            finalMessage = message;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                    direct.execute("DROP TRIGGER IF EXISTS bpmskip_refuse_bpm;");
+
+                    SqliteStatement count{direct, std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND bpm IS NOT NULL;", refusedFolder)};
+                    const auto stored = (count.isValid() && count.getNextResult()) ? count.getInt64(0) : -1;
+                    report.check(stored == 0, std::format("#114: the refused BPMs are not in the database ({} stored)", stored));
+                    report.check(!succeeded && finalMessage.starts_with("Analyzed 0 / 3 tracks.") &&
+                                     finalMessage.find("3 analysed tracks could not be saved") != std::string::npos &&
+                                     finalMessage.find("bpmskip self test") != std::string::npos,
+                        std::format("#114: and the run reports failure, naming the 3 tracks it could not save ('{}')", finalMessage));
+                }
+            }
+
+            // --- #160: a worker thread that cannot be started does not take the application down ---
+            //
+            // std::thread's constructor can throw. The exception used to unwind past the workers already running, and a
+            // joinable std::thread's destructor calls std::terminate. A hook makes a chosen start throw the way the
+            // constructor would. Each scenario has tracks of its own: tracks with a BPM are not analysed again.
+            {
+                const auto stageTracks = [&](const std::string &name, int count) -> FolderId
+                {
+                    const auto root = workRoot / name;
+                    std::filesystem::create_directories(root, ec);
+                    std::string values;
+                    for (int i = 0; i < count; ++i)
+                    {
+                        if (!writeSilentWav(root / std::format("{}-{}.wav", name, i), 44100 * 3))
+                        {
+                            return FolderId{-1};
+                        }
+                    }
+                    const auto folder = trackDb.getFolderDatabase().findOrCreateFolderByPath(root);
+                    for (int i = 0; folder > 0 && i < count; ++i)
+                    {
+                        values += std::format("{}({}, '{}-{}.wav')", i == 0 ? "" : ", ", folder, name, i);
+                    }
+                    SqliteDatabase direct;
+                    return folder > 0 && direct.open(pathToString(databasePath)) &&
+                                   direct.execute("INSERT INTO Tracks (folder_id, filename) VALUES " + values + ";")
+                               ? folder
+                               : FolderId{-1};
+                };
+                const auto storedBpms = [&](FolderId folder)
+                {
+                    SqliteDatabase check;
+                    if (!check.open(pathToString(databasePath)))
+                    {
+                        return int64_t{-1};
+                    }
+                    SqliteStatement count{check, std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND bpm IS NOT NULL;", folder)};
+                    return (count.isValid() && count.getNextResult()) ? count.getInt64(0) : int64_t{-1};
+                };
+                const auto runWithFailingStart = [&](FolderId folder, size_t failingWorker, std::string &message, bool outOfMemory = false)
+                {
+                    TrackQueryArgs args{};
+                    args.folderIds = {folder};
+                    args.usePaging = false;
+                    auto *task = new background_tasks::BpmAnalysisTask{trackDb.getTracks(args)};
+                    background_tasks::BpmAnalysisTaskTestAccess::setWorkerCount(*task, 2);
+                    background_tasks::BpmAnalysisTaskTestAccess::setBeforeWorkerStart(*task,
+                        [failingWorker, outOfMemory](size_t worker)
+                        {
+                            if (worker == failingWorker)
+                            {
+                                if (outOfMemory)
+                                {
+                                    throw std::bad_alloc{};
+                                }
+                                throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again), "selftest refuses this thread"};
+                            }
+                        });
+                    std::atomic<bool> cancel{false};
+                    bool succeeded = false;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run([](int, const std::string &) {},
+                        [&succeeded, &message](bool success, const std::string &text)
+                        {
+                            succeeded = success;
+                            message = text;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                    return succeeded;
+                };
+
+                const auto partial = stageTracks("one-worker", 3);
+                const auto none = stageTracks("no-worker", 2);
+                const auto unallocated = stageTracks("bad-alloc-worker", 2);
+                report.check(partial > 0 && none > 0 && unallocated > 0, "#160: tracks were staged for all three runs");
+                if (partial > 0 && none > 0 && unallocated > 0)
+                {
+                    std::string message;
+                    const bool partialSucceeded = runWithFailingStart(partial, 1, message);
+                    const auto partialStored = storedBpms(partial);
+                    report.check(partialSucceeded && partialStored == 3,
+                        std::format("#160: when the second of two workers cannot start, the first analyses every track ({} of 3 stored, '{}')",
+                            partialStored,
+                            message));
+
+                    message.clear();
+                    const bool noneSucceeded = runWithFailingStart(none, 0, message);
+                    const auto noneStored = storedBpms(none);
+                    report.check(!noneSucceeded && noneStored == 0 && message.find("could not start") != std::string::npos,
+                        std::format("#160: when no worker can start, the run fails and says so ({} stored, '{}')", noneStored, message));
+
+                    // std::thread's constructor allocates before it creates the thread, so it can also throw
+                    // std::bad_alloc - not a start that failed, but an exception the run does not handle. The worker
+                    // already running is stopped and joined on the way out, and run() reports the failure; the
+                    // process survives, which is what this check reaching its report shows.
+                    message.clear();
+                    const bool unallocatedSucceeded = runWithFailingStart(unallocated, 1, message, true);
+                    report.check(!unallocatedSucceeded && message.find("Task failed") != std::string::npos,
+                        std::format("#160: when a worker start throws std::bad_alloc, the run reports the failure instead of terminating ('{}')", message));
+                }
+
+                // #168: the progress callback is called by the coordinator while the workers run. One that throws took
+                // the coordinator out of runInternal with the workers still joinable. One worker and a clock that
+                // moves 600 ms per pass, so a report is due on every pass; the callback throws on the first in-loop
+                // report ("Processed ..."), made before the workers are joined. The run must end through run()'s report,
+                // not std::terminate.
+                const auto throwingProgress = stageTracks("throwing-progress", 5);
+                report.check(throwingProgress > 0, "#168: tracks were staged for a run whose progress report throws");
+                if (throwingProgress > 0)
+                {
+                    TrackQueryArgs args{};
+                    args.folderIds = {throwingProgress};
+                    args.usePaging = false;
+                    auto *task = new background_tasks::BpmAnalysisTask{trackDb.getTracks(args)};
+                    background_tasks::BpmAnalysisTaskTestAccess::setWorkerCount(*task, 1);
+                    const auto start = std::chrono::steady_clock::now();
+                    auto passes = std::make_shared<int>(0);
+                    background_tasks::BpmAnalysisTaskTestAccess::setClock(*task,
+                        [start, passes]()
+                        {
+                            return start + std::chrono::milliseconds{600} * (*passes)++;
+                        });
+                    std::atomic<bool> cancel{false};
+                    bool succeeded = true;
+                    std::string message;
+                    int reportsWhileRunning = 0;
+                    ILongRunningTask &asTask = *task;
+                    asTask.run(
+                        [&reportsWhileRunning](int, const std::string &status)
+                        {
+                            // The coordinator's in-loop report, made while the workers are joinable, by its text: at any
+                            // percentage, because a fast worker can be done before the first one is due (100%).
+                            if (status.starts_with("Processed ") && reportsWhileRunning++ == 0)
+                            {
+                                throw std::runtime_error{"selftest progress report fails"};
+                            }
+                        },
+                        [&succeeded, &message](bool success, const std::string &text)
+                        {
+                            succeeded = success;
+                            message = text;
+                        },
+                        cancel);
+                    task->release(REFCOUNT_DEBUG_ARGS);
+                    report.check(reportsWhileRunning >= 1 && !succeeded && message.find("selftest progress report fails") != std::string::npos,
+                        std::format("#168: a progress report that throws while workers run ends the run with a reported failure ({} report(s), '{}')",
+                            reportsWhileRunning,
+                            message));
                 }
             }
 

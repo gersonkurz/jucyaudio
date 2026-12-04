@@ -157,6 +157,8 @@ namespace jucyaudio
             // --- State Query Methods ---
             bool isPlaying() const;
             bool isMixMode() const;  // True if in any mix state
+            /// True if in a mix state with this loader's mix.
+            bool isMixLoaded(const audio::MixProjectLoader *mixLoader) const;
             double getCurrentPositionSeconds() const;  // Absolute timeline position
             double getLengthInSeconds() const;
             juce::String getCurrentFilepath() const { return m_currentFile.getFullPathName(); }

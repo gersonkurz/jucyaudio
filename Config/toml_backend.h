@@ -1,9 +1,10 @@
 #pragma once
 #include <Config/config_backend.h>
-#include <toml++/toml.hpp>
-#include <spdlog/spdlog.h>
-#include <source_location>
 #include <filesystem>
+#include <source_location>
+#include <spdlog/spdlog.h>
+#include <toml++/toml.hpp>
+#include <utility>
 
 namespace jucyaudio
 {
@@ -30,7 +31,16 @@ namespace jucyaudio
                     logger->debug("{}: getValueAtPath {} returned {}", loc.function_name(), path, (const void*) val);
                     if (val->is_integer())
                     {
-                        value = static_cast<int32_t>(val->as_integer()->get());
+                        // TOML integers are 64-bit. One that does not fit an int32_t is refused - the setting keeps
+                        // its default - rather than narrowed: 4294967296 became 0, which for some settings means
+                        // "off" (#166).
+                        const auto stored = val->as_integer()->get();
+                        if (!std::in_range<int32_t>(stored))
+                        {
+                            logger->warn("Ignoring {} at path {}: it does not fit a 32-bit integer.", stored, path);
+                            return false;
+                        }
+                        value = static_cast<int32_t>(stored);
                         logger->debug("{}: Loaded '{}' from path: {}", loc.function_name(), value, path);
                         return true;
                     }

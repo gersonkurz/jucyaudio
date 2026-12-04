@@ -146,6 +146,8 @@ namespace jucyaudio
             // User Data
             /// @brief The timestamp of the last time the track was played.
             Timestamp_t last_played;
+            /// @brief How often the track was played (incrementTrackPlayCount).
+            int32_t play_count = 0;
 
             /// @brief An optional hash of the audio content to detect duplicates.
             std::string internal_content_hash;
@@ -154,6 +156,25 @@ namespace jucyaudio
 
             /// @brief The decoding status of the track.
             TrackStatus status = TrackStatus::Unknown;
+        };
+
+        /// @brief What a scan needs to know about a track the library already has, and nothing else.
+        struct ScanIndexEntry
+        {
+            TrackId trackId{-1};
+            FolderId folderId{-1};
+            std::string filename;
+            std::uintmax_t filesize_bytes{0};
+            bool is_missing{false};
+        };
+
+        /// @brief One file as a scan read it, waiting to be written: a new row when info.trackId is -1, otherwise
+        ///        the scan's columns over the row of that id.
+        struct ScannedTrack
+        {
+            TrackInfo info;
+            /// @brief What the scanners established. Read only when the row already exists.
+            ScannedFields fields{ScannedFields::None};
         };
 
     } // namespace database

@@ -599,10 +599,7 @@ namespace jucyaudio
                     if (prevEnergyOpt && prevEnergyOpt->isValid && currentEnergyOpt && currentEnergyOpt->isValid)
                     {
                         auto transition = TransitionCalculator::calculate(
-                            *prevEnergyOpt,
-                            prevTrackInfoOpt->duration,
-                            *currentEnergyOpt,
-                            trackInfo.duration);
+                            *prevEnergyOpt, prevTrackInfoOpt->duration, *currentEnergyOpt, trackInfo.duration, defaultCrossfade);
 
                         auto &prevMixTrack = existingTracks.back();
                         const auto oldPrevAttachTo = prevMixTrack.attachTo;

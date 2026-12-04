@@ -63,22 +63,15 @@ namespace jucyaudio
             // Track CRUD
             DbResult saveTrackInfo(TrackInfo &trackInfo) override;
             DbResult updateScannedTrackData(const TrackInfo &trackInfo, ScannedFields fields) override;
+            DbResult saveScannedTracks(std::span<const ScannedTrack> tracks) override;
             std::optional<TrackInfo> getTrackById(TrackId trackId) const override;
 
             std::vector<TrackInfo> getTracks(const TrackQueryArgs &args) const override;
             DbResult getTracks(const TrackQueryArgs &args, std::vector<TrackInfo> &results) const override;
             std::vector<TrackId> getTrackIds(const TrackQueryArgs &args) const override;
+            DbResult getTracksForScan(const std::vector<FolderId> &folderIds, std::vector<ScanIndexEntry> &entries) const override;
             int getTotalTrackCount(const TrackQueryArgs &baseFilters) const override;
             bool getAggregateStats(const TrackQueryArgs &args, AggregateStats &outStats) const override;
-            int getTotalTrackCount() const // Without filters, but with cache
-            {
-                if (!m_cachedTotalTrackCountValid)
-                {
-                    m_cachedTotalTrackCount = getTotalTrackCount(TrackQueryArgs{});
-                    m_cachedTotalTrackCountValid = true;
-                }
-                return m_cachedTotalTrackCount;
-            }
 
             DbResult updateTrackRating(TrackId trackId, int rating) override;
             DbResult updateTrackLikedStatus(TrackId trackId, int likedStatus) override;
@@ -87,6 +80,7 @@ namespace jucyaudio
             DbResult updateTrackStatus(TrackId trackId, TrackStatus status) override;
             DbResult updateTrackFilesystemInfo(TrackId trackId, Timestamp_t lastModified, std::uintmax_t filesize) override;
             DbResult setTrackPathMissing(TrackId trackId, bool isMissing) override;
+            DbResult setTrackPathsMissing(std::span<const std::pair<TrackId, bool>> changes) override;
             DbResult removeTracks(const std::vector<TrackId> &trackIds) override;
             DbResult deleteTracksFromLibrary(const std::vector<TrackId> &trackIds) override;
 
@@ -132,16 +126,14 @@ namespace jucyaudio
             database::SqliteMasterPluginChainManager& getMasterPluginChainManager() { return m_masterPluginChainManager; }
             const database::SqliteMasterPluginChainManager& getMasterPluginChainManager() const { return m_masterPluginChainManager; }
 
-            DbResult updateTrackTags(TrackId trackId, const std::vector<TagId>& tagIds) override;
             std::vector<TagId> getTrackTags(TrackId trackId) const override;
-            std::vector<TagId> getAllTags() const override;
 
 
             bool getTotalTrackCountForFolders(const std::unordered_set<FolderId> &folderIds, int64_t &outCount) const override;
 
             // Get all folders (including ancestors) that contain tracks matching the search terms
-            std::unordered_set<FolderId> getFoldersContainingMatchingTracks(const std::vector<std::string> &searchTerms) const override;
-            
+            std::optional<std::unordered_set<FolderId>> getFoldersContainingMatchingTracks(const std::vector<std::string> &searchTerms) const override;
+
             // Waveform Cache
             DbResult saveWaveform(TrackId trackId, const std::vector<unsigned char>& blob) override;
             DbResult loadWaveform(TrackId trackId, std::vector<unsigned char>& blob) override;
@@ -157,6 +149,11 @@ namespace jucyaudio
             /// tags rather than as a failure.
             DbResult readAllTagTracks(std::vector<TrackInfo> &tracks) const;
             bool updateTrackTagsFromInsideTransaction(TrackId trackId, const std::vector<TagId>& tagIds);
+            /// @brief What saveTrackInfo writes, for a caller that holds the transaction: the row and its tags.
+            /// @param savedId The id the row has. Hand it on only once the transaction has committed.
+            DbResult writeTrackInsideTransaction(const TrackInfo &trackInfo, TrackId &savedId);
+            /// @brief What updateScannedTrackData writes, for a caller that holds the transaction.
+            DbResult updateScannedTrackDataInsideTransaction(const TrackInfo &trackInfo, ScannedFields fields);
         private:
             mutable database::SqliteDatabase m_db;
             mutable SqliteTagManager m_tagManager;
@@ -174,14 +171,12 @@ namespace jucyaudio
             /// Written and read only through setLastError/lastError, under m_lastErrorMutex (#115).
             mutable std::string m_lastErrorMessage;
             mutable std::mutex m_lastErrorMutex;
-            void setLastError(std::string message) const;
+            /// @return The message, for the failure result the caller builds. That result must be built from this
+            ///         copy, not by reading lastError() back: another thread can set its own message in between, and
+            ///         the result then reported the wrong failure, or none (#159).
+            std::string setLastError(std::string message) const;
             std::string lastError() const;
 
-            mutable int m_cachedTotalTrackCount{0}; // Cache for total track count
-            mutable bool m_cachedTotalTrackCountValid{false}; // Flag to check if cache is valid
-
-            mutable FolderId m_lastKnownFolderId{-1};            // Cache for last known folder ID
-            mutable std::filesystem::path m_lastKnownFolderPath; // Cache for last known folder path
 
             // Schema versioning helpers
             int getDBSchemaVersion() const;

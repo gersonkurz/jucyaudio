@@ -230,7 +230,7 @@ namespace jucyaudio
             for (auto& root : m_displayedRoots)
             {
                 // Get the folder ID for this root path
-                const auto folderId = folderDb.findOrCreateFolderByPath(root.path);
+                const auto folderId = folderDb.findOrCreateFolderByPath(libraryRootFolderPath(root.path));
                 if (folderId != -1)
                 {
                     // Get the folder info with recursive track count
@@ -460,7 +460,7 @@ namespace jucyaudio
                     // Find the FolderId associated with this root path.
                     // The path is guaranteed to exist in the roots table, so findOrCreate will find it.
                     const auto &rootInfo = m_displayedRoots[row];
-                    FolderId id = folderDb.findOrCreateFolderByPath(rootInfo.path);
+                    FolderId id = folderDb.findOrCreateFolderByPath(libraryRootFolderPath(rootInfo.path));
                     if (id != -1)
                     {
                         idsToScan.push_back(id);

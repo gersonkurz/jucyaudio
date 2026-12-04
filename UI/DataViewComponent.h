@@ -62,6 +62,12 @@ namespace jucyaudio
                 repaint();
             }
 
+            /// @brief Where the marker is drawn, or -1 when there is none.
+            int getDropPosition() const
+            {
+                return m_dropY;
+            }
+
             void paint(juce::Graphics &g) override
             {
                 if (m_dropY >= 0)
@@ -86,6 +92,8 @@ namespace jucyaudio
             int m_dropY{-1};
         };
 
+        struct ScalableTableListBoxTestAccess;
+
         // Custom TableListBox that forwards Ctrl+wheel events to parent
         class ScalableTableListBox : public juce::TableListBox, public juce::DragAndDropTarget
         {
@@ -109,9 +117,15 @@ namespace jucyaudio
             }
 
         private:
+            friend struct ScalableTableListBoxTestAccess;
+
             int m_dropTargetRow{-1};
             bool m_insertAbove{true};
             DropIndicatorOverlay m_dropOverlay;
+
+            /// @brief Applies a drop: the parent DataViewComponent's handleTracksReorder in the app. The self test
+            ///        replaces it to see which drops ask for a reorder - the real one needs a MainComponent.
+            std::function<void(const std::vector<int> &, int)> m_requestReorder;
         };
 
         class DataViewComponent : public juce::Component, public juce::DragAndDropContainer, private juce::TableListBoxModel, private juce::Timer

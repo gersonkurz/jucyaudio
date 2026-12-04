@@ -189,6 +189,7 @@ namespace jucyaudio
                 }
                 context.samplesWrittenTotal += context.samplesToProcessInThisBlock;
 
+                if (blockReportDue(context.samplesWrittenTotal >= m_totalOutputSamples))
                 {
                     float progress = (float)context.samplesWrittenTotal / (float)m_totalOutputSamples;
                     currentTrackNumber = getCurrentTrackNumber();

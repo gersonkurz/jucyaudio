@@ -52,6 +52,9 @@ namespace jucyaudio
             const auto textBounds = localBounds.reduced(4, 2);
             auto &lf = getOwnerView()->getLookAndFeel();
 
+            // How much of the text colour a folder keeps when the filter has no match in it.
+            constexpr float filteredOutAlpha{0.4f};
+
             // Check if this node represents an offline folder
             bool isNodeOnline = true;
             bool shouldBeGrayedOut = false;
@@ -76,9 +79,10 @@ namespace jucyaudio
                 g.setColour(highlightColour);
                 g.fillRect(localBounds);
 
-                // Use a contrasting text color.
+                // Use a contrasting text color, dimmed on a folder without a match like the rows around it: the
+                // selected folder is the one the user looks at, and it may be the only one (#201).
                 const auto textColor = lf.findColour(juce::PopupMenu::highlightedTextColourId);
-                g.setColour(textColor);
+                g.setColour(shouldBeGrayedOut ? textColor.withAlpha(filteredOutAlpha) : textColor);
                 //spdlog::debug("NavTreeViewItem::paintItem - Selected text color: #{}", textColor.toDisplayString(true).toStdString());
             }
             else
@@ -96,7 +100,7 @@ namespace jucyaudio
                 else if (shouldBeGrayedOut)
                 {
                     // Gray out filtered folders
-                    foregroundColour = lf.findColour(ui::folderOnlineTextColourId).withAlpha(0.4f);
+                    foregroundColour = lf.findColour(ui::folderOnlineTextColourId).withAlpha(filteredOutAlpha);
                 }
                 else
                 {

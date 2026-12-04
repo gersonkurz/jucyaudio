@@ -123,8 +123,9 @@ namespace jucyaudio
             return false;
         }
 
-        bool LibraryNode::deleteTracksFromLibrary(const std::vector<TrackId>& trackIds, bool deleteFiles)
+        bool LibraryNode::deleteTracksFromLibrary(const std::vector<TrackId> &trackIds, bool deleteFiles, size_t &filesNotDeleted)
         {
+            filesNotDeleted = 0;
             if (trackIds.empty())
             {
                 return true;
@@ -138,9 +139,14 @@ namespace jucyaudio
 
             auto& db = theTrackLibrary.getTrackDatabase();
 
-            // Step 1: If deleteFiles is true, delete the physical files
-            int filesDeleted = 0;
-            int filesFailed = 0;
+            // The library rows go first and the files after them (#177). The other order deleted the files and then,
+            // when the database refused, reported failure with the library still listing files that were gone. This
+            // way a failure leaves either everything in place, or a file on disk that the library no longer lists -
+            // which the next scan of its folder adds back.
+            //
+            // Step 1: where the files are, while the rows that say so still exist.
+            std::vector<std::filesystem::path> filesToDelete;
+            size_t filesWithoutPath = 0;
             if (deleteFiles)
             {
                 for (const auto trackId : trackIds)
@@ -152,42 +158,18 @@ namespace jucyaudio
                         continue;
                     }
 
-                    const auto fullPath = db.reconstructFullPath(trackInfo.value());
+                    auto fullPath = db.reconstructFullPath(trackInfo.value());
                     if (fullPath.empty())
                     {
                         spdlog::warn("[LibraryNode] Cannot reconstruct path for track {}, skipping file deletion", trackId);
-                        filesFailed++;
+                        ++filesWithoutPath;
                         continue;
                     }
-
-                    std::error_code ec;
-                    if (std::filesystem::exists(fullPath, ec))
-                    {
-                        if (std::filesystem::remove(fullPath, ec))
-                        {
-                            spdlog::info("[LibraryNode] Deleted file: {}", fullPath.string());
-                            filesDeleted++;
-                        }
-                        else
-                        {
-                            spdlog::error("[LibraryNode] Failed to delete file: {} - Error: {}", fullPath.string(), ec.message());
-                            filesFailed++;
-                        }
-                    }
-                    else
-                    {
-                        spdlog::warn("[LibraryNode] File does not exist: {}, skipping", fullPath.string());
-                        // Don't count as failure - file already gone
-                    }
-                }
-
-                if (filesFailed > 0)
-                {
-                    spdlog::warn("[LibraryNode] {} file(s) could not be deleted", filesFailed);
+                    filesToDelete.push_back(std::move(fullPath));
                 }
             }
 
-            // Step 2: Delete from database (always do this, even if file deletion failed)
+            // Step 2: the library rows, in one transaction. Nothing has been deleted yet if this fails.
             const auto result = db.deleteTracksFromLibrary(trackIds);
             if (!result.isOk())
             {
@@ -195,11 +177,46 @@ namespace jucyaudio
                 return false;
             }
 
-            // Step 3: Refresh cache to update UI
+            // Step 3: the files.
+            size_t filesDeleted = 0;
+            filesNotDeleted = filesWithoutPath;
+            for (const auto &fullPath : filesToDelete)
+            {
+                // exists() follows symbolic links, remove() does not. Asking first leaves a link alone whose target
+                // is away - a volume that is offline - rather than deleting the link.
+                std::error_code ec;
+                const bool present = std::filesystem::exists(fullPath, ec);
+                if (ec)
+                {
+                    spdlog::error("[LibraryNode] Cannot tell whether the file exists: {} - Error: {}", pathToString(fullPath), ec.message());
+                    ++filesNotDeleted;
+                }
+                else if (!present)
+                {
+                    spdlog::warn("[LibraryNode] File does not exist: {}, skipping", pathToString(fullPath));
+                }
+                else if (std::filesystem::remove(fullPath, ec))
+                {
+                    spdlog::info("[LibraryNode] Deleted file: {}", pathToString(fullPath));
+                    ++filesDeleted;
+                }
+                else if (ec)
+                {
+                    spdlog::error("[LibraryNode] Failed to delete file: {} - Error: {}", pathToString(fullPath), ec.message());
+                    ++filesNotDeleted;
+                }
+                else
+                {
+                    // remove() returns false without an error when there was nothing to remove: the file went away
+                    // between the two calls.
+                    spdlog::warn("[LibraryNode] File disappeared before it could be deleted: {}", pathToString(fullPath));
+                }
+            }
+
+            // Step 4: Refresh cache to update UI
             refreshCache(true); // Force reload
 
-            spdlog::info("[LibraryNode] Deleted {} track(s) from library. Files deleted: {}, failed: {}",
-                        trackIds.size(), filesDeleted, filesFailed);
+            spdlog::info("[LibraryNode] Deleted {} track(s) from library. Files deleted: {}, not deleted: {}", trackIds.size(), filesDeleted, filesNotDeleted);
 
             return true;
         }
@@ -215,6 +232,13 @@ namespace jucyaudio
             if (m_cachedRowCount == -1)
             {
                 m_cachedRowCount = theTrackLibrary.getTotalTrackCount(m_queryArgs);
+            }
+            // -1 is the count query's failure, not a number of rows (#119); asked again next time.
+            if (m_cachedRowCount < 0)
+            {
+                spdlog::error("LibraryNode::getNumberOfRows: the track count failed");
+                outCount = 0;
+                return false;
             }
             outCount = m_cachedRowCount;
             const auto end{std::chrono::high_resolution_clock::now()};
@@ -291,18 +315,11 @@ namespace jucyaudio
 
         CellRenderInfo LibraryNode::getCellRenderInfo(RowIndex_t rowIndex, ColumnIndex_t columnIndex) const
         {
+            // Called for every cell of every painted row: one lookup of the row's track serves the text
+            // and the state, and nothing is logged (#142).
             const auto track = getTrackInfoForRow(rowIndex);
 
-            if (columnIndex == 0)
-            {
-                spdlog::info("LibraryNode::getCellRenderInfo rowIndex={}, track={}, trackId={}",
-                            rowIndex, (void*)track, track ? track->trackId : -1);
-            }
-
-            return {
-                .text = getCellText(rowIndex, columnIndex),
-                .state = renderStateForTrack(track)
-            };
+            return {.text = getCellTextForTrack(track, columnIndex), .state = renderStateForTrack(track)};
         }
 
         RenderState LibraryNode::renderStateForTrack(const TrackInfo *track)
@@ -325,9 +342,7 @@ namespace jucyaudio
             // Check if this is an MP3 track by looking at the filename extension
             // TODO: codec_name field is empty in database - should be populated during scanning
             const auto& filename = track->filename;
-            const bool isMp3 = (filename.size() >= 4 &&
-                               (filename.substr(filename.size() - 4) == ".mp3" ||
-                                filename.substr(filename.size() - 4) == ".MP3"));
+            const bool isMp3 = filename.ends_with(".mp3") || filename.ends_with(".MP3");
 
             // MP3 tracks below 320 kbps are shown in subdued (gray) color to make high-quality tracks stand out
             if (isMp3 && track->bitrate < 320)
@@ -409,7 +424,7 @@ namespace jucyaudio
             case Column::LikedStatus:
                 return ""; // Liked status feature not implemented (column kept for future use)
             case Column::PlayCount:
-                return ""; // Play count feature not implemented (column kept for future use)
+                return track->play_count > 0 ? std::to_string(track->play_count) : "";
             case Column::LastPlayed:
                 return track->last_played.time_since_epoch().count() > 0 ? timestampToString(track->last_played) : "";
             case Column::DateAdded:
@@ -444,42 +459,176 @@ namespace jucyaudio
 
         const TrackInfo *LibraryNode::getTrackInfoForRow(RowIndex_t rowIndex) const
         {
-            //const auto start{std::chrono::high_resolution_clock::now()};
-
-            // if the cache is invalid, or the rowIndex is out of bounds, we need to retrieve the rows
-            const auto refreshCache = !m_bCacheInitialized || (rowIndex < m_queryArgs.offset) || (rowIndex >= m_queryArgs.offset + QUERY_PAGE_SIZE);
-            if (refreshCache)
+            // Whatever invalidated the held page - a new sort, a new search, a lookup that wants a fresh
+            // read - made the other page as old.
+            if (!m_bCacheInitialized)
             {
-                //const auto startGetTracks{std::chrono::high_resolution_clock::now()};
-                volatile auto temp = rowIndex / QUERY_PAGE_SIZE;
-                m_queryArgs.offset = temp * QUERY_PAGE_SIZE;
-                //spdlog::debug("LibraryNode::getTrackInfoForRow - refreshing cache for rowIndex {}, setting offset to {}", 
-                //             rowIndex, m_queryArgs.offset);
-                // we should maybe switch the limit from a variable to a constant: this is an implementation detail
-                // callers of our library shouldn't need to know about this
-                m_tracks = theTrackLibrary.getTracks(m_queryArgs);
-                //spdlog::info("LibraryNode::getTrackInfoForRow - loaded {} tracks for offset {}", m_tracks.size(), m_queryArgs.offset);
-                m_bCacheInitialized = true;
-                //const auto endGetTracks{std::chrono::high_resolution_clock::now()};
-                //const auto durationGetTracks{std::chrono::duration_cast<std::chrono::milliseconds>(endGetTracks - startGetTracks)};
-                //spdlog::info("LibraryNode::getTrackInfoForRow cache refresh took {} ms", durationGetTracks.count());
+                dropOtherPage();
             }
+
+            const auto wantedOffset = (rowIndex / QUERY_PAGE_SIZE) * QUERY_PAGE_SIZE;
+            if (!m_bCacheInitialized || wantedOffset != m_queryArgs.offset)
+            {
+                // The page being left is kept as the other page. Rows on both sides of a page boundary are
+                // on screen together for as long as the view is scrolled across it, and with one page held
+                // every paint loaded both pages again, one evicting the other (#127). Two pages are enough
+                // for that: a viewport is far shorter than a page, so it never shows three.
+                //
+                // Only a page whose read succeeded is kept. One that failed - empty, cut short, or without
+                // its tags - is shown for as long as it is the held page, as it always was, and read again
+                // the next time it is asked for.
+                const bool otherIsWanted = m_bCacheInitialized && m_otherPageOffset == wantedOffset;
+                if (m_bCacheInitialized)
+                {
+                    std::swap(m_tracks, m_otherPage);
+                    if (m_heldPageRead)
+                    {
+                        m_otherPageOffset = m_queryArgs.offset;
+                    }
+                    else
+                    {
+                        dropOtherPage();
+                    }
+                }
+                m_queryArgs.offset = wantedOffset;
+                if (otherIsWanted)
+                {
+                    m_heldPageRead = true; // or it would not have been kept
+                }
+                else
+                {
+                    loadHeldPage();
+                }
+                m_bCacheInitialized = true;
+            }
+
             const auto targetIndex = rowIndex - m_queryArgs.offset;
-
-            //spdlog::info("LibraryNode::getTrackInfoForRow - rowIndex={}, offset={}, targetIndex={}, cache.size()={}",
-            //            rowIndex, m_queryArgs.offset, targetIndex, m_tracks.size());
-
             if (targetIndex >= m_tracks.size())
             {
                 spdlog::warn("Target index {} is out of bounds for the current track cache size {} (rowIndex={}, offset={})",
-                            targetIndex, m_tracks.size(), rowIndex, m_queryArgs.offset);
+                    targetIndex,
+                    m_tracks.size(),
+                    rowIndex,
+                    m_queryArgs.offset);
                 return nullptr;
             }
-            //const auto end{std::chrono::high_resolution_clock::now()};
-            //const auto duration{std::chrono::duration_cast<std::chrono::microseconds>(end - start)};
-            //if (duration.count() > 100)
-                // spdlog::info("LibraryNode::getTrackInfoForRow for row {} took {} us", rowIndex, duration.count());
             return &m_tracks[targetIndex];
+        }
+
+        void LibraryNode::loadHeldPage() const
+        {
+            // The form of getTracks that says whether the read worked. What a failed read did return
+            // stays in m_tracks and is shown.
+            m_heldPageRead = theTrackLibrary.getTracks(m_queryArgs, m_tracks).isOk();
+        }
+
+        void LibraryNode::dropOtherPage() const
+        {
+            m_otherPage.clear();
+            m_otherPageOffset.reset();
+        }
+
+        std::optional<RowIndex_t> LibraryNode::getRowForTrackId(TrackId trackId) const
+        {
+            return trackIndexInQuery(trackId);
+        }
+
+        TrackInfosForOperationResult LibraryNode::getAllTrackInfosForOperation() const
+        {
+            // The same statement a page is loaded with, without the LIMIT, so the tracks come in the
+            // order the view shows them. Walking the rows instead, as BaseNode does, loads the view page
+            // by page - each page a statement that skips every row before it - and leaves the node
+            // holding the last page instead of the one on screen (#128). The tags are still read a page
+            // of tracks at a time, by getTracks.
+            auto args = m_queryArgs;
+            args.usePaging = false;
+            args.offset = 0;
+            TrackInfosForOperationResult result;
+            result.trackInfos = theTrackLibrary.getTracks(args);
+            return result;
+        }
+
+        std::optional<RowIndex_t> LibraryNode::trackIndexInQuery(TrackId trackId) const
+        {
+            if (trackId < 0)
+            {
+                return std::nullopt;
+            }
+            if (m_bCacheInitialized)
+            {
+                const auto onPage = std::ranges::find(m_tracks, trackId, &TrackInfo::trackId);
+                if (onPage != m_tracks.end())
+                {
+                    return static_cast<RowIndex_t>(m_queryArgs.offset) + static_cast<RowIndex_t>(onPage - m_tracks.begin());
+                }
+                // The other held page too. A playlist that moves on to a track there would otherwise rank the track
+                // with a statement over the whole view and read a page it already holds (#144).
+                if (m_otherPageOffset)
+                {
+                    const auto onOtherPage = std::ranges::find(m_otherPage, trackId, &TrackInfo::trackId);
+                    if (onOtherPage != m_otherPage.end())
+                    {
+                        return *m_otherPageOffset + static_cast<RowIndex_t>(onOtherPage - m_otherPage.begin());
+                    }
+                }
+            }
+
+            // One statement for the ids of the whole view, in its order. Walking the rows instead loads
+            // the view page by page, each page a query that skips everything before it.
+            auto args = m_queryArgs;
+            args.usePaging = false;
+            args.offset = 0;
+            // This statement and each page of the view are ordered by the same complete order
+            // (SqliteStatementConstruction::addOrderByClause), so the position of the track in the list
+            // is its row, as long as nothing changed in between.
+            const auto ids = theTrackLibrary.getTrackDatabase().getTrackIds(args);
+            const auto found = std::ranges::find(ids, trackId);
+            if (found == ids.end())
+            {
+                return std::nullopt;
+            }
+            const auto rank = static_cast<RowIndex_t>(found - ids.begin());
+
+            // The rank says which page to look on first, not which row to name. The answer has to be the
+            // row this node shows the track on, and two things can make that differ from the rank: a held
+            // page that predates a change (playing a track moves it in a view sorted by last played),
+            // and rows with equal sort keys, which the id query and a page query may order differently.
+            // So the page the rank is on is loaded anew - whatever page was held did not have the track -
+            // and the track is looked up on it.
+            const auto rowOnHeldPage = [this, trackId]() -> std::optional<RowIndex_t>
+            {
+                const auto shown = std::ranges::find(m_tracks, trackId, &TrackInfo::trackId);
+                if (shown == m_tracks.end())
+                {
+                    return std::nullopt;
+                }
+                return static_cast<RowIndex_t>(m_queryArgs.offset) + static_cast<RowIndex_t>(shown - m_tracks.begin());
+            };
+            m_bCacheInitialized = false;
+            if (LibraryNode::getTrackInfoForRow(rank) != nullptr)
+            {
+                if (const auto row = rowOnHeldPage())
+                {
+                    return row;
+                }
+            }
+
+            // The view shows the track, on another page than its rank. That takes rows that moved between
+            // the two statements. The pages are read in turn until one has it, which is what finding a
+            // row cost before this lookup existed, and is paid only here.
+            const auto pageOfRank = rank / QUERY_PAGE_SIZE;
+            for (RowIndex_t page = 0; page * QUERY_PAGE_SIZE < ids.size(); ++page)
+            {
+                if (page == pageOfRank || LibraryNode::getTrackInfoForRow(page * QUERY_PAGE_SIZE) == nullptr)
+                {
+                    continue;
+                }
+                if (const auto row = rowOnHeldPage())
+                {
+                    return row;
+                }
+            }
+            return std::nullopt;
         }
 
         void LibraryNode::refreshCache(bool flushCache) const
@@ -488,13 +637,59 @@ namespace jucyaudio
             const auto refreshCache = !m_bCacheInitialized || flushCache;
             if (refreshCache)
             {
-                m_tracks = theTrackLibrary.getTracks(m_queryArgs);
+                dropOtherPage();
+                loadHeldPage();
                 m_bCacheInitialized = true;
                 if (flushCache)
                 {
                     m_cachedRowCount = -1;
                 }
             }
+        }
+
+        bool LibraryNode::refreshAfterTrackPlayed(TrackId trackId) const
+        {
+            // Playing writes play_count, last_played and status (incrementTrackPlayCount, playDataRow).
+            const auto changedByPlay = [](const std::string &column)
+            {
+                return column == "last_played" || column == "play_count";
+            };
+            // Sorted by what playing changes, the track has moved, and other rows with it. Not in a working set:
+            // its rows are in their stored positions whatever it was sorted by, because a sort renumbers them
+            // once (WorkingSetNode::setSortOrder) and the statement orders by position (addOrderByClause).
+            const auto sortedByPlay = m_queryArgs.workingSetId == 0 && std::ranges::any_of(m_queryArgs.sortBy,
+                                                                           [&](const SortOrderInfo &sort)
+                                                                           {
+                                                                               return changedByPlay(sort.columnName);
+                                                                           });
+            // Filtered by it, the track can have left the view, in a working set too.
+            const auto filteredByPlay = std::ranges::any_of(m_queryArgs.filterCriteria,
+                [&](const utils::FilterCriterion &criterion)
+                {
+                    return changedByPlay(utils::mapFieldToColumn(criterion.fieldName));
+                });
+            const auto viewDependsOnPlay = sortedByPlay || filteredByPlay;
+            // A page whose read failed is read again, as refreshCache(true) would.
+            const auto current =
+                viewDependsOnPlay || !m_bCacheInitialized || !m_heldPageRead ? std::nullopt : theTrackLibrary.getTrackDatabase().getTrackById(trackId);
+            if (!current)
+            {
+                refreshCache(true);
+                return true;
+            }
+            // Only what playing wrote. The rest of the row stays as it was read
+            // with the page: a field something else has changed since - a BPM analysis, say - could belong on
+            // another row of the held order, and a tag read that failed here would drop tags the page has.
+            for (auto *page : {&m_tracks, &m_otherPage})
+            {
+                if (const auto held = std::ranges::find(*page, trackId, &TrackInfo::trackId); held != page->end())
+                {
+                    held->last_played = current->last_played;
+                    held->play_count = current->play_count;
+                    held->status = current->status;
+                }
+            }
+            return false;
         }
 
         const TrackQueryArgs *LibraryNode::getQueryArgs() const

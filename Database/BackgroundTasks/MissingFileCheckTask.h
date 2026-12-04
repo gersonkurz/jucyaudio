@@ -69,15 +69,42 @@ namespace jucyaudio
                 /// the dialog dismissed underneath it. Called on the worker thread, so marshal to the
                 /// message thread before touching anything that belongs to it.
                 ///
-                /// Needed because tracks are committed one at a time, so even an abandoned run can leave
-                /// the database changed. TaskDialog discards its own completion callback when its window
+                /// Needed because changes are committed as the check goes, a batch at a time, so even an
+                /// abandoned run can leave the database changed. TaskDialog discards its own completion callback when its window
                 /// is closed with the title-bar button, which would leave those rows corrected in the
                 /// database but stale on screen.
                 using OnFinished = std::function<void()>;
 
+                /// @brief Says whether a file exists, or sets `ec` when that could not be found out.
+                /// fileIsThere unless the self test supplies another: it cannot make the file system fail on
+                /// demand.
+                using Lookup = std::function<bool(const std::filesystem::path &, std::error_code &)>;
+
+                /// What a lookup found out about a file.
+                enum class Found
+                {
+                    Present,
+                    Absent,  ///< The file, or a folder on the way to it, is not there.
+                    Unknown, ///< The lookup failed: nothing is known about the file.
+                };
+
+                /// @brief Reads the answer of std::filesystem::status(path, ec).
+                ///
+                /// Not std::filesystem::exists(path, ec): that answers "not there" for every failure the
+                /// library files under "not found" and clears the error, and with MSVC those include a network
+                /// name that went away while it was asked (ERROR_NETNAME_DELETED) and a server that cannot be
+                /// reached. Absent is only what the error itself says is absent: no such file or directory, or a
+                /// path component that is not a directory.
+                static Found classify(std::filesystem::file_status status, const std::error_code &ec);
+
+                /// @brief The lookup a check uses. True if the file is there; `ec` is set if and only if that
+                /// could not be found out.
+                static bool fileIsThere(const std::filesystem::path &path, std::error_code &ec);
+
                 /// @param items The tracks to check. Build these on the message thread.
                 /// @param onFinished Optional; see above.
-                explicit MissingFileCheckTask(std::vector<WorkItem> items, OnFinished onFinished = nullptr);
+                /// @param lookup Optional; see above.
+                explicit MissingFileCheckTask(std::vector<WorkItem> items, OnFinished onFinished = nullptr, Lookup lookup = nullptr);
 
                 void run(ProgressCallback progressCb, CompletionCallback completionCb, std::atomic<bool> &shouldCancel) override;
 
@@ -99,12 +126,21 @@ namespace jucyaudio
                     return m_stillMissingCount;
                 }
 
+                /// @brief Tracks whose file could not be looked up (no permission, an I/O error). Their flag is
+                /// left as it was.
+                int getUncheckedCount() const
+                {
+                    return m_uncheckedCount;
+                }
+
             private:
                 std::vector<WorkItem> m_items;
                 OnFinished m_onFinished;
+                Lookup m_lookup;
                 int m_recoveredCount{0};
                 int m_newlyMissingCount{0};
                 int m_stillMissingCount{0};
+                int m_uncheckedCount{0};
             };
 
         } // namespace background_tasks

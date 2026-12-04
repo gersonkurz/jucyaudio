@@ -13,22 +13,32 @@ namespace jucyaudio
             ~VUMeterComponent() override;
 
             void paint(juce::Graphics& g) override;
-            
-            void setLevel(float newLevel);
-            
-            // Called by TimerMultiplexer instead of internal timer
-            void updateDecay();
-            
+
+            /// One timer tick, called through TimerMultiplexer. What the meter shows falls by the time since the last
+            /// tick, then the bar rises to the new reading where that is higher, and a reading above the held peak
+            /// starts a new two-second hold. By time, not by the number of ticks: the multiplexer runs the meters every
+            /// second frame of 60 Hz, not at the 25 Hz they ask for or the 20 Hz the decay was tuned for, and a timer
+            /// is not exact either (#145).
+            void update(float newLevel);
+            /// The same for a given time since the last tick; update(float) measures it.
+            void update(float newLevel, double elapsedSeconds);
+            /// The level falls and the peak hold runs down by the given time.
+            void updateDecay(double elapsedSeconds);
+
             // LED style configuration
             void setLedStyle(bool enabled) { m_ledStyle = enabled; repaint(); }
             bool isLedStyle() const { return m_ledStyle; }
 
         private:
-            static constexpr float kLevelEpsilon = 0.001f;
             float m_level = 0.0f;
             float m_peak = 0.0f;
             float m_peakHoldTime = 0.0f;
-            
+            double m_lastDecayMs = 0.0;                       // juce::Time::getMillisecondCounterHiRes() at the last update(), 0 before
+            static constexpr float kDecayPerStep = 0.7f;      // The level keeps 70% ...
+            static constexpr double kDecayStepSeconds = 0.05; // ... per 50 ms.
+            static constexpr float kPeakHoldSeconds = 2.0f;
+            friend struct VUMeterTestAccess;
+
             // LED style settings
             bool m_ledStyle = true;  // Default to LED style
             static constexpr int kNumLeds = 20;  // Number of LED segments

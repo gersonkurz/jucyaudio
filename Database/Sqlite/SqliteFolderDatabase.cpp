@@ -605,10 +605,11 @@ namespace jucyaudio
             bool built{false};
             const auto lock = lockBuiltCache(built);
 
+            // Each folder once. Nothing in the schema keeps two rows of a damaged database from naming each other
+            // as parent, and this holds the cache mutex while it walks (#190).
             std::unordered_set<FolderId> parents;
-            while (folderId > 0)
+            while (folderId > 0 && parents.insert(folderId).second)
             {
-                parents.insert(folderId);
                 auto it = m_folderInfoFromId.find(folderId);
                 if (it == m_folderInfoFromId.end())
                     break;
@@ -994,7 +995,7 @@ namespace jucyaudio
                 if (!root.isOnline)
                 {
                     // This root is offline - find its folder ID and all children
-                    const auto rootFolderId = findOrCreateFolderByPath(root.path);
+                    const auto rootFolderId = findOrCreateFolderByPath(libraryRootFolderPath(root.path));
                     if (rootFolderId > 0)
                     {
                         // Add the root folder itself

@@ -197,22 +197,10 @@ namespace jucyaudio
                 }
             }
 
-            // --- FIX: Stop playback BEFORE any data model changes ---
-            const bool wasPlaying = playbackController->isPlaying();
-            double playbackPosition = 0.0;
-
-            if (wasPlaying)
-            {
-                playbackPosition = playbackController->getCurrentPositionSeconds();
-                spdlog::debug("TimelineComponent: Was playing at position {}. Stopping playback.", playbackPosition);
-                // No sleep after this: it used to wait 50 ms on the message thread "for the audio
-                // thread to stop", which it does not need to. The engine plays from its own published
-                // state, which the edits below do not touch, and the controller's state is atomic
-                // (#96, #101).
-                playbackController->stop();
-            }
-
-            // 4. Remove exactly the selected row from the mix
+            // 4. Remove exactly the selected row from the mix. Playback keeps running until the removal is saved:
+            // the engine plays from its own published state, which neither this copy nor the database write
+            // touches. Stopping first left a refused removal with playback stopped, and the failure paths then
+            // called play(), which restarts the mix from the beginning (#107).
             auto mixTracks = m_mixLoader->getMixTracks();
             const auto beforeCount = mixTracks.size();
             mixTracks.erase(std::remove_if(mixTracks.begin(), mixTracks.end(),
@@ -225,7 +213,6 @@ namespace jucyaudio
             if (mixTracks.size() + 1 != beforeCount)
             {
                 spdlog::error("Failed to find selected track instance at order {} for deletion", orderInMixToRemove);
-                if (wasPlaying) playbackController->play();
                 return false;
             }
 
@@ -238,9 +225,19 @@ namespace jucyaudio
             if (!theTrackLibrary.getMixManager().createOrUpdateMix(mixInfo, mixTracks))
             {
                 spdlog::error("Failed to persist mix after track deletion.");
-                // Attempt to restart playback if it was active
-                if (wasPlaying) playbackController->play();
                 return false;
+            }
+
+            // Saved. Stop now: the reload below replaces the loader's rows the engine was built from, and the
+            // engine is reloaded from them and resumed where it was. No sleep after the stop: the engine plays
+            // from its own published state and the controller's state is atomic (#96, #101).
+            const bool wasPlaying = playbackController->isPlaying();
+            double playbackPosition = 0.0;
+            if (wasPlaying)
+            {
+                playbackPosition = playbackController->getCurrentPositionSeconds();
+                spdlog::debug("TimelineComponent: Was playing at position {}. Stopping playback.", playbackPosition);
+                playbackController->stop();
             }
 
             // 5. If we should also remove from working set, do it now
@@ -1027,66 +1024,11 @@ namespace jucyaudio
 
         void TimelineComponent::repositionTrack(TrackId trackId)
         {
+            // A cue or attach point of one row can move the rows after it, the mix's end and the timeline's width, so
+            // every edit lays all the tracks out again. The last track used to be moved alone, through resized(),
+            // which returns early while the lanes and the zoom are unchanged, so it kept its old bounds (#206).
             spdlog::debug("[REPOSITION] repositionTrack called for TrackId={}", trackId);
-
-            // The cue or attach point that prompted this was written into the loader's row, not into
-            // the view's copy of it.
-            syncTrackViewsFromLoader();
-
-            // Find which track index this is
-            int trackIndex = -1;
-            for (size_t i = 0; i < m_trackViews.size(); ++i)
-            {
-                if (m_trackViews[i].mixTrackData.trackId == trackId)
-                {
-                    trackIndex = static_cast<int>(i);
-                    spdlog::debug("[REPOSITION]   Found track at index {}, OrderInMix={}", i, m_trackViews[i].mixTrackData.orderInMix);
-                    spdlog::debug("[REPOSITION]   Current values: CueStart={}ms, CueEnd={}ms, AttachFrom={}ms, AttachTo={}ms",
-                                m_trackViews[i].mixTrackData.cueStart.count(),
-                                m_trackViews[i].mixTrackData.cueEnd.count(),
-                                m_trackViews[i].mixTrackData.attachFrom.count(),
-                                m_trackViews[i].mixTrackData.attachTo.count());
-                    break;
-                }
-            }
-
-            if (trackIndex == -1)
-            {
-                spdlog::warn("[REPOSITION] Track {} not found in track views", trackId);
-                return;
-            }
-
-            // Check if this is the first track or if attach points changed
-            // For now, let's check if we need full recalculation
-            bool needsFullRecalculation = (trackIndex == 0);
-
-            // Also check if this track's attach points affect others
-            // If attachTo changed, all subsequent tracks need updating
-            // We can't easily detect what changed, so for safety, recalculate all if it's not the last track
-            if (trackIndex < static_cast<int>(m_trackViews.size()) - 1)
-            {
-                needsFullRecalculation = true;
-            }
-
-            spdlog::debug("[REPOSITION] Needs full recalculation: {}", needsFullRecalculation);
-
-            if (needsFullRecalculation)
-            {
-                // Recalculate all positions without recreating components
-                recalculateTrackPositions();
-            }
-            else
-            {
-                // For the last track with only cueStart/cueEnd changes, just update that track
-                auto &view = m_trackViews[trackIndex];
-                view.componentStartTime = view.audioStartTime + view.mixTrackData.cueStart;
-
-                spdlog::debug("[REPOSITION] Updated last track only - componentStartTime={}ms", view.componentStartTime.count());
-
-                // Trigger a layout update to reposition the component
-                resized();
-                repaint();
-            }
+            recalculateTrackPositions();
         }
 
         void TimelineComponent::watchLoader(audio::MixProjectLoader *loader)
@@ -1198,6 +1140,8 @@ namespace jucyaudio
             if (!m_mixLoader || m_trackViews.empty())
             {
                 spdlog::warn("TimelineComponent::recalculateTrackPositions - No loader or tracks");
+                // Nothing to lay out, but the mix still has a length: zero once its last track is gone (#205).
+                notifyTrackPositionsChanged();
                 return;
             }
 
@@ -1257,6 +1201,15 @@ namespace jucyaudio
                 {
                     view.component->updateMixTrackData(view.mixTrackData);
                 }
+            }
+            notifyTrackPositionsChanged();
+        }
+
+        void TimelineComponent::notifyTrackPositionsChanged()
+        {
+            if (onTrackPositionsChanged && m_mixLoader)
+            {
+                onTrackPositionsChanged(m_mixLoader->calculateMixDuration());
             }
         }
 

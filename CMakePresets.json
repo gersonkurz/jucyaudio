@@ -79,6 +79,21 @@
         "strategy": "set"
       },
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "x64-asan",
+      "displayName": "x64 AddressSanitizer",
+      "description": "The whole tree built with /fsanitize=address, for `just selftest-asan`. RelWithDebInfo is its only configuration.",
+      "inherits": "windows-base",
+      "architecture": {
+        "value": "x64",
+        "strategy": "set"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_CONFIGURATION_TYPES": "RelWithDebInfo",
+        "JUCYAUDIO_SANITIZER": "address"
+      }
     }
   ]
 }

@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <functional> // For potential callbacks if needed, though not directly for CRUD
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,19 @@ namespace jucyaudio
              */
             virtual DbResult updateScannedTrackData(const TrackInfo &trackInfo, ScannedFields fields) = 0;
 
+            /**
+             * @brief Writes a run of scanned files in one transaction: all of them, or none.
+             *
+             * A commit waits for the disk, about a millisecond, and a scan that commits per track spends most of
+             * its database time doing that (#134). An entry whose info.trackId is -1 is inserted as saveTrackInfo
+             * inserts it; one with a track id is written as updateScannedTrackData writes it, from its fields. No
+             * ids are handed back.
+             *
+             * @return Failure if any entry could not be written, and then none was. The caller writes the entries
+             *         one at a time instead, which is where one bad track is told apart from the rest.
+             */
+            virtual DbResult saveScannedTracks(std::span<const ScannedTrack> tracks) = 0;
+
             // --- Path Reconstruction (NEW) ---
             /**
              * @brief Reconstructs the full, absolute path for a given track.
@@ -120,6 +134,19 @@ namespace jucyaudio
             ///        read stopped early, so a caller that wants to show what it got still can.
             virtual DbResult getTracks(const TrackQueryArgs &args, std::vector<TrackInfo> &results) const = 0;
             virtual std::vector<TrackId> getTrackIds(const TrackQueryArgs &args) const = 0;
+
+            /**
+             * @brief The tracks in exactly these folders, as a scan needs them: five columns and no tags.
+             *
+             * A scan used to read its scope through getTracks: every column of every track, the beat analysis
+             * included, and then every tag - 844 MB of text and 7 seconds on a library of 1.5 million tracks, to
+             * use five fields (#136). The folders are taken as given; the caller has already expanded them.
+             * Subject to the same filters as any other track query, the offline one included.
+             *
+             * @return Failure if the read did not complete, and then @p entries is empty. A scan must not go on
+             *         from a partial answer: every track it does not know about looks like a new file.
+             */
+            virtual DbResult getTracksForScan(const std::vector<FolderId> &folderIds, std::vector<ScanIndexEntry> &entries) const = 0;
             virtual int getTotalTrackCount(const TrackQueryArgs &baseFilters) const = 0;
 
             // Get aggregate statistics for tracks matching the given query
@@ -160,6 +187,10 @@ namespace jucyaudio
 
             // To mark a file as no longer found on disk
             virtual DbResult setTrackPathMissing(TrackId trackId, bool isMissing) = 0;
+
+            /// @brief Sets or clears the missing flag of several tracks in one transaction: all of them or none.
+            /// @param changes Track id and the flag it gets. An empty list is a success.
+            virtual DbResult setTrackPathsMissing(std::span<const std::pair<TrackId, bool>> changes) = 0;
             virtual DbResult removeTracks(const std::vector<TrackId> &trackIds) = 0;
 
             // @brief Delete tracks from the library (removes from Tracks, MixTracks, WorkingSetTracks)
@@ -191,8 +222,9 @@ namespace jucyaudio
             /// @brief Get all folders (including ancestors) that contain tracks matching the search terms.
             /// This is used for folder filtering in the navigation tree to gray out non-matching folders.
             /// @param searchTerms The FTS5 search terms to match against
-            /// @return Set of folder IDs that contain matching tracks or are ancestors of such folders
-            virtual std::unordered_set<FolderId> getFoldersContainingMatchingTracks(const std::vector<std::string> &searchTerms) const = 0;
+            /// @return Set of folder IDs that contain matching tracks or are ancestors of such folders; empty without
+            /// terms or without a match. No value if the search failed, which is not the same as no match (#201).
+            virtual std::optional<std::unordered_set<FolderId>> getFoldersContainingMatchingTracks(const std::vector<std::string> &searchTerms) const = 0;
 
             virtual IMarkerManager &getMarkerManager() = 0;
             virtual const IMarkerManager &getMarkerManager() const = 0;
@@ -203,20 +235,10 @@ namespace jucyaudio
             virtual IAlbumManager &getAlbumManager() = 0;
             virtual const IAlbumManager &getAlbumManager() const = 0;
 
-            /// @brief Update the tags for a track.
-            /// @param trackId track ID
-            /// @param tagIds updated list of tag IDs to associate with the track.
-            /// @return result of operation, indicating success or failure.
-            virtual DbResult updateTrackTags(TrackId trackId, const std::vector<TagId> &tagIds) = 0;
-
             /// @brief Get all tags associated with a track.
             /// @param trackId track ID to get tags for.
             /// @return set of tag IDs associated with the track.
             virtual std::vector<TagId> getTrackTags(TrackId trackId) const = 0;
-
-            /// @brief  Get all tags in the database.
-            /// @return set of all tag IDs in the database.
-            virtual std::vector<TagId> getAllTags() const = 0; // For tag clouds/lists
         };
 
     } // namespace database

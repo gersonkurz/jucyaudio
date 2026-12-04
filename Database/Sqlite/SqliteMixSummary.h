@@ -42,7 +42,9 @@ namespace jucyaudio
          * Reports why it failed - including malformed mix_data, which is a JSON parse error and never
          * reaches SqliteDatabase::getLastError().
          */
-        DbResult readMixTracksChecked(SqliteDatabase &db, MixId mixId, std::vector<MixTrack> &tracksOut);
+        /// @param rowIdsOut When given, the SQLite rowid of each row, in the same order: the one identity a row keeps
+        ///        through a renumbering, and the only one that tells apart two rows of a damaged mix at one position.
+        DbResult readMixTracksChecked(SqliteDatabase &db, MixId mixId, std::vector<MixTrack> &tracksOut, std::vector<int64_t> *rowIdsOut = nullptr);
 
         /**
          * @brief Reads a mix and works out what Mixes.track_count and Mixes.total_length should be.

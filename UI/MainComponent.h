@@ -52,6 +52,16 @@ namespace jucyaudio
             MainComponent(juce::ApplicationCommandManager &commandManager);
             ~MainComponent() override;
 
+            /// @brief The smallest size the main window can be dragged to. Below about 510 px the toolbar's fixed
+            ///        controls - filter box, clear, help and the always-visible buttons - no longer fit side by side
+            ///        and overlap (#176); the width leaves room beyond that for the panes below it.
+            static constexpr int minimumWindowWidth = 800;
+            static constexpr int minimumWindowHeight = 500;
+
+            /// @brief Gives a window the minimum size above as its resize limit. A window state saved below it, by a
+            ///        version that had no limit, is grown where it stood when it is restored (#180).
+            static void applyMinimumWindowSize(juce::ResizableWindow &window);
+
             void paint(juce::Graphics &g) override;
             void resized() override;
 
@@ -141,6 +151,7 @@ namespace jucyaudio
 
             void seekToTimelinePosition(double timePosition);
             void removeTrackFromMix(TrackId trackId);
+            void refreshViewAfterTrackPlayed(TrackId trackId);
 
             // menu management --------------------------------
             bool onShowScanDialog();

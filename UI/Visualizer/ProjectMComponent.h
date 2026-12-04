@@ -11,6 +11,8 @@ namespace jucyaudio
 {
     namespace ui
     {
+        struct ProjectMComponentTestAccess;
+
         /**
          * @brief OpenGL-based music visualizer component using projectM.
          *
@@ -50,14 +52,9 @@ namespace jucyaudio
             void lockPreset(bool locked);
             bool isPresetLocked() const;
 
-            // Get current preset name
-            juce::String getCurrentPresetName() const;
-
             // Get default presets directory (platform-specific)
             static juce::File getDefaultPresetsDirectory();
 
-            // Frame rate control (default 30 fps)
-            void setTargetFrameRate(int fps);
             int getTargetFrameRate() const { return m_targetFps; }
 
             // Track change notification (triggers preset switch if enabled)
@@ -102,6 +99,7 @@ namespace jucyaudio
             juce::StringArray m_presetFiles;
             int m_currentPresetIndex{0};
             std::atomic<bool> m_presetLocked{false};
+            bool m_presetLockApplied{false}; // GL thread only: what projectM was last told about m_presetLocked
 
             // State
             std::atomic<bool> m_isRunning{false};
@@ -116,7 +114,8 @@ namespace jucyaudio
             int m_targetFps{30};
 
             // Auto-switch timer state
-            int m_autoSwitchIntervalSeconds{5};  // Loaded from config
+            static constexpr int kMaxAutoSwitchSeconds = 24 * 60 * 60;
+            int m_autoSwitchIntervalSeconds{5};  // Loaded from config, within [0, kMaxAutoSwitchSeconds]
             bool m_switchOnTrackChange{true};    // Loaded from config
             int m_framesSinceLastSwitch{0};      // Counter for auto-switch timing
             int m_framesPerAutoSwitch{150};      // Calculated as fps * seconds
@@ -127,6 +126,8 @@ namespace jucyaudio
             std::atomic<bool> m_pendingRandomPreset{false};
             std::atomic<int> m_pendingWidth{0};
             std::atomic<int> m_pendingHeight{0};
+
+            friend struct ProjectMComponentTestAccess;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ProjectMComponent)
         };

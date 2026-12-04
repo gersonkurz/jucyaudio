@@ -5,13 +5,52 @@
 #include <functional> // For std::function
 #include <juce_graphics/juce_graphics.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
+#include <utility>
 
 namespace jucyaudio
 {
     namespace ui
     {
+        /// The newest progress report of a running task, on its way to the message thread.
+        ///
+        /// A task reports once per item, from its worker thread. Posting a message for every report queued as
+        /// many messages as there are items - one per track for a file check over a whole library - and the
+        /// message thread worked through reports that were out of date before it got to them (#140). Here a
+        /// report replaces the one before it, and a message is posted only when none is on its way; that message
+        /// takes whatever is newest when it runs. The last report is never lost, which matters when a task
+        /// hangs on an item: its name is the one that stays on screen.
+        class LatestProgress final
+        {
+        public:
+            /// @brief Any thread. Keeps the report.
+            /// @return Whether the caller has to post a message that calls take(); false when one is on its way.
+            bool store(int progressPercent, const std::string &statusMessage)
+            {
+                const std::lock_guard lock{m_mutex};
+                m_progressPercent = progressPercent;
+                m_statusMessage = statusMessage;
+                return !std::exchange(m_messagePosted, true);
+            }
+
+            /// @brief The message thread, from the posted message. The newest report; the next store() posts again.
+            std::pair<int, std::string> take()
+            {
+                const std::lock_guard lock{m_mutex};
+                m_messagePosted = false;
+                return {m_progressPercent, m_statusMessage};
+            }
+
+        private:
+            std::mutex m_mutex;
+            int m_progressPercent{0};
+            std::string m_statusMessage;
+            bool m_messagePosted{false};
+        };
+
         class TaskDialog : public juce::Component, public juce::Button::Listener, public juce::Timer
         {
         public:
@@ -73,6 +112,23 @@ namespace jucyaudio
                 juce::Component *parentToCenterOn = nullptr,
                 std::function<void(bool success)> onCompletion = nullptr);
 
+            /**
+             * @brief Destroys every task dialog that is open, with its window. Message thread only.
+             *
+             * For shutdown, before the main window goes. A task dialog is a desktop window of its own:
+             * nothing destroys it when the main window is destroyed, and its worker thread goes on running
+             * the task. Tasks borrow from the components that launched them - the waveform task reads the
+             * mix editor's AudioFormatManager - so the worker has to be finished before those are destroyed
+             * (#196). Destroying the dialog does that: its destructor cancels the task and joins the worker.
+             *
+             * No completion callback runs for a dialog closed here, as for one closed by its title bar.
+             */
+            static void closeAll();
+
+            /// Self test only: the next dialog's worker thread fails to start, as std::thread does when the
+            /// system has no thread to give. Cleared by the dialog that takes it.
+            static inline std::atomic<bool> failNextWorkerStartForTesting{false};
+
         private:
             void startTask();
             void handleTaskCompleted(bool success, const std::string &resultMessage);
@@ -103,6 +159,22 @@ namespace jucyaudio
 
             // Threading
             std::thread m_taskThread;
+
+            /// Puts the dialog on the list closeAll() reads, and takes it off again. A member and not two
+            /// lines in the constructor and destructor, because a constructor that throws - std::thread
+            /// can - never runs the destructor, and the list would keep a pointer to a dialog that is gone.
+            class Registration final
+            {
+            public:
+                explicit Registration(TaskDialog &dialog);
+                ~Registration();
+                Registration(const Registration &) = delete;
+                Registration &operator=(const Registration &) = delete;
+
+            private:
+                TaskDialog &m_dialog;
+            };
+            Registration m_registration{*this};
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TaskDialog)
         };

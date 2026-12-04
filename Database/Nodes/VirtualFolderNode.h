@@ -40,19 +40,31 @@ namespace jucyaudio
         
         // Override to handle folders recursively
         TrackInfosForOperationResult getTrackInfosForOperation(const std::vector<RowIndex_t>& selectedRows) const override;
+        /// The tracks directly in this folder; the parent row and the child folder rows are counted as
+        /// not applicable, as they are when the rows are walked.
+        TrackInfosForOperationResult getAllTrackInfosForOperation() const override;
 
         // Override to handle filter changes
         bool setSearchTerms(const std::vector<std::string> &searchTerms) override;
         std::vector<std::string> getCurrentSearchTerms() const override;
+        const std::unordered_set<FolderId> *getFoldersMatchingSearch() const override
+        {
+            return m_visibleFolderIds ? &*m_visibleFolderIds : nullptr;
+        }
+
+        /// A flush also asks again whether the folder still exists and has a parent.
+        void refreshCache(bool flushCache = false) const override;
 
     protected:
         // Override to handle folder rows
         const TrackInfo *getTrackInfoForRow(RowIndex_t rowIndex) const override;
-        
+        std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const override;
+
     private:
         bool parentHasDifferentType() const;
 
         FolderId m_folderId;
+        mutable bool m_hasParent{false};
         mutable bool m_onlineStatusCached{false};
         mutable bool m_isOnline{true};
 
@@ -60,9 +72,9 @@ namespace jucyaudio
         mutable std::vector<FolderInfo> m_childFolders;
         mutable bool m_childFoldersLoaded{false};
 
-        // Filter state
-        mutable std::unordered_set<FolderId> m_visibleFolderIds;
-        
+        // Filter state: no value while the last folder search failed.
+        mutable std::optional<std::unordered_set<FolderId>> m_visibleFolderIds{std::in_place};
+
         // Helper to determine row type
         enum class RowType { ParentFolder, ChildFolder, Track };
         RowType getRowType(RowIndex_t rowIndex) const;

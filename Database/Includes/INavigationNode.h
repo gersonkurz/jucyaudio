@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <Database/Includes/Constants.h>
@@ -109,10 +110,14 @@ namespace jucyaudio
             // @brief Delete tracks from the library database and optionally delete physical files.
             // @param trackIds The IDs of the tracks to delete from the library.
             // @param deleteFiles If true, also delete the physical audio files from the hard drive.
-            // @return True if the deletion was successful, false otherwise.
+            // @param filesNotDeleted Receives the number of files that were to be deleted and are still there. The
+            //        tracks are removed from the library first, and a file is deleted only once its track is gone,
+            //        so this can be non-zero only when the method returns true (#177).
+            // @return True if the tracks were removed from the library, false otherwise - and then no file was touched.
             // @note Default implementation returns false (not supported). Only Library-related nodes should implement this.
-            virtual bool deleteTracksFromLibrary(const std::vector<TrackId>& trackIds, bool deleteFiles)
+            virtual bool deleteTracksFromLibrary(const std::vector<TrackId> &trackIds, bool deleteFiles, size_t &filesNotDeleted)
             {
+                filesNotDeleted = 0;
                 return false; // Default: not supported
             }
 
@@ -157,6 +162,17 @@ namespace jucyaudio
             /// @note This method is declared const because conceptually it does not modify the state of the node,
             /// but it may update internal caches or data structures.
             virtual void refreshCache(bool flushCache = false) const = 0;
+
+            /// @brief Brings the node's rows up to date after a track was played, which changed that track's
+            /// last-played time and play count, and possibly its status, and nothing else.
+            ///
+            /// @return true if the node read its rows again, so that rows may have moved and the view has to
+            /// refresh; false if it replaced the one row where it was, so that a repaint is enough.
+            virtual bool refreshAfterTrackPlayed([[maybe_unused]] TrackId trackId) const
+            {
+                refreshCache(true);
+                return true;
+            }
 
             virtual INavigationNode *get(const std::string &name) const = 0;
 
@@ -229,6 +245,13 @@ namespace jucyaudio
             virtual bool setSearchTerms(const std::vector<std::string> &searchTerms) = 0;
             virtual std::vector<std::string> getCurrentSearchTerms() const = 0;
 
+            /// @brief The folders that hold a track matching the node's search terms, their ancestors included,
+            /// as of the last setSearchTerms(). Null for a node that keeps no such set - the two nodes of the
+            /// Folders view do - and while the last search failed. Empty while no search is active.
+            virtual const std::unordered_set<FolderId> *getFoldersMatchingSearch() const
+            {
+                return nullptr;
+            }
 
             /// @brief Get the working set ID associated with this node. Will be 0 for all non-working-sets
             virtual WorkingSetId getWorkingSetId() const = 0;
@@ -288,6 +311,14 @@ namespace jucyaudio
              *       getTrackInfosForOperation, which copies TrackInfos and may load all of a folder's tracks.
              */
             virtual TrackId getTrackIdForRow(RowIndex_t rowIndex) const = 0;
+
+            /**
+             * @brief The first row that shows a track, or nothing if no row of this node does.
+             * @note For scrolling to the playing track. A paged node answers from the page it holds or
+             *       with one query for the view's track ids; it does not walk its rows, which on a paged
+             *       view is one query per page with a growing OFFSET (#143).
+             */
+            virtual std::optional<RowIndex_t> getRowForTrackId(TrackId trackId) const = 0;
 
         protected:
             // These methods are implementation details, not part of the public interface

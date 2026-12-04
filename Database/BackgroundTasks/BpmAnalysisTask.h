@@ -152,6 +152,9 @@ namespace jucyaudio
                         return BatchClock::Clock::now();
                     }};
                 unsigned int m_workerCount{0};
+                // Called before each worker thread is started, with its index. Only the self test sets it, to make a
+                // start fail the way std::thread's constructor can.
+                std::function<void(size_t)> m_beforeWorkerStart{[](size_t) {}};
             };
         } // namespace background_tasks
     } // namespace database

@@ -29,17 +29,12 @@ namespace jucyaudio
             addAndMakeVisible(m_filterHelpButton);
 
             // Clears the box and applies the cleared filter, the way Return applies a typed one. Clearing the text
-            // alone would leave the view filtered by a box that looks empty. Not through setFilterText, which does
-            // not notify.
+            // alone would leave the view filtered by a box that looks empty.
             m_filterClearButton.setButtonText(juce::String::fromUTF8("\xc3\x97")); // multiplication sign
             m_filterClearButton.setTooltip("Clear the filter");
             m_filterClearButton.onClick = [this]
             {
-                m_filterTextEditor.clear();
-                if (m_onFilterTextChanged)
-                {
-                    m_onFilterTextChanged({});
-                }
+                setFilterText({}, juce::sendNotification);
             };
             addAndMakeVisible(m_filterClearButton);
 
@@ -224,12 +219,17 @@ namespace jucyaudio
             {
                 if (buttonInfo.button)
                 {
-                    if (x + buttonSize > rightBoundary)
-                        break; // Don't overflow into always-visible buttons area
-
-                    buttonInfo.button->setBounds(x, buttonY, buttonSize, buttonSize);
-                    buttonInfo.button->setEdgeIndent(buttonSize / 5); // Add some padding inside the button (less padding for larger buttons)
-                    x += buttonSize + buttonSpacing;
+                    // A button that does not fit is hidden. Left alone it kept the bounds a wider toolbar gave it,
+                    // over the always-visible buttons, and still took clicks there (#84). It shows again when the
+                    // toolbar has room for it.
+                    const bool fits = x + buttonSize <= rightBoundary;
+                    buttonInfo.button->setVisible(fits);
+                    if (fits)
+                    {
+                        buttonInfo.button->setBounds(x, buttonY, buttonSize, buttonSize);
+                        buttonInfo.button->setEdgeIndent(buttonSize / 5); // Add some padding inside the button (less padding for larger buttons)
+                        x += buttonSize + buttonSpacing;
+                    }
                 }
             }
         }
@@ -247,12 +247,22 @@ namespace jucyaudio
 
         void DynamicToolbarComponent::setFilterText(const juce::String &text, juce::NotificationType notification)
         {
-            m_filterTextEditor.setText(text, notification == juce::sendNotification);
-            // If sendNotification is false, textEditorTextChanged won't be called automatically,
-            // so we might need to manually trigger the filter update if desired.
-            if (notification != juce::sendNotification && m_onFilterTextChanged)
+            // The box's own change notification reaches nobody: a filter is applied on Return and by the clear
+            // button. Notifying applies it the same way, so the view is not left filtered by text the box no
+            // longer shows (#204). Empty text goes through clear(), which also drops the undo history:
+            // setText() keeps it when the box is already empty, and Undo would then bring back a filter that is
+            // shown but not applied.
+            if (text.isEmpty())
             {
-                // m_onFilterTextChanged(text); // Decide if programmatic set should also trigger filter
+                m_filterTextEditor.clear();
+            }
+            else
+            {
+                m_filterTextEditor.setText(text, false);
+            }
+            if (notification == juce::sendNotification && m_onFilterTextChanged)
+            {
+                m_onFilterTextChanged(text);
             }
         }
 
