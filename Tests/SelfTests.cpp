@@ -15519,6 +15519,38 @@ namespace jucyaudio
                 report.check(Toolbar::filter(toolbar).isEmpty(), "#71: the clear button empties the filter box");
                 report.check(applied == std::vector<std::string>{""},
                     std::format("#71: and applies the empty filter once, as Return would ({} call(s))", applied.size()));
+
+                // The text deleted by hand before the click: the click still drops the undo history, so Undo cannot
+                // bring back a filter the view no longer applies.
+                auto &filterBox = Toolbar::filter(toolbar);
+                filterBox.setText("bpm:>120", false);
+                filterBox.selectAll();
+                filterBox.insertTextAtCaret({});
+                const bool deletedByHand = filterBox.isEmpty();
+                Toolbar::clear(toolbar).triggerClick();
+                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                std::ignore = filterBox.undo();
+                const auto afterUndo = filterBox.getText().toStdString();
+                report.check(deletedByHand && afterUndo.empty(),
+                    std::format("#71: after the text was deleted by hand, the clear button still leaves nothing to undo (deleted: {}, after "
+                                "Undo '{}')",
+                        deletedByHand,
+                        afterUndo));
+
+                // #204: Show Track in Library clears the box with setFilterText(..., sendNotification) and looks for the
+                // track at once. The filter has to be applied by then, not only the box emptied.
+                applied.clear();
+                toolbar.setFilterText("year:1991", juce::sendNotification);
+                toolbar.setFilterText({}, juce::sendNotification);
+                const auto appliedWhenNotifying = applied;
+                toolbar.setFilterText("year:1991", juce::dontSendNotification);
+                const auto textShown = Toolbar::filter(toolbar).getText().toStdString();
+                report.check(appliedWhenNotifying == std::vector<std::string>{"year:1991", ""} && applied == appliedWhenNotifying && textShown == "year:1991",
+                    std::format("#204: setting the filter text with a notification applies it at once, without one only shows it ({} applied with, "
+                                "{} without, box '{}')",
+                        appliedWhenNotifying.size(),
+                        applied.size() - appliedWhenNotifying.size(),
+                        textShown));
             }
 
             // --- 13. The scan dialog can back the database up first, and a failed backup stops the scan (#69) ---

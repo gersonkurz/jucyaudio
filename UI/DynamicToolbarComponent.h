@@ -41,6 +41,7 @@ namespace jucyaudio
             FilterTextChangedCallback m_onFilterTextChanged;
 
             // Method for MainComponent to set the filter text programmatically if needed
+            /// Sets the box's text. With sendNotification the text is also applied as the filter, as Return applies it.
             void setFilterText(const juce::String &text, juce::NotificationType notification = juce::sendNotification);
 
             // Method to get the current filter text
