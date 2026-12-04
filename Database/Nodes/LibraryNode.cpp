@@ -674,7 +674,10 @@ namespace jucyaudio
                 viewDependsOnPlay || !m_bCacheInitialized || !m_heldPageRead ? std::nullopt : theTrackLibrary.getTrackDatabase().getTrackById(trackId);
             if (!current)
             {
-                refreshCache(true);
+                // This class's flush, not an override's: the view keeps its selection by index after this re-read
+                // (#186), so only the track rows may move. A folder view's own flush also reads its child folders
+                // again, and a folder a running scan has added would then take a row and shift the selected index.
+                LibraryNode::refreshCache(true);
                 return true;
             }
             // Only what playing wrote. The rest of the row stays as it was read

@@ -330,21 +330,30 @@ namespace jucyaudio
             spdlog::info("DataViewComponent::setCurrentNode took {} ms", duration.count());
         }
 
-        void DataViewComponent::refreshView(bool flushNodeCache)
+        void refreshRows(INavigationNode *node, juce::TableListBox &list, bool flushNodeCache, SelectionOnRefresh selection)
         {
-            if (flushNodeCache && m_currentNode != nullptr)
+            if (flushNodeCache && node != nullptr)
             {
                 // updateContent() re-reads the row count and repaints, but the node is still holding the
                 // rows it fetched when it was selected. Anything changed in the database underneath it -
                 // is_missing after a library scan, say - would otherwise stay invisible until the user
                 // navigated away and back. Only the callers that know the data moved ask for this: the
                 // rest refresh on every keystroke of a filter, and re-querying there would be felt.
-                m_currentNode->refreshCache(true);
+                node->refreshCache(true);
             }
+            if (selection == SelectionOnRefresh::Drop)
+            {
+                list.deselectAllRows();
+            }
+            list.updateContent();
+        }
+
+        void DataViewComponent::refreshView(bool flushNodeCache, SelectionOnRefresh selection)
+        {
             // Whatever made the view refresh may have changed its totals; the status line recomputes them next
             // time instead of reusing what it held (#94).
             m_mainComponent.invalidateViewTotals();
-            m_tableListBox.updateContent();
+            refreshRows(m_currentNode, m_tableListBox, flushNodeCache, selection);
         }
 
         void DataViewComponent::updateTableColumns()

@@ -175,8 +175,23 @@ namespace jucyaudio
                 // is flushed when the scan ends. A folder that is gone has no ".." row, as before (#131).
                 const auto folderInfo = theTrackLibrary.getFolderDatabase().getFolderById(m_folderId);
                 m_hasParent = folderInfo && folderInfo->parentId >= 0;
+
+                // The same scan adds and removes folders below this one, and changes which of them hold a match
+                // for a search that stays. The child list is read again when it is next asked for (#186), the
+                // matches now (#187).
+                m_childFoldersLoaded = false;
+                loadVisibleFolders();
             }
             LibraryNode::refreshCache(flushCache);
+        }
+
+        void VirtualFolderNode::loadVisibleFolders() const
+        {
+            m_visibleFolderIds.emplace();
+            if (!m_folderSearchTerms.empty())
+            {
+                m_visibleFolderIds = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(m_folderSearchTerms);
+            }
         }
 
         int64_t VirtualFolderNode::getChildFolderCount() const
@@ -559,14 +574,8 @@ namespace jucyaudio
                 return false;
             }
 
-            // Update visible folder set
-            m_visibleFolderIds.emplace();
-            if (!searchTerms.empty())
-            {
-                // Get visible folders from database
-                const auto& trackDb = theTrackLibrary.getTrackDatabase();
-                m_visibleFolderIds = trackDb.getFoldersContainingMatchingTracks(searchTerms);
-            }
+            m_folderSearchTerms = searchTerms;
+            loadVisibleFolders();
 
             return true;
         }

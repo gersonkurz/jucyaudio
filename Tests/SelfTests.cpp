@@ -7734,6 +7734,249 @@ namespace jucyaudio
                         report.check(true, std::format("#131: (measurement) 500 folder nodes made and asked whether they can expand: {:.1f} ms", elapsed));
                     }
 
+                    // --- A flushed folder view reads its folders and its matches again (#186, #187) ---
+                    //
+                    // A folder node read the folders below it once, and which of them hold a match only when the
+                    // search terms were set. A scan changes both under a view that stays open.
+                    const auto rootInfo186 = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId);
+                    if (rootInfo186 && firstTrack)
+                    {
+                        auto &folders = theTrackLibrary.getFolderDatabase();
+                        INavigationNode *rootNode = new VirtualFolderNode{nullptr, *rootInfo186};
+                        EnsureNodeIsReleased releaseRootNode{rootNode};
+                        const auto rowsOf = [&]()
+                        {
+                            int64_t rows = -1;
+                            std::ignore = rootNode->getNumberOfRows(rows);
+                            return rows;
+                        };
+                        // The row that shows the folder "kid186", or -1.
+                        const auto kidRow = [&]()
+                        {
+                            const auto rows = rowsOf();
+                            for (int64_t row = 0; row < rows; ++row)
+                            {
+                                if (rootNode->getCellRenderInfo(static_cast<RowIndex_t>(row), 0).text.ends_with("kid186"))
+                                {
+                                    return row;
+                                }
+                            }
+                            return int64_t{-1};
+                        };
+                        const auto kidState = [&]()
+                        {
+                            const auto row = kidRow();
+                            return row < 0 ? RenderState::Inactive : rootNode->getCellRenderInfo(static_cast<RowIndex_t>(row), 0).state;
+                        };
+
+                        // A search that matches nothing, so the rows are the folder rows only.
+                        rootNode->setSearchTerms({"qq187arrives"});
+                        const auto rowsBefore = rowsOf();
+                        const auto kidId = folders.findOrCreateFolderByPath(std::filesystem::path{rootInfo186->path} / "kid186");
+                        const auto rowsUnflushed = rowsOf();
+                        rootNode->refreshCache(true);
+                        const auto rowsFlushed = rowsOf();
+                        report.check(kidId > 0 && rowsBefore >= 0 && rowsUnflushed == rowsBefore && rowsFlushed == rowsBefore + 1 && kidRow() >= 0,
+                            std::format("#186: a folder that arrives below an open folder view has its row once the view is flushed ({} row(s), not flushed: "
+                                        "{}, flushed: {}, its row: {})",
+                                rowsBefore,
+                                rowsUnflushed,
+                                rowsFlushed,
+                                kidRow()));
+
+                        // A track comes to match the search in that folder, as when a scan finds it there.
+                        const auto place = [&](const std::string &title, FolderId folderId)
+                        {
+                            SqliteStatement statement{connection131, "UPDATE Tracks SET title = ?, folder_id = ? WHERE track_id = ?"};
+                            statement.addParam(title);
+                            statement.addParam(folderId);
+                            statement.addParam(firstTrack->trackId);
+                            return statement.execute();
+                        };
+                        const auto stateBefore = kidState();
+                        const bool placed = place("qq187arrives", kidId);
+                        const auto stateUnflushed = kidState();
+                        rootNode->refreshCache(true);
+                        const auto stateFlushed = kidState();
+                        const bool putBack = place(firstTrack->title, firstTrack->folderId);
+                        report.check(placed && putBack && stateBefore == RenderState::Subdued && stateUnflushed == RenderState::Subdued &&
+                                         stateFlushed == RenderState::Accent,
+                            std::format("#187: a child folder that comes to hold a match for a search that stays is shown as usual once the view is flushed "
+                                        "(before: {}, not flushed: {}, flushed: {})",
+                                static_cast<int>(stateBefore),
+                                static_cast<int>(stateUnflushed),
+                                static_cast<int>(stateFlushed)));
+
+                        // And the folder goes again.
+                        bool deleted = false;
+                        {
+                            SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                            statement.addParam(kidId);
+                            deleted = statement.execute();
+                        }
+                        folders.invalidateCache();
+                        rootNode->refreshCache(true);
+                        const auto rowsAfter = rowsOf();
+                        report.check(deleted && rowsAfter == rowsBefore && kidRow() < 0,
+                            std::format("#186: and a folder that goes loses its row ({} row(s), before it arrived: {})", rowsAfter, rowsBefore));
+
+                        // The overview's rows are the library roots. One is added and removed, as in the dialog
+                        // that manages them; the overview is flushed when that dialog closes.
+                        auto &rootManager = theTrackLibrary.getLibraryRootManager();
+                        const auto overviewRowsOf = [&]()
+                        {
+                            int64_t rows = -1;
+                            std::ignore = overview->getNumberOfRows(rows);
+                            return rows;
+                        };
+                        const auto extraPath = std::filesystem::path{rootInfo186->path}.parent_path() / "root186";
+                        const auto rootsBefore = overviewRowsOf();
+                        const auto added = rootManager.addRoot(pathToString(extraPath));
+                        const auto rootsUnflushed = overviewRowsOf();
+                        overview->refreshCache(true);
+                        const auto rootsFlushed = overviewRowsOf();
+                        const bool removed = added && rootManager.removeRoot(added->id);
+                        overview->refreshCache(true);
+                        const auto rootsAfter = overviewRowsOf();
+                        // The overview made a folder row for the root it showed; the library is left as it was.
+                        {
+                            SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                            statement.addParam(folders.findOrCreateFolderByPath(extraPath));
+                            std::ignore = statement.execute();
+                        }
+                        folders.invalidateCache();
+                        report.check(added && removed && rootsBefore > 0 && rootsUnflushed == rootsBefore && rootsFlushed == rootsBefore + 1 &&
+                                         rootsAfter == rootsBefore,
+                            std::format("#186: the folder overview shows a root that is added, and not one that is removed, once it is flushed ({} row(s), "
+                                        "added and not flushed: {}, flushed: {}, removed and flushed: {})",
+                                rootsBefore,
+                                rootsUnflushed,
+                                rootsFlushed,
+                                rootsAfter));
+
+                        // Starting a track in a view sorted by what playing changes reads the track rows again, and the
+                        // view keeps its selection by index after that re-read (owner's decision on #186). A folder that
+                        // has arrived meanwhile, as during a running scan, must not take a row then: it would shift the
+                        // kept index onto another row, possibly a folder's.
+                        const bool sorted = rootNode->setSortOrder({SortOrderInfo{"last_played", true}});
+                        const auto rowsSorted = rowsOf();
+                        const auto arrivedId = folders.findOrCreateFolderByPath(std::filesystem::path{rootInfo186->path} / "played186");
+                        const bool reread = rootNode->refreshAfterTrackPlayed(firstTrack->trackId);
+                        const auto rowsPlayed = rowsOf();
+                        rootNode->refreshCache(true);
+                        const auto rowsScanned = rowsOf();
+                        {
+                            SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                            statement.addParam(arrivedId);
+                            std::ignore = statement.execute();
+                        }
+                        folders.invalidateCache();
+                        std::ignore = rootNode->setSortOrder({});
+                        rootNode->refreshCache(true);
+                        report.check(sorted && arrivedId > 0 && reread && rowsPlayed == rowsSorted && rowsScanned == rowsSorted + 1,
+                            std::format("#186: the re-read after a track starts leaves the folder rows as they were, so the kept selection does not "
+                                        "shift ({} row(s), after the track started: {}, re-read: {}, after the flush that ends a scan: {})",
+                                rowsSorted,
+                                rowsPlayed,
+                                reread,
+                                rowsScanned));
+                        // The data view keeps its selection by row index, and Delete acts on the selection: a folder row
+                        // that arrives above the tracks would leave the selected index on another track. A refresh drops
+                        // the selection unless its caller says to keep it (#186). DataViewComponent needs a MainComponent,
+                        // which the self test does not have; refreshView hands the rows part to ui::refreshRows, run
+                        // here against a real TableListBox.
+                        if (const auto trackFolder = folders.getFolderById(firstTrack->folderId))
+                        {
+                            INavigationNode *tracksNode = new VirtualFolderNode{nullptr, *trackFolder};
+                            EnsureNodeIsReleased releaseTracksNode{tracksNode};
+                            struct NodeRows : juce::TableListBoxModel
+                            {
+                                INavigationNode *node{nullptr};
+                                int getNumRows() override
+                                {
+                                    int64_t rows = 0;
+                                    return node->getNumberOfRows(rows) ? static_cast<int>(rows) : 0;
+                                }
+                                void paintRowBackground(juce::Graphics &, int, int, int, bool) override
+                                {
+                                }
+                                void paintCell(juce::Graphics &, int, int, int, int, bool) override
+                                {
+                                }
+                            };
+                            NodeRows nodeRows;
+                            nodeRows.node = tracksNode;
+                            juce::TableListBox list{{}, &nodeRows};
+                            list.getHeader().addColumn("Title", 1, 200);
+                            list.setMultipleSelectionEnabled(true);
+                            list.setSize(400, 300);
+                            list.updateContent();
+
+                            int trackRow = -1;
+                            for (int row = 0; row < nodeRows.getNumRows() && trackRow < 0; ++row)
+                            {
+                                trackRow = tracksNode->getTrackIdForRow(static_cast<RowIndex_t>(row)) > 0 ? row : -1;
+                            }
+                            const auto trackId = trackRow >= 0 ? tracksNode->getTrackIdForRow(static_cast<RowIndex_t>(trackRow)) : TrackId{0};
+                            // Selects the track's row, makes the change, refreshes as refreshView does, and returns the
+                            // rows selected after.
+                            const auto selectedAfter = [&](bool flush, ui::SelectionOnRefresh selection, const auto &change)
+                            {
+                                list.selectRow(trackRow);
+                                change();
+                                ui::refreshRows(tracksNode, list, flush, selection);
+                                std::vector<int> rows;
+                                const auto selected = list.getSelectedRows();
+                                for (int i = 0; i < selected.size(); ++i)
+                                {
+                                    rows.push_back(selected[i]);
+                                }
+                                return rows;
+                            };
+
+                            // A folder arrives above the tracks, and the view is flushed, as after a scan.
+                            FolderId aboveId = -1;
+                            const auto afterArrival = selectedAfter(true,
+                                ui::SelectionOnRefresh::Drop,
+                                [&]()
+                                {
+                                    aboveId = folders.findOrCreateFolderByPath(std::filesystem::path{trackFolder->path} / "above186");
+                                });
+                            const auto nowAtRow = tracksNode->getTrackIdForRow(static_cast<RowIndex_t>(trackRow));
+                            const auto trackMovedDown = tracksNode->getTrackIdForRow(static_cast<RowIndex_t>(trackRow + 1)) == trackId;
+                            {
+                                SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                                statement.addParam(aboveId);
+                                std::ignore = statement.execute();
+                            }
+                            folders.invalidateCache();
+                            ui::refreshRows(tracksNode, list, true, ui::SelectionOnRefresh::Drop);
+
+                            // A refresh without a flush, as for a filter or a sort, drops it too.
+                            const auto afterUnflushed = selectedAfter(false, ui::SelectionOnRefresh::Drop, []() {});
+                            // A caller that keeps it: the selected-tracks shuffle, and the re-read after a track starts.
+                            const auto afterKept = selectedAfter(true, ui::SelectionOnRefresh::Keep, []() {});
+                            list.deselectAllRows();
+
+                            report.check(trackRow >= 0 && trackId > 0 && aboveId > 0 && nowAtRow != trackId && trackMovedDown && afterArrival.empty(),
+                                std::format("#186: a folder that arrives above the selected track moves it down a row, and the flush drops "
+                                            "the selection instead of leaving it on another object (track {} at row {}, row {} shows object {} now, "
+                                            "moved down: {}; {} row(s) still selected)",
+                                    trackId,
+                                    trackRow,
+                                    trackRow,
+                                    nowAtRow,
+                                    trackMovedDown,
+                                    afterArrival.size()));
+                            report.check(afterUnflushed.empty(),
+                                std::format("#186: a refresh without a flush drops the selection as well ({} row(s) still selected)", afterUnflushed.size()));
+                            report.check(afterKept == std::vector<int>{trackRow},
+                                std::format("#186: a refresh told to keep the selection keeps it on the same row ({} row(s) selected, the first: {})",
+                                    afterKept.size(),
+                                    afterKept.empty() ? -1 : afterKept.front()));
+                        }
+                    }
+
                     // Which root a folder belongs to (#185). Two roots, the name of one the beginning of the
                     // other's: 'Music' is not on disk and so offline, 'Music2' is there. A folder node took the
                     // status of the first root whose path its own began with, and the roots come sorted by path.

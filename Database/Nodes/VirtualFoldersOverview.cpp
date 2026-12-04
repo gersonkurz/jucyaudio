@@ -178,6 +178,8 @@ namespace jucyaudio
         {
             if (flushCache)
             {
+                // The roots are read again when they are next asked for: one may have been added or removed (#186).
+                m_rootFoldersLoaded = false;
                 loadVisibleFolders();
             }
         }

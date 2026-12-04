@@ -2086,7 +2086,7 @@ namespace jucyaudio
 
             // Flush: the node is still holding the rows it fetched in the old order. The selection stays
             // as it is, and still covers the same tracks, because they only traded rows among themselves.
-            m_dataViewComponent.refreshView(true);
+            m_dataViewComponent.refreshView(true, SelectionOnRefresh::Keep);
             m_statusPanel.getStatusBar().postMessage(juce::String(trackIds.size()) + " tracks shuffled.", false);
         }
 
@@ -2334,7 +2334,10 @@ namespace jucyaudio
             // totals: the view paints again and reads nothing (#144).
             if (m_currentNode->refreshAfterTrackPlayed(trackId))
             {
-                m_dataViewComponent.refreshView();
+                // Kept: Next, Previous and the move to the next track at the end of one take the selected row as
+                // where playback is in the view, and dropping it would start them again at row 0 (owner's
+                // decision on #186). Only the played track moved, and the rows between its old and new place by one.
+                m_dataViewComponent.refreshView(false, SelectionOnRefresh::Keep);
             }
             else
             {

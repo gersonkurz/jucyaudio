@@ -38,8 +38,8 @@ namespace jucyaudio
                 return m_visibleFolderIds ? &*m_visibleFolderIds : nullptr;
             }
 
-            /// A flush asks again which folders hold a match: a scan or an edit changes that under a search
-            /// whose terms stay the same.
+            /// A flush asks again which roots there are, and which folders hold a match: a scan or an edit
+            /// changes that under a search whose terms stay the same.
             void refreshCache(bool flushCache = false) const override;
 
         private:

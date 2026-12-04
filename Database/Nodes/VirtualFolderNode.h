@@ -52,7 +52,8 @@ namespace jucyaudio
             return m_visibleFolderIds ? &*m_visibleFolderIds : nullptr;
         }
 
-        /// A flush also asks again whether the folder still exists and has a parent.
+        /// A flush also asks again whether the folder still exists and has a parent, which folders are below it
+        /// and which of them hold a match for the search.
         void refreshCache(bool flushCache = false) const override;
 
     protected:
@@ -74,6 +75,10 @@ namespace jucyaudio
 
         // Filter state: no value while the last folder search failed.
         mutable std::optional<std::unordered_set<FolderId>> m_visibleFolderIds{std::in_place};
+        /// The terms as setSearchTerms was given them, which is what the folder match is asked with;
+        /// m_queryArgs holds them with the filter criteria parsed out.
+        std::vector<std::string> m_folderSearchTerms;
+        void loadVisibleFolders() const;
 
         // Helper to determine row type
         enum class RowType { ParentFolder, ChildFolder, Track };

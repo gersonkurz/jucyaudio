@@ -41,6 +41,21 @@ namespace jucyaudio
             std::unordered_map<std::string, int> m_positions;
         };
 
+        /// What a refresh of the data view does with the selection.
+        enum class SelectionOnRefresh
+        {
+            /// The rows may have moved, and the list keeps its selection by row index: the same indexes would
+            /// select other tracks or folders, which the next Delete acts on. Cleared (#186).
+            Drop,
+            /// The caller knows the selected indexes still mean what the user selected, or needs them as they are.
+            Keep
+        };
+
+        /// @brief The rows part of DataViewComponent::refreshView: flush the node if asked, drop the selection unless
+        /// told to keep it, and have the list read its rows again. A free function so the self test can run it
+        /// against a TableListBox without a MainComponent.
+        void refreshRows(INavigationNode *node, juce::TableListBox &list, bool flushNodeCache, SelectionOnRefresh selection);
+
         // Drop indicator overlay component
         class DropIndicatorOverlay : public juce::Component
         {
@@ -146,7 +161,8 @@ namespace jucyaudio
             /// @param flushNodeCache Also discard the node's cached rows and re-query them. Needed after
             ///        something outside the view changed the database - a library scan, say. Defaults to
             ///        false because most callers are only reacting to a selection or filter change.
-            void refreshView(bool flushNodeCache = false);
+            /// @param selection Dropped by default: whatever made the view refresh may have moved its rows.
+            void refreshView(bool flushNodeCache = false, SelectionOnRefresh selection = SelectionOnRefresh::Drop);
 
             // Callback for row actions
             RowActionCallback m_onRowActionRequested;
