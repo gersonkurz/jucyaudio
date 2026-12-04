@@ -869,13 +869,11 @@ namespace jucyaudio
                     // 1. Calculate the new absolute time based on the mouse release position.
                     const auto newAbsoluteTime = xToTime(event.position.x, false /* clampToComponentBounds */);
 
-                    // 2. Convert this absolute time to our storage format (offset from track end).
-                    // cueEnd is the offset from the END of the track
-                    // newAbsoluteTime is where we want the cue-end marker to be
-                    // The natural end of the track (without cueEnd) would be at: cueStart + trackDuration
-                    // So: cueEnd = newAbsoluteTime - (cueStart + trackDuration)
+                    // 2. Convert it to the stored form, an offset from the track's natural end. xToTime gives a time in
+                    // the track's own audio, cueStart already included, and the track ends at trackDuration in that
+                    // time (getCueEndActual). Subtracting cueStart as well put the end that far before the drop (#208).
                     MixTrack updatedTrack = m_mixTrack;
-                    updatedTrack.cueEnd = newAbsoluteTime - (m_mixTrack.cueStart + m_trackInfo.duration);
+                    updatedTrack.cueEnd = newAbsoluteTime - m_trackInfo.duration;
 
                     spdlog::info("[EDIT-TRACK] CueEnd dragged - Track OrderInMix={}, TrackId={}, NewCueEnd={}ms, OldCueEnd={}ms",
                                 m_mixTrack.orderInMix, m_mixTrack.trackId,

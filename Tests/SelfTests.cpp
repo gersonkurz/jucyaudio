@@ -16189,6 +16189,56 @@ namespace jucyaudio
                                     ui::MixTrackComponentTestAccess::gainSlider(*view).setValue(1.5, juce::sendNotificationSync);
                                     report.check(commits == 1, std::format("#96: a change that is not a gesture is committed at once ({} commits)", commits));
                                 }
+
+                                // #208: a cue end dragged to a point is stored as that point. Its marker is at the track's
+                                // length plus the cue end, in the track's own time, which xToTime gives with the cue start
+                                // included; the cue start used to be subtracted a second time. A 1 s cue start, the view
+                                // 1,000 px wide, and the marker dragged 300 px past the view's right edge, where it starts.
+                                {
+                                    auto mixTrack = loader.getMixTracks().front();
+                                    mixTrack.cueStart = Duration_t{1000};
+                                    mixTrack.cueEnd = Duration_t{0};
+                                    ui::MixTrackComponent view{mixTrack, *trackInfo, formats, thumbnails};
+                                    view.setSize(1000, ui::MixTrackComponent::TOTAL_COMPONENT_HEIGHT);
+                                    std::optional<Duration_t> storedCueEnd;
+                                    view.onCueAttachChanged = [&storedCueEnd](int, const MixTrack &updated)
+                                    {
+                                        storedCueEnd = updated.cueEnd;
+                                    };
+                                    const auto cueMouse = [&mouse, &view](float x, float downX, bool dragged)
+                                    {
+                                        const auto now = juce::Time::getCurrentTime();
+                                        const auto y = static_cast<float>(view.getHeight() - 10); // in the waveform area
+                                        return juce::MouseEvent{mouse,
+                                            {x, y},
+                                            juce::ModifierKeys{juce::ModifierKeys::leftButtonModifier},
+                                            juce::MouseInputSource::defaultPressure,
+                                            juce::MouseInputSource::defaultOrientation,
+                                            juce::MouseInputSource::defaultRotation,
+                                            juce::MouseInputSource::defaultTiltX,
+                                            juce::MouseInputSource::defaultTiltY,
+                                            &view,
+                                            &view,
+                                            now,
+                                            {downX, y},
+                                            now,
+                                            1,
+                                            dragged};
+                                    };
+                                    // The handlers are private overrides; juce::Component's are public and dispatch to them.
+                                    juce::Component &asComponent = view;
+                                    asComponent.mouseDown(cueMouse(998.0f, 998.0f, false));
+                                    asComponent.mouseUp(cueMouse(1300.0f, 998.0f, true));
+                                    // The time xToTime gives at 1,300 px: the cue start plus 1.3 times the shown length.
+                                    const auto shown = mixTrack.getEffectiveDuration(trackInfo->duration);
+                                    const auto dropTime = mixTrack.cueStart + std::chrono::duration_cast<Duration_t>(std::chrono::duration<double>(
+                                                                                  1.3 * std::chrono::duration<double>(shown).count()));
+                                    const auto expected = dropTime - trackInfo->duration;
+                                    report.check(storedCueEnd.has_value() && std::chrono::abs(*storedCueEnd - expected) <= Duration_t{1},
+                                        std::format("#208: a cue end dragged with a cue start of 1 s is stored where it was dropped ({} ms, expected {} ms)",
+                                            storedCueEnd ? std::to_string(storedCueEnd->count()) : std::string{"none"},
+                                            expected.count()));
+                                }
                             }
                         }
                         // #205: an attach-point edit lays the tracks out again, and the ruler, which spans the whole
