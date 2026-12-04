@@ -231,7 +231,7 @@ namespace jucyaudio
             // 0.4 s on 1.5 million tracks (#202). Likely because the sort keeps the rows of one page while it
             // reads the table by rising track_id, and a tie that ranks before the rows kept replaces one.
             static const std::vector<std::vector<std::string_view>> indexKeys{
-                {"title"}, {"artist_name"}, {"album_title"}, {"bpm"}, {"album_id"}, {"filesize_bytes", "duration"}};
+                {"title"}, {"artist_name"}, {"album_title"}, {"bpm"}, {"album_id"}, {"filesize_bytes", "duration"}, {"date_added"}};
             if (args.sortBy.back().columnName != "track_id")
             {
                 const bool walkedBackwards = std::ranges::all_of(args.sortBy, &SortOrderInfo::descending) &&

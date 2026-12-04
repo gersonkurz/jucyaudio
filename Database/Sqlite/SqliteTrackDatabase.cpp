@@ -566,6 +566,9 @@ namespace
         "CREATE INDEX IF NOT EXISTS idx_tracks_album_id ON Tracks(album_id);",
         // Covers the unfiltered count/size/duration aggregate, which otherwise reads every Tracks row (v36).
         "CREATE INDEX IF NOT EXISTS idx_tracks_stats ON Tracks(filesize_bytes, duration);",
+        // A page sorted by date added, walked backwards for the newest first; without it SQLite sorts the whole
+        // table for each page, about 3.7 s on 1.5 million tracks (v37, #202).
+        "CREATE INDEX IF NOT EXISTS idx_tracks_date_added ON Tracks(date_added);",
         R"SQL(CREATE TABLE IF NOT EXISTS Tags (tag_id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE);)SQL",
         R"SQL(
         CREATE TABLE IF NOT EXISTS TrackTags (
@@ -1212,7 +1215,7 @@ namespace jucyaudio
 
             spdlog::info("Verifying/Creating database schema...");
             int currentVersion = getDBSchemaVersion();
-            const int latestSchemaVersion = 36;
+            const int latestSchemaVersion = 37;
 
             if (currentVersion == 0)
             {
@@ -3960,6 +3963,38 @@ CREATE TABLE MixUndoHistory (
                     return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
                 }
                 currentVersion = 36;
+            }
+
+            if (currentVersion < 37)
+            {
+                spdlog::info("Migrating database from version 36 to 37 - an index for sorting by date added...");
+                // The statement a new database gets (#202). Building it reads every track once.
+                if (SqliteTransaction transaction{m_db})
+                {
+                    if (!m_db.execute("CREATE INDEX IF NOT EXISTS idx_tracks_date_added ON Tracks(date_added);"))
+                    {
+                        const auto error{m_db.getLastError()};
+                        transaction.rollback();
+                        return DbResult::failure(DbResultStatus::ErrorDB, std::format("v37 index failed: {}", error));
+                    }
+
+                    if (auto result = setDBSchemaVersion(37); !result.isOk())
+                    {
+                        transaction.rollback();
+                        return DbResult::failure(DbResultStatus::ErrorDB, "Failed to update schema version to 37.");
+                    }
+
+                    if (!transaction.commit())
+                    {
+                        return DbResult::failure(DbResultStatus::ErrorDB, "Failed to commit migration transaction.");
+                    }
+                    spdlog::info("Successfully migrated to version 37 - date added index added.");
+                }
+                else
+                {
+                    return DbResult::failure(DbResultStatus::ErrorDB, "Failed to begin migration transaction.");
+                }
+                currentVersion = 37;
             }
 
             return DbResult::success();

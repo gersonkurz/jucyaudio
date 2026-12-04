@@ -7440,7 +7440,8 @@ namespace jucyaudio
                          {SortOrderInfo{"album_title", true}},
                          {SortOrderInfo{"bpm", true}},
                          {SortOrderInfo{"album_id", true}},
-                         {SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}}})
+                         {SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}},
+                         {SortOrderInfo{"date_added", true}}})
                 {
                     const auto plan = planOfSort(sortBy);
                     everyIndexWalked =
@@ -7453,20 +7454,22 @@ namespace jucyaudio
                 const auto twoKeysDescending = orderOf({SortOrderInfo{"artist_name", false}, SortOrderInfo{"title", true}}, {});
                 const auto statsDescending = orderOf({SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}}, {});
                 const auto sizeOnlyDescending = orderOf({SortOrderInfo{"filesize_bytes", true}}, {});
-                report.check(everyIndexWalked && titleDescending == "title COLLATE NOCASE DESC, Tracks.track_id DESC" &&
-                                 playCountDescending == "play_count DESC, Tracks.track_id ASC" &&
-                                 lastPlayedDescending == "last_played DESC, Tracks.track_id ASC" &&
-                                 twoKeysDescending == "artist_name COLLATE NOCASE ASC, title COLLATE NOCASE DESC, Tracks.track_id ASC" &&
-                                 statsDescending == "filesize_bytes DESC, duration DESC, Tracks.track_id DESC" &&
-                                 sizeOnlyDescending == "filesize_bytes DESC, Tracks.track_id ASC",
+                const auto dateAddedDescending = orderOf({SortOrderInfo{"date_added", true}}, {});
+                report.check(
+                    everyIndexWalked && titleDescending == "title COLLATE NOCASE DESC, Tracks.track_id DESC" &&
+                        playCountDescending == "play_count DESC, Tracks.track_id ASC" && lastPlayedDescending == "last_played DESC, Tracks.track_id ASC" &&
+                        twoKeysDescending == "artist_name COLLATE NOCASE ASC, title COLLATE NOCASE DESC, Tracks.track_id ASC" &&
+                        statsDescending == "filesize_bytes DESC, duration DESC, Tracks.track_id DESC" &&
+                        sizeOnlyDescending == "filesize_bytes DESC, Tracks.track_id ASC" && dateAddedDescending == "date_added DESC, Tracks.track_id DESC",
                     std::format("#202: a descending sort orders its ties by falling track_id only where an index gives that order ('{}', '{}', "
-                                "'{}', '{}', '{}', '{}'; {})",
+                                "'{}', '{}', '{}', '{}', '{}'; {})",
                         titleDescending,
                         playCountDescending,
                         lastPlayedDescending,
                         twoKeysDescending,
                         statsDescending,
                         sizeOnlyDescending,
+                        dateAddedDescending,
                         indexedDescendingPlans));
             }
 
@@ -11535,6 +11538,53 @@ namespace jucyaudio
                     uses("DELETE FROM WorkingSetTracks WHERE track_id = 1;", "idx_workingsettracks_track", "removing a track's working-set rows");
                     uses("SELECT album_id, title FROM Albums WHERE folder_id = 1 ORDER BY title COLLATE NOCASE;", "idx_albums_folder", "albums by folder");
                     uses("SELECT COUNT(*), COALESCE(SUM(filesize_bytes), 0), COALESCE(SUM(duration), 0) FROM Tracks", "idx_tracks_stats", "the library totals");
+                }
+            }
+
+            // --- v37 (#202): the date-added index, in a new database and in one that comes from 36, and a page sorted
+            // newest first walks it backwards instead of sorting the table ---
+            {
+                const auto v36Path = workRoot / "v36.db";
+                const auto freshPath = workRoot / "v37-fresh.db";
+                {
+                    SqliteTrackDatabase fresh;
+                    SqliteTrackDatabase toAge;
+                    report.check(fresh.connect(freshPath).isOk() && toAge.connect(v36Path).isOk(), "v37: two scratch databases could be created");
+                }
+                {
+                    SqliteDatabase seed;
+                    const bool seeded = seed.open(pathToString(v36Path)) && seed.execute("DROP INDEX idx_tracks_date_added;") &&
+                                        seed.execute("UPDATE SchemaInfo SET value = '36' WHERE key = 'schema_version';");
+                    report.check(seeded, std::format("v37: a v36 database without the index could be seeded ({})", seed.getLastError()));
+                }
+                {
+                    SqliteTrackDatabase migrated;
+                    report.check(migrated.connect(v36Path).isOk(), "v37: it migrates");
+                }
+                for (const auto &[label, path] : {std::pair{"new", freshPath}, std::pair{"migrated", v36Path}})
+                {
+                    SqliteDatabase check;
+                    std::string lines{"<not opened>"};
+                    std::string version;
+                    if (check.open(pathToString(path)))
+                    {
+                        lines.clear();
+                        SqliteStatement stmt{check, "EXPLAIN QUERY PLAN SELECT track_id FROM Tracks ORDER BY date_added DESC, track_id DESC LIMIT 1024"};
+                        while (stmt.isValid() && stmt.getNextResult())
+                        {
+                            lines += (lines.empty() ? "" : " | ") + stmt.getText(3);
+                        }
+                        SqliteStatement versionStmt{check, "SELECT value FROM SchemaInfo WHERE key = 'schema_version'"};
+                        if (versionStmt.getNextResult())
+                        {
+                            version = versionStmt.getText(0);
+                        }
+                    }
+                    report.check(version == "37" && lines.find("idx_tracks_date_added") != std::string::npos && lines.find("TEMP B-TREE") == std::string::npos,
+                        std::format("v37: in a {} database at version {} a page sorted by date added, newest first, walks idx_tracks_date_added ({})",
+                            label,
+                            version,
+                            lines));
                 }
             }
 
