@@ -1024,67 +1024,11 @@ namespace jucyaudio
 
         void TimelineComponent::repositionTrack(TrackId trackId)
         {
+            // A cue or attach point of one row can move the rows after it, the mix's end and the timeline's width, so
+            // every edit lays all the tracks out again. The last track used to be moved alone, through resized(),
+            // which returns early while the lanes and the zoom are unchanged, so it kept its old bounds (#206).
             spdlog::debug("[REPOSITION] repositionTrack called for TrackId={}", trackId);
-
-            // The cue or attach point that prompted this was written into the loader's row, not into
-            // the view's copy of it.
-            syncTrackViewsFromLoader();
-
-            // Find which track index this is
-            int trackIndex = -1;
-            for (size_t i = 0; i < m_trackViews.size(); ++i)
-            {
-                if (m_trackViews[i].mixTrackData.trackId == trackId)
-                {
-                    trackIndex = static_cast<int>(i);
-                    spdlog::debug("[REPOSITION]   Found track at index {}, OrderInMix={}", i, m_trackViews[i].mixTrackData.orderInMix);
-                    spdlog::debug("[REPOSITION]   Current values: CueStart={}ms, CueEnd={}ms, AttachFrom={}ms, AttachTo={}ms",
-                                m_trackViews[i].mixTrackData.cueStart.count(),
-                                m_trackViews[i].mixTrackData.cueEnd.count(),
-                                m_trackViews[i].mixTrackData.attachFrom.count(),
-                                m_trackViews[i].mixTrackData.attachTo.count());
-                    break;
-                }
-            }
-
-            if (trackIndex == -1)
-            {
-                spdlog::warn("[REPOSITION] Track {} not found in track views", trackId);
-                return;
-            }
-
-            // Check if this is the first track or if attach points changed
-            // For now, let's check if we need full recalculation
-            bool needsFullRecalculation = (trackIndex == 0);
-
-            // Also check if this track's attach points affect others
-            // If attachTo changed, all subsequent tracks need updating
-            // We can't easily detect what changed, so for safety, recalculate all if it's not the last track
-            if (trackIndex < static_cast<int>(m_trackViews.size()) - 1)
-            {
-                needsFullRecalculation = true;
-            }
-
-            spdlog::debug("[REPOSITION] Needs full recalculation: {}", needsFullRecalculation);
-
-            if (needsFullRecalculation)
-            {
-                // Recalculate all positions without recreating components
-                recalculateTrackPositions();
-            }
-            else
-            {
-                // For the last track with only cueStart/cueEnd changes, just update that track
-                auto &view = m_trackViews[trackIndex];
-                view.componentStartTime = view.audioStartTime + view.mixTrackData.cueStart;
-
-                spdlog::debug("[REPOSITION] Updated last track only - componentStartTime={}ms", view.componentStartTime.count());
-
-                // Trigger a layout update to reposition the component
-                resized();
-                repaint();
-                notifyTrackPositionsChanged();
-            }
+            recalculateTrackPositions();
         }
 
         void TimelineComponent::watchLoader(audio::MixProjectLoader *loader)

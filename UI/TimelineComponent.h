@@ -371,7 +371,7 @@ namespace jucyaudio
              * The editor edits cue and attach points in the loader's own MixTrack rows and then
              * asks the timeline to reposition; while the views pointed into that vector they saw
              * such an edit for free. They hold copies now, so the copies have to be refreshed at
-             * the points that used to depend on that - the layout pass and repositionTrack.
+             * the points that used to depend on that - the layout pass, which repositionTrack goes through.
              *
              * A view whose row is no longer in the loader keeps the values it has and is logged:
              * that only happens when the loader was reloaded without the timeline being

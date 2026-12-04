@@ -16193,7 +16193,7 @@ namespace jucyaudio
                         }
                         // #205: an attach-point edit lays the tracks out again, and the ruler, which spans the whole
                         // mix, follows. It used to get its length only when the mix was loaded. The first row's edit
-                        // moves every later track; the last row's takes the timeline's path for the last track alone.
+                        // moves every later track; the last row's moves no other track.
                         // The ruler is set to a length nothing would compute before each.
                         if (loader.getMixTracks().size() >= 3)
                         {
@@ -16219,11 +16219,47 @@ namespace jucyaudio
                                     afterFirst.count(),
                                     lengthAfterLast.count(),
                                     afterLast.count()));
+
+                            // #206: extending the last track's cue end past its audio makes it end after every other
+                            // track. Its view takes the new bounds and the timeline grows to hold it.
+                            auto extended = loader.getMixTracks()[lastRow];
+                            extended.cueEnd += Duration_t{3000};
+                            timeline.onCueAttachChanged(extended.orderInMix, extended);
+                            const auto &lastRowNow = loader.getMixTracks()[lastRow];
+                            const auto lastInfo = theTrackLibrary.getTrackById(lastRowNow.trackId);
+                            const auto pps = timeline.getPixelsPerSecond();
+                            const auto seconds = [](Duration_t d)
+                            {
+                                return std::chrono::duration<double>(d).count();
+                            };
+                            const auto lastStart = calculateMixTrackStarts(loader.getMixTracks())[lastRow] + lastRowNow.cueStart;
+                            const auto expectedX = static_cast<int>(seconds(lastStart) * pps);
+                            const auto expectedWidth = lastInfo ? static_cast<int>(seconds(lastRowNow.getEffectiveDuration(lastInfo->duration)) * pps) : -1;
+                            const auto expectedTimelineWidth = static_cast<int>(seconds(loader.calculateMixDuration()) * pps) + 200;
+                            ui::MixTrackComponent *lastView = nullptr;
+                            for (int i = 0; lastView == nullptr && i < timeline.getNumChildComponents(); ++i)
+                            {
+                                auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                                if (component != nullptr && component->getOrderInMix() == static_cast<int>(lastRow))
+                                {
+                                    lastView = component;
+                                }
+                            }
+                            const auto lastBounds = lastView ? lastView->getBounds() : juce::Rectangle<int>{};
+                            report.check(lastView != nullptr && lastBounds.getX() == expectedX && lastBounds.getWidth() == expectedWidth &&
+                                             timeline.getWidth() == expectedTimelineWidth,
+                                std::format("#206: a cue edit on the last track moves its view and widens the timeline (view x {} w {}, expected {} {}; "
+                                            "timeline {} px, expected {})",
+                                    lastBounds.getX(),
+                                    lastBounds.getWidth(),
+                                    expectedX,
+                                    expectedWidth,
+                                    timeline.getWidth(),
+                                    expectedTimelineWidth));
                         }
 
                         const auto rowsBefore = loader.getMixTracks().size();
-                        // A value nothing would compute: the rows here all start at zero, so the mix is as long with
-                        // one track as with three, and only a refresh can put the computed length back.
+                        // A value nothing would compute, so only a refresh can put the computed length back.
                         Editor::setRulerLength(editor, std::chrono::milliseconds{1});
 
                         if (first != nullptr)
