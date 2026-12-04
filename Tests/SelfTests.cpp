@@ -7109,10 +7109,10 @@ namespace jucyaudio
             // of the whole library to sort by BPM. The query plan says which it does.
             {
                 auto &connection = SqliteDatabaseTestAccess::connectionOf(dynamic_cast<SqliteTrackDatabase &>(theTrackLibrary.getTrackDatabase()));
-                const auto planFor = [&connection](const std::string &column, bool descending = false)
+                const auto planOfSort = [&connection](const std::vector<SortOrderInfo> &sortBy)
                 {
                     TrackQueryArgs args{};
-                    args.sortBy = {SortOrderInfo{column, descending}};
+                    args.sortBy = sortBy;
                     args.usePaging = true;
                     std::string sql;
                     {
@@ -7133,6 +7133,10 @@ namespace jucyaudio
                         }
                     }
                     return plan;
+                };
+                const auto planFor = [&planOfSort](const std::string &column, bool descending = false)
+                {
+                    return planOfSort({SortOrderInfo{column, descending}});
                 };
                 // #117: an earlier, unrelated SQLite failure on the connection does not empty a folder search.
                 const auto foldersBefore = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
@@ -7319,6 +7323,45 @@ namespace jucyaudio
                 const auto bpmDescendingPlan = planFor("bpm", true);
                 report.check(bpmDescendingPlan.find("idx_tracks_bpm") != std::string::npos && bpmDescendingPlan.find("TEMP B-TREE") == std::string::npos,
                     std::format("#143: sorting by BPM descending walks its index backwards, the last key adds no sort ('{}')", bpmDescendingPlan));
+
+                // #202: ties of a descending sort by rising track_id, except where an index walked backwards gives
+                // them by falling track_id. Every index's columns sorted descending have to be walked without a sort,
+                // or the list in addOrderByClause and the schema disagree.
+                std::string indexedDescendingPlans;
+                bool everyIndexWalked{true};
+                for (const auto &sortBy : std::vector<std::vector<SortOrderInfo>>{{SortOrderInfo{"title", true}},
+                         {SortOrderInfo{"artist_name", true}},
+                         {SortOrderInfo{"album_title", true}},
+                         {SortOrderInfo{"bpm", true}},
+                         {SortOrderInfo{"album_id", true}},
+                         {SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}}})
+                {
+                    const auto plan = planOfSort(sortBy);
+                    everyIndexWalked =
+                        everyIndexWalked && !plan.empty() && plan.find("USING INDEX") != std::string::npos && plan.find("TEMP B-TREE") == std::string::npos;
+                    indexedDescendingPlans += std::format("{}: {}| ", sortBy.front().columnName, plan);
+                }
+                const auto titleDescending = orderOf({SortOrderInfo{"title", true}}, {});
+                const auto playCountDescending = orderOf({SortOrderInfo{"play_count", true}}, {});
+                const auto lastPlayedDescending = orderOf({SortOrderInfo{"last_played", true}}, {});
+                const auto twoKeysDescending = orderOf({SortOrderInfo{"artist_name", false}, SortOrderInfo{"title", true}}, {});
+                const auto statsDescending = orderOf({SortOrderInfo{"filesize_bytes", true}, SortOrderInfo{"duration", true}}, {});
+                const auto sizeOnlyDescending = orderOf({SortOrderInfo{"filesize_bytes", true}}, {});
+                report.check(everyIndexWalked && titleDescending == "title COLLATE NOCASE DESC, Tracks.track_id DESC" &&
+                                 playCountDescending == "play_count DESC, Tracks.track_id ASC" &&
+                                 lastPlayedDescending == "last_played DESC, Tracks.track_id ASC" &&
+                                 twoKeysDescending == "artist_name COLLATE NOCASE ASC, title COLLATE NOCASE DESC, Tracks.track_id ASC" &&
+                                 statsDescending == "filesize_bytes DESC, duration DESC, Tracks.track_id DESC" &&
+                                 sizeOnlyDescending == "filesize_bytes DESC, Tracks.track_id ASC",
+                    std::format("#202: a descending sort orders its ties by falling track_id only where an index gives that order ('{}', '{}', "
+                                "'{}', '{}', '{}', '{}'; {})",
+                        titleDescending,
+                        playCountDescending,
+                        lastPlayedDescending,
+                        twoKeysDescending,
+                        statsDescending,
+                        sizeOnlyDescending,
+                        indexedDescendingPlans));
             }
 
             // --- A track query does not log its SQL at info level (#90) ---

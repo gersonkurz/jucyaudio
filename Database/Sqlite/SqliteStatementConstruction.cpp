@@ -223,13 +223,24 @@ namespace jucyaudio
                 writer.append(args.sortBy[i].descending ? " DESC" : " ASC");
             }
 
-            // A last key that no two rows share, for rows with equal sort keys. In the direction of the
-            // last column, because an index on that column ends in the rowid: walked forwards its ties
-            // come by rising track_id and walked backwards by falling, so the key is satisfied by the
-            // walk and adds no sort. A sort SQLite has to do anyway costs the same with one more key.
+            // A last key that no two rows share, for rows with equal sort keys. Descending only where the sort is
+            // exactly the columns of an index on Tracks (initialSqlStatements), all descending: an index ends in
+            // the rowid, so walked backwards its ties come by falling track_id and the key is satisfied by the
+            // walk. Everywhere else SQLite sorts, and there falling track_id made a page of a descending sort by a
+            // column where most rows are equal - play count, last played - ten times as slow: 4.3 s against
+            // 0.4 s on 1.5 million tracks (#202). Likely because the sort keeps the rows of one page while it
+            // reads the table by rising track_id, and a tie that ranks before the rows kept replaces one.
+            static const std::vector<std::vector<std::string_view>> indexKeys{
+                {"title"}, {"artist_name"}, {"album_title"}, {"bpm"}, {"album_id"}, {"filesize_bytes", "duration"}};
             if (args.sortBy.back().columnName != "track_id")
             {
-                writer.append(args.sortBy.back().descending ? ", Tracks.track_id DESC" : ", Tracks.track_id ASC");
+                const bool walkedBackwards = std::ranges::all_of(args.sortBy, &SortOrderInfo::descending) &&
+                                             std::ranges::any_of(indexKeys,
+                                                 [&](const auto &keys)
+                                                 {
+                                                     return std::ranges::equal(keys, args.sortBy, {}, {}, &SortOrderInfo::columnName);
+                                                 });
+                writer.append(walkedBackwards ? ", Tracks.track_id DESC" : ", Tracks.track_id ASC");
             }
         }
 
