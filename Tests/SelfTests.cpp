@@ -18375,6 +18375,12 @@ namespace jucyaudio
                     };
                     const auto aboveBefore = lastPlayedOnRow(lastOfFirst);
                     const auto belowBefore = lastPlayedOnRow(firstOfSecond);
+                    const auto playCountOnRow = [&](RowIndex_t row)
+                    {
+                        const auto infos = played->getTrackInfosForOperation({row}).trackInfos;
+                        return infos.empty() ? -1 : infos.front().play_count;
+                    };
+                    const auto abovePlaysBefore = playCountOnRow(lastOfFirst);
 
                     // Something other than playing changes the track's sort key after its page was read, as a
                     // background analysis can. Taking it into the held row would show it out of the held order.
@@ -18423,6 +18429,36 @@ namespace jucyaudio
                             belowAfter > belowBefore,
                             aboveRow.value_or(-1),
                             belowRow.value_or(-1)));
+
+                    // #203: the count is read with the row, updated with the play, and shown in its column.
+                    const auto &playColumns = played->getColumns();
+                    const auto playCountColumn = std::ranges::find(playColumns, std::string{"play_count"}, &DataColumn::sqlId);
+                    const auto abovePlaysAfter = playCountOnRow(lastOfFirst);
+                    const auto playCountText =
+                        playCountColumn == playColumns.end() ? std::string{"(no column)"} : played->getCellRenderInfo(lastOfFirst, playCountColumn->index).text;
+                    report.check(ready && abovePlaysBefore >= 0 && abovePlaysAfter == abovePlaysBefore + 1 && playCountText == std::to_string(abovePlaysAfter),
+                        std::format("#203: a row holds the track's play count, a play updates it, and the Play Count column shows it (before {}, after "
+                                    "{}, shown '{}')",
+                            abovePlaysBefore,
+                            abovePlaysAfter,
+                            playCountText));
+
+                    // saveTrackInfo's UPDATE writes every column from the TrackInfo; it used to write 0 for this one.
+                    // The count is read with SQL before and after, so the check does not rest on the decoder.
+                    const auto storedPlays = [&]()
+                    {
+                        SqliteStatement read{connection, std::format("SELECT play_count FROM Tracks WHERE track_id = {};", above)};
+                        return read.isValid() && read.getNextResult() ? read.getInt32(0) : -1;
+                    };
+                    const auto playsBeforeSave = storedPlays();
+                    auto aboveSaved = trackDb.getTrackById(above);
+                    const bool resaved = aboveSaved && trackDb.saveTrackInfo(*aboveSaved).isOk();
+                    const auto playsAfterSave = storedPlays();
+                    report.check(resaved && playsBeforeSave > 0 && playsAfterSave == playsBeforeSave,
+                        std::format("#203: saving a track read from the database keeps its play count (saved: {}, stored {} before, {} after)",
+                            resaved,
+                            playsBeforeSave,
+                            playsAfterSave));
 
                     const auto yearShown = yearOnRow(lastOfFirst);
                     const bool yearRestored = !yearChanged || direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", aboveYear, above));

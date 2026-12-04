@@ -749,7 +749,7 @@ namespace
         col++;
         col++; // Skip rating (unused)
         col++; // Skip liked_status (unused)
-        col++; // Skip play_count (unused)
+        info.play_count = stmt.getInt32(col++);
         info.last_played = timestampFromInt64(stmt.getInt64(col++));
         if (!stmt.isNull(col))
             info.internal_content_hash = stmt.getText(col);
@@ -804,7 +804,7 @@ namespace
         ok &= stmt.addParam(info.beat_locations_json);
         ok &= stmt.addParam(0); // rating (unused, kept in DB for compatibility)
         ok &= stmt.addParam(0); // liked_status (unused, kept in DB for compatibility)
-        ok &= stmt.addParam(0); // play_count (unused, kept in DB for compatibility)
+        ok &= stmt.addParam(info.play_count);
         ok &= stmt.addParam(timestampToInt64(info.last_played));
         ok &= stmt.addParam(info.internal_content_hash);
         ok &= stmt.addParam(std::string{}); // user_notes (unused, kept in DB for compatibility)

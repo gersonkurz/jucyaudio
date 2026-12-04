@@ -146,6 +146,8 @@ namespace jucyaudio
             // User Data
             /// @brief The timestamp of the last time the track was played.
             Timestamp_t last_played;
+            /// @brief How often the track was played (incrementTrackPlayCount).
+            int32_t play_count = 0;
 
             /// @brief An optional hash of the audio content to detect duplicates.
             std::string internal_content_hash;

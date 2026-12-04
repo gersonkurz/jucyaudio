@@ -424,7 +424,7 @@ namespace jucyaudio
             case Column::LikedStatus:
                 return ""; // Liked status feature not implemented (column kept for future use)
             case Column::PlayCount:
-                return ""; // Play count feature not implemented (column kept for future use)
+                return track->play_count > 0 ? std::to_string(track->play_count) : "";
             case Column::LastPlayed:
                 return track->last_played.time_since_epoch().count() > 0 ? timestampToString(track->last_played) : "";
             case Column::DateAdded:
@@ -677,7 +677,7 @@ namespace jucyaudio
                 refreshCache(true);
                 return true;
             }
-            // Only what playing wrote; a TrackInfo holds no play count. The rest of the row stays as it was read
+            // Only what playing wrote. The rest of the row stays as it was read
             // with the page: a field something else has changed since - a BPM analysis, say - could belong on
             // another row of the held order, and a tag read that failed here would drop tags the page has.
             for (auto *page : {&m_tracks, &m_otherPage})
@@ -685,6 +685,7 @@ namespace jucyaudio
                 if (const auto held = std::ranges::find(*page, trackId, &TrackInfo::trackId); held != page->end())
                 {
                     held->last_played = current->last_played;
+                    held->play_count = current->play_count;
                     held->status = current->status;
                 }
             }
