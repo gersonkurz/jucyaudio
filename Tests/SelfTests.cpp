@@ -73,6 +73,7 @@
 #include <UI/EnhancedPlayerComponent.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
+#include <UI/MainComponent.h>
 #include <UI/MarkerEditDialog.h>
 #include <UI/MarkerRulerComponent.h>
 #include <UI/MixEditorComponent.h>
@@ -656,6 +657,10 @@ namespace jucyaudio
             static juce::TextButton &clear(DynamicToolbarComponent &toolbar)
             {
                 return toolbar.m_filterClearButton;
+            }
+            static juce::TextButton &help(DynamicToolbarComponent &toolbar)
+            {
+                return toolbar.m_filterHelpButton;
             }
             static constexpr int minimumWidth()
             {
@@ -15760,6 +15765,32 @@ namespace jucyaudio
                             visibleWhenNarrow,
                             visibleWhenWideAgain,
                             !noneOverlaps));
+                }
+
+                // #176: at the narrowest the main window can get, the toolbar's fixed controls still sit side by side:
+                // the always-visible buttons start right of the help button. Below about 510 px they do not.
+                {
+                    using jucyaudio::ui::MainComponent;
+                    toolbar.setSize(MainComponent::minimumWindowWidth, 40);
+                    const auto helpRight = Toolbar::help(toolbar).getRight();
+                    const auto fixedLeft = Toolbar::alwaysVisibleLeft(toolbar);
+                    report.check(Toolbar::clear(toolbar).getRight() <= Toolbar::help(toolbar).getX() && helpRight <= fixedLeft,
+                        std::format("#176: at the main window's minimum width ({} px) the always-visible buttons do not overlap the filter's clear "
+                                    "and help buttons (help ends at {}, they start at {})",
+                            MainComponent::minimumWindowWidth,
+                            helpRight,
+                            fixedLeft));
+
+                    // The window gets that minimum as its resize limit. Asked of the constrainer, so that it does not
+                    // depend on the display the test happens to run on.
+                    juce::DocumentWindow limited{"selftest-176", juce::Colours::black, 0, false};
+                    limited.setResizable(true, true);
+                    MainComponent::applyMinimumWindowSize(limited);
+                    const auto *constrainer = limited.getConstrainer();
+                    const int limitWidth = constrainer != nullptr ? constrainer->getMinimumWidth() : -1;
+                    const int limitHeight = constrainer != nullptr ? constrainer->getMinimumHeight() : -1;
+                    report.check(limitWidth == MainComponent::minimumWindowWidth && limitHeight == MainComponent::minimumWindowHeight,
+                        std::format("#176: the main window's resize limit is its minimum size ({} x {})", limitWidth, limitHeight));
                 }
 
                 Toolbar::filter(toolbar).setText("bpm:>120", false);

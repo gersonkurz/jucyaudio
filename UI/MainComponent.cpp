@@ -1252,6 +1252,11 @@ namespace jucyaudio
             }
         }
 
+        void MainComponent::applyMinimumWindowSize(juce::ResizableWindow &window)
+        {
+            window.setResizeLimits(minimumWindowWidth, minimumWindowHeight, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+        }
+
         void MainComponent::paint(juce::Graphics &g)
         {
             // Optionally fill the main background if child components don't

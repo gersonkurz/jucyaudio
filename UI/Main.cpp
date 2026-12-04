@@ -137,7 +137,8 @@ namespace jucyaudio
                     // Apply theme to MainComponent after creation so all child components get the accent color
                     theThemeManager.applyCurrentTheme(lookAndFeel, m_pMainComponent);
                     setResizable(true, true);
-                    
+                    jucyaudio::ui::MainComponent::applyMinimumWindowSize(*this); // #176
+
                     // Don't center or show yet - wait for explicit show
                     // centreWithSize(getWidth(), getHeight());
                     // setVisible(true);
@@ -309,7 +310,7 @@ namespace jucyaudio
                 {
                     commandManager.registerAllCommandsForTarget(mainComp);
                 }
-                
+
                 // Where it was last time, or centred on first run. restoreWindowStateFromString
                 // returns false for a string it cannot use - an empty setting, a truncated one, a
                 // zero-sized rectangle - so a damaged config gives a centred window rather than an
