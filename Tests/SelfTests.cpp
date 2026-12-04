@@ -16511,6 +16511,125 @@ namespace jucyaudio
                 }
             }
 
+            // --- 14d. A trim past an attach point carries the point with it (#210) ---
+            //
+            // Attach points have to lie within the track's segment, from its cue start to its cue end. A cue edit used
+            // to keep them where they were, outside the trimmed track. Through the editor's handler, as a drag ends.
+            // The row starts with attachTo past the track's end, as a mix saved before this could hold it.
+            {
+                MixId trimMixId{0};
+                Duration_t trackLength{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo trimMix{};
+                    trimMix.name = "SelfTest Trim Past Attach";
+                    if (!tracks.empty())
+                    {
+                        trackLength = tracks.begin()->second.duration;
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.attachTo = trackLength + Duration_t{1000};
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(trimMix, rows))
+                        {
+                            trimMixId = trimMix.mixId;
+                        }
+                    }
+                }
+                report.check(trimMixId > 0 && trackLength > Duration_t{1000}, "#210: a mix of one track was created");
+                if (trimMixId > 0 && trackLength > Duration_t{1000})
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(trimMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(node);
+                        auto &loader = node->getMixProjectLoader();
+                        const bool hasRow = loader.getMixTracks().size() == 1 && loader.getTrackInfoForRow(0) != nullptr;
+                        report.check(hasRow, std::format("#210: the editor read the mix's one row and its track ({} rows)", loader.getMixTracks().size()));
+                        if (hasRow)
+                        {
+                            const auto end = trackLength; // a cue end of 0 is the track's own end
+                            const auto edit = [&](const std::function<void(MixTrack &)> &change)
+                            {
+                                auto edited = loader.getMixTracks().front();
+                                change(edited);
+                                ui::MixEditorTestAccess::timeline(editor).onCueAttachChanged(edited.orderInMix, edited);
+                                return loader.getMixTracks().front();
+                            };
+
+                            // An attach drop moves its own point and leaves the other, even where that one is out of
+                            // place: only a cue edit carries attach points.
+                            const auto attachDropped = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.attachFrom = Duration_t{100};
+                                });
+                            const bool otherLeft = attachDropped.attachFrom == Duration_t{100} && attachDropped.attachTo == end + Duration_t{1000};
+                            report.check(otherLeft,
+                                std::format("#210: an attach drop leaves the other attach point where it was (attachFrom {} ms, attachTo {} ms)",
+                                    attachDropped.attachFrom.count(),
+                                    attachDropped.attachTo.count()));
+
+                            // The track is rescanned as 300 ms longer while the mix is open. The trim is laid out and
+                            // played with the length the open mix has, and the attach point is kept to that.
+                            edit(
+                                [&](MixTrack &t)
+                                {
+                                    t.attachTo = end - Duration_t{200};
+                                });
+                            auto &trackDb = theTrackLibrary.getTrackDatabase();
+                            auto rescanned = trackDb.getTrackById(attachDropped.trackId);
+                            const bool lengthened = rescanned && (rescanned->duration = end + Duration_t{300}, trackDb.saveTrackInfo(*rescanned).isOk());
+                            const auto endTrimmed = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueEnd = Duration_t{-500};
+                                });
+                            if (rescanned)
+                            {
+                                rescanned->duration = end;
+                                trackDb.saveTrackInfo(*rescanned);
+                            }
+                            report.check(lengthened && endTrimmed.attachTo == end - Duration_t{500},
+                                std::format("#210: trimming the end past attachTo moves it to the end the open mix shows (rescanned: {}, attachTo {} ms, "
+                                            "expected {} ms)",
+                                    lengthened,
+                                    endTrimmed.attachTo.count(),
+                                    (end - Duration_t{500}).count()));
+
+                            const auto startTrimmed = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueStart = Duration_t{300};
+                                });
+                            report.check(startTrimmed.attachFrom == Duration_t{300} && startTrimmed.attachTo == end - Duration_t{500},
+                                std::format("#210: trimming the start past attachFrom moves it to the start (attachFrom {} ms, attachTo {} ms)",
+                                    startTrimmed.attachFrom.count(),
+                                    startTrimmed.attachTo.count()));
+
+                            // A cue start dragged past the end leaves no segment: refused, the row stays as it was.
+                            const auto inverted = edit(
+                                [&](MixTrack &t)
+                                {
+                                    t.cueStart = end;
+                                });
+                            const bool refused = inverted.cueStart == Duration_t{300} && inverted.cueEnd == Duration_t{-500};
+                            const auto storedRows = theTrackLibrary.getMixManager().getMixTracks(trimMixId);
+                            const bool storedMatches = storedRows.size() == 1 && storedRows.front().cueStart == Duration_t{300} &&
+                                                       storedRows.front().attachFrom == Duration_t{300} && storedRows.front().attachTo == end - Duration_t{500};
+                            report.check(refused && storedMatches,
+                                std::format("#210: cues that leave no segment are refused, and the stored row is the last good one (cue start {} ms, "
+                                            "stored as expected: {})",
+                                    inverted.cueStart.count(),
+                                    storedMatches));
+                        }
+                    }
+                    theTrackLibrary.getMixManager().removeMix(trimMixId);
+                }
+            }
+
             // --- 15. The process start is measurable, for the startup log lines (#73) ---
             {
                 const auto first = millisecondsSinceProcessStart();

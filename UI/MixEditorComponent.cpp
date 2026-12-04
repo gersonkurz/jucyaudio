@@ -895,6 +895,21 @@ namespace jucyaudio
                     const auto attachChanged = track.attachFrom != updatedTrack.attachFrom ||
                                               track.attachTo != updatedTrack.attachTo;
 
+                    // The track's length as the open mix knows it: the views laid out and the cue was dropped with
+                    // it, and playback uses it. A rescan can have stored another since.
+                    const auto *loadedInfo = m_node->getMixProjectLoader().getTrackInfoForId(track.trackId);
+                    const auto cueChanged = cueStartChanged || cueEndChanged;
+
+                    // A cue edit has to leave some of the track: an empty or inverted segment has no waveform to show
+                    // and no place for its attach points (MixInfo.h). Refused, the row stays as it was (#210).
+                    if (cueChanged && loadedInfo != nullptr && updatedTrack.cueStart >= updatedTrack.getCueEndActual(loadedInfo->duration))
+                    {
+                        spdlog::warn("[EDIT-CALLBACK] Refusing cues that leave no segment: CueStart={}ms, end at {}ms",
+                            updatedTrack.cueStart.count(),
+                            updatedTrack.getCueEndActual(loadedInfo->duration).count());
+                        return;
+                    }
+
                     spdlog::info("[EDIT-CALLBACK] attachChanged={}, linkEnvelopePointsToAttachPoints={}",
                                attachChanged, config::theSettings.mixEditingSettings.linkEnvelopePointsToAttachPoints.get());
 
@@ -928,6 +943,17 @@ namespace jucyaudio
                     track.cueEnd = updatedTrack.cueEnd;
                     track.attachFrom = updatedTrack.attachFrom;
                     track.attachTo = updatedTrack.attachTo;
+
+                    // A trim past an attach point carries the point to the new bound. The points have to lie within
+                    // the segment (MixInfo.h); outside it, a point's marker cannot be grabbed while the point still
+                    // places the track (#210). Only for a cue edit, which reloads the mix if it is the one loaded; an
+                    // attach drop clamps its own point and leaves the other alone.
+                    if (cueChanged && loadedInfo != nullptr)
+                    {
+                        const auto segmentEnd = track.getCueEndActual(loadedInfo->duration);
+                        track.attachFrom = std::clamp(track.attachFrom, track.cueStart, segmentEnd);
+                        track.attachTo = std::clamp(track.attachTo, track.cueStart, segmentEnd);
+                    }
 
                     spdlog::info("[EDIT-CALLBACK]   After update: CueStart={}ms, CueEnd={}ms, AttachFrom={}ms, AttachTo={}ms",
                                 track.cueStart.count(), track.cueEnd.count(),
