@@ -120,44 +120,47 @@ namespace jucyaudio
             }
         }
 
-        void VUMeterComponent::setLevel(float newLevel)
+        void VUMeterComponent::update(float newLevel)
         {
-            // Validate the input to prevent crashes from NaN or infinite values
-            if (!std::isfinite(newLevel))
+            // The first tick counts as one step. A long gap - a modal loop, a machine that slept - counts as at most
+            // a quarter second, so the meter does not drop from full to nothing in one frame.
+            const auto now = juce::Time::getMillisecondCounterHiRes();
+            const auto elapsedSeconds = m_lastDecayMs > 0.0 ? std::clamp((now - m_lastDecayMs) / 1000.0, 0.0, 0.25) : kDecayStepSeconds;
+            m_lastDecayMs = now;
+            update(newLevel, elapsedSeconds);
+        }
+
+        void VUMeterComponent::update(float newLevel, double elapsedSeconds)
+        {
+            updateDecay(elapsedSeconds);
+
+            // The bar rises to a louder reading at once and falls from a quieter one by time. A NaN or infinite
+            // reading counts as silence.
+            const float reading = std::isfinite(newLevel) ? std::clamp(newLevel, 0.0f, 1.0f) : 0.0f;
+            if (reading > m_level)
             {
-                newLevel = 0.0f;
+                m_level = reading;
+                repaint();
             }
 
-            // Clamp the level to valid range [0.0, 1.0]
-            const float clampedLevel = std::clamp(newLevel, 0.0f, 1.0f);
-            const bool levelChanged = std::abs(clampedLevel - m_level) > kLevelEpsilon;
-            if (levelChanged)
+            // The peak is armed by the reading alone, never by the falling bar: the marker shows a level the input
+            // reached, and silence does not start a hold.
+            if (reading > m_peak)
             {
-                m_level = clampedLevel;
-            }
-
-            bool peakChanged = false;
-            if (m_level > m_peak)
-            {
-                m_peak = m_level;
-                m_peakHoldTime = 2.0f; // Hold peak for 2 seconds
-                peakChanged = true;
-            }
-
-            if (levelChanged || peakChanged)
-            {
+                m_peak = reading;
+                m_peakHoldTime = kPeakHoldSeconds;
                 repaint();
             }
         }
 
-        void VUMeterComponent::updateDecay()
+        void VUMeterComponent::updateDecay(double elapsedSeconds)
         {
             bool needsRepaint = false;
             
             // Decay the main level
             if (m_level > 0)
             {
-                m_level *= 0.7f; // Decay factor
+                m_level *= static_cast<float>(std::pow(kDecayPerStep, elapsedSeconds / kDecayStepSeconds));
                 if (m_level < 0.001f)
                 {
                     m_level = 0.0f;
@@ -168,10 +171,12 @@ namespace jucyaudio
             // Decay the peak hold time
             if (m_peakHoldTime > 0.0f)
             {
-                m_peakHoldTime -= 0.05f; // Assuming 20Hz update rate
+                m_peakHoldTime -= static_cast<float>(elapsedSeconds);
                 if (m_peakHoldTime <= 0.0f)
                 {
-                    m_peak = m_level; // Reset peak to current level
+                    // Cleared, so that the next reading above silence starts the next hold, even one lower than the
+                    // old peak.
+                    m_peak = 0.0f;
                     m_peakHoldTime = 0.0f;
                 }
                 needsRepaint = true;

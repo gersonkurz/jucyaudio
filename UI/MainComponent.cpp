@@ -711,8 +711,6 @@ namespace jucyaudio
                 [this]()
                 {
                     m_statusPanel.updateVUMeters();
-                    m_statusPanel.getVUMeterLeft().updateDecay();
-                    m_statusPanel.getVUMeterRight().updateDecay();
                 });
 
             // Register EnhancedPlayer updates at 20Hz (was 50ms timer)

@@ -47,8 +47,8 @@ namespace jucyaudio
 
         void MainPlaybackAndStatusComponent::updateVUMeters()
         {
-            m_vuMeterLeft.setLevel(m_ownerMainComponent.m_playbackController.getPeakLeft());
-            m_vuMeterRight.setLevel(m_ownerMainComponent.m_playbackController.getPeakRight());
+            m_vuMeterLeft.update(m_ownerMainComponent.m_playbackController.getPeakLeft());
+            m_vuMeterRight.update(m_ownerMainComponent.m_playbackController.getPeakRight());
         }
 
     } // namespace ui

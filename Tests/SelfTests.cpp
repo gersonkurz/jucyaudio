@@ -79,6 +79,7 @@
 #include <UI/SingletonDialog.h>
 #include <UI/TaskDialog.h>
 #include <UI/TimelineComponent.h>
+#include <UI/VUMeterComponent.h>
 #include <UI/ViewTotals.h>
 #include <UI/Visualizer/ProjectMComponent.h>
 #include <Utils/AssortedUtils.h>
@@ -600,6 +601,23 @@ namespace jucyaudio
             static void finishAppendToMix(CreateMixDialogComponent &dialog, const database::MixInfo &targetMix)
             {
                 dialog.finishAppendToMix(targetMix);
+            }
+        };
+
+        /// @brief A VU meter's level and peak, for the #145 checks.
+        struct VUMeterTestAccess
+        {
+            static float level(const VUMeterComponent &meter)
+            {
+                return meter.m_level;
+            }
+            static float peak(const VUMeterComponent &meter)
+            {
+                return meter.m_peak;
+            }
+            static float peakHoldTime(const VUMeterComponent &meter)
+            {
+                return meter.m_peakHoldTime;
             }
         };
 
@@ -15422,6 +15440,89 @@ namespace jucyaudio
                     std::format("#60: and the Config logger stays at warn ({})", spdlog::level::to_string_view(configLevel).data()));
                 report.check(spdlog::default_logger()->level() == levelBefore,
                     std::format("#60: (the level is back to {} for the rest of the run)", spdlog::level::to_string_view(levelBefore).data()));
+            }
+
+            // --- 11b. A VU meter falls by time, not by the number of timer calls (#145) ---
+            {
+                using Meter = ui::VUMeterTestAccess;
+                // Through update(), as the timer drives it: a reading of 1.0, then silence for half a second, in steps of
+                // 50 ms and in steps of a 30th. The bar falls the same either way.
+                const auto levelAfter = [](double step, int steps)
+                {
+                    ui::VUMeterComponent meter;
+                    meter.update(1.0f, step);
+                    for (int i = 0; i < steps; ++i)
+                    {
+                        meter.update(0.0f, step);
+                    }
+                    return Meter::level(meter);
+                };
+                const auto atTwenty = levelAfter(1.0 / 20.0, 10);
+                const auto atThirty = levelAfter(1.0 / 30.0, 15);
+                const auto expected = std::pow(0.7f, 10.0f);
+                // The peak is held for two seconds of ticks at 30 Hz, the rate the multiplexer runs the meters at.
+                ui::VUMeterComponent held;
+                held.update(1.0f, 1.0 / 30.0);
+                for (int i = 0; i < 57; ++i)
+                {
+                    held.update(0.0f, 1.0 / 30.0);
+                }
+                const auto peakAt1900ms = Meter::peak(held);
+                for (int i = 0; i < 6; ++i)
+                {
+                    held.update(0.0f, 1.0 / 30.0);
+                }
+                const auto peakAt2100ms = Meter::peak(held);
+                report.check(std::abs(atTwenty - expected) < 1e-4f && std::abs(atThirty - expected) < 1e-4f && peakAt1900ms == 1.0f && peakAt2100ms < 1.0f,
+                    std::format("#145: a VU meter falls by elapsed time and holds its peak two seconds whatever the call rate (level after 0.5 s: {:.4f} "
+                                "at 20 Hz, {:.4f} at 30 Hz, expected {:.4f}; peak at 1.9 s {:.3f}, at 2.1 s {:.3f})",
+                        atTwenty,
+                        atThirty,
+                        expected,
+                        peakAt1900ms,
+                        peakAt2100ms));
+
+                // A tick after a gap: the reading taken on it is shown as read, and a peak first seen on it is held two
+                // seconds from then. The gap belongs to what was shown before.
+                ui::VUMeterComponent late;
+                late.update(0.2f, 1.0 / 30.0);
+                late.update(1.0f, 0.25);
+                const auto freshLevel = Meter::level(late);
+                for (int i = 0; i < 57; ++i)
+                {
+                    late.update(0.0f, 1.0 / 30.0);
+                }
+                const auto latePeakAt1900ms = Meter::peak(late);
+                report.check(freshLevel == 1.0f && latePeakAt1900ms == 1.0f,
+                    std::format("#145: after a late tick the new reading is shown as read and its peak is held the full two seconds (shown {:.3f}, "
+                                "peak 1.9 s later {:.3f})",
+                        freshLevel,
+                        latePeakAt1900ms));
+
+                // A steady 1.0 until its hold runs out, then two seconds of a steady 0.6, or of silence. The lower
+                // reading starts a new hold at its own level, not at the falling bar's; silence starts none.
+                const auto afterExpiry = [](float reading)
+                {
+                    ui::VUMeterComponent meter;
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        meter.update(1.0f, 1.0 / 30.0);
+                    }
+                    for (int i = 0; i < 60; ++i)
+                    {
+                        meter.update(reading, 1.0 / 30.0);
+                    }
+                    return std::pair{Meter::peak(meter), Meter::peakHoldTime(meter)};
+                };
+                const auto [lowerPeak, lowerHold] = afterExpiry(0.6f);
+                const auto [silentPeak, silentHold] = afterExpiry(0.0f);
+                report.check(lowerPeak == 0.6f && lowerHold > 0.0f && silentPeak == 0.0f && silentHold == 0.0f,
+                    std::format("#145: after a peak's hold runs out, a lower steady reading starts a new hold at its own level and silence starts "
+                                "none (0.6: peak {:.3f}, hold {:.3f} s; silence: peak {:.3f}, hold {:.3f} s)",
+                        lowerPeak,
+                        lowerHold,
+                        silentPeak,
+                        silentHold));
             }
 
             // --- 12. The filter box takes the toolbar's free width, and clears with one click (#71) ---
