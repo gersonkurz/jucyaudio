@@ -13,8 +13,8 @@
 **The first 2.x release is feature-complete.** All remaining MUST HAVE *features* are DONE. The full
 Dedupe System was descoped (2026-06-07) — only the existing working-set metadata dedup ships. The
 **MSI installer** (via the `msis` tool) shipped on 2026-06-27. What remains is the release gates — a
-bug tail, a macOS build and self-test, and manual GUI QA; see the
-[GitHub issues](https://github.com/gersonkurz/jucyaudio/issues) and `docs/release-plan-2.2.md`.
+bug tail, a green CI run (Windows x64 and macOS arm64) on the commit to be tagged, and manual GUI
+QA; see the [GitHub issues](https://github.com/gersonkurz/jucyaudio/issues) and `docs/release-plan-2.2.md`.
 
 > **The Target column below is planning milestones, not the shipping version.** It was written when
 > the first release was going to be 2.0, and the build version has since moved to 2.2.0 without those
