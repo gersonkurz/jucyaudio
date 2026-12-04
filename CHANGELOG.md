@@ -64,6 +64,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Updated JUCE from 9.0.0 to 9.0.2
 - On Windows, path and name comparisons that ignore case and Unicode form answer plain-ASCII text directly instead of asking the operating system, about six times faster for such names, which most paths are; scans and folder sorting call this for every entry. Dates in the track list are formatted without building a stream per cell (#89)
 - Windows release builds link with `/OPT:REF /OPT:ICF`, which `/DEBUG` had switched off; the x64 executable shrinks from 27.9 MB to 14.2 MB. SQLite is compiled with `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_USE_ALLOCA`, so its allocations no longer take a global mutex for statistics nothing reads (#99)
+- Windows 10 version 1803 or later is required. JucyAudio reads the file names stored in the library as UTF-8, which the Windows C runtime supports from 1803; on an older system it now says so and does not start, instead of reading non-ASCII folder names in the ANSI code page (#192)
 
 ### Removed
 - The always-on background service and its BPM analysis task. No task had been registered with it since `02e67c1`, so it only woke every five seconds to find nothing to do; BPM analysis runs when started from the menu, as before (#91)

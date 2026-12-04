@@ -390,6 +390,19 @@ namespace jucyaudio
 #endif
     }
 
+    std::optional<std::string> setGlobalLocale(const std::string &name)
+    {
+        try
+        {
+            std::locale::global(std::locale{name});
+            return std::nullopt;
+        }
+        catch (const std::runtime_error &e)
+        {
+            return std::string{e.what()};
+        }
+    }
+
     std::filesystem::path getConfigRoot()
     {
         // Check for JUCYAUDIO_CONFIG environment variable override

@@ -318,6 +318,10 @@ namespace jucyaudio
      */
     std::filesystem::path getConfigRoot();
 
+    /// @brief Makes the named locale the global C++ locale, and with it the C locale.
+    /// @return The runtime's error when the locale is not available; the global locale is then unchanged.
+    std::optional<std::string> setGlobalLocale(const std::string &name);
+
     /**
      * @brief Gets the default configuration root path string (unexpanded) for the current platform.
      *

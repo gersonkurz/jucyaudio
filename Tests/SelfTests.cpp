@@ -8121,6 +8121,38 @@ namespace jucyaudio
                                 offlineWithUnreadableRoot,
                                 conversionThrows));
 
+                        // Windows 10 1803 is the minimum, because its C runtime is the first with UTF-8 locales, and
+                        // startup refuses to go on when setting one fails (#192). A locale the runtime does not have is
+                        // reported and leaves the global locale as it was; the one startup sets is there. Setting it
+                        // again changes nothing for the rest of the run: startup set the same one.
+                        // What the locale is for: on Windows a narrow string becomes a path in the C locale's code
+                        // page, and with the locale startup set that is UTF-8. Checked before anything here changes it.
+                        const std::string utf8Name{"Bj\xC3\xB6rk"};
+                        const auto convertedName = std::filesystem::path{utf8Name};
+#ifdef _WIN32
+                        const bool pathReadAsUtf8 = convertedName.wstring() == std::wstring{L"Bj\u00F6rk"};
+                        constexpr bool utf8LocaleRequired = true;
+#else
+                        const bool pathReadAsUtf8 = convertedName.string() == utf8Name;
+                        constexpr bool utf8LocaleRequired = false;
+#endif
+                        const auto localeBefore = std::locale{}.name();
+                        const auto missingLocale = setGlobalLocale("xx_NOLOCALE.192");
+                        const auto localeAfterMissing = std::locale{}.name();
+                        const auto utf8Locale = setGlobalLocale("en_US.UTF-8");
+                        const auto localeAfterUtf8 = std::locale{}.name();
+                        report.check(pathReadAsUtf8,
+                            std::format("#192: a stored UTF-8 name becomes the path it names, in the locale startup set (locale '{}')", localeBefore));
+                        report.check(missingLocale.has_value() && localeAfterMissing == localeBefore &&
+                                         (!utf8LocaleRequired || (!utf8Locale && localeAfterUtf8.find("UTF-8") != std::string::npos)),
+                            std::format("#192: a locale the runtime lacks is reported and changes nothing, and the UTF-8 locale startup needs is set "
+                                        "(missing: '{}', locale before '{}', after '{}'; UTF-8: {}, locale after '{}')",
+                                missingLocale.value_or("no error"),
+                                localeBefore,
+                                localeAfterMissing,
+                                utf8Locale.value_or("set"),
+                                localeAfterUtf8));
+
                         // Two folders of a damaged database that name each other as parent, below no root. The
                         // walk has to end.
                         const auto loopOuter = folderFor(base185 / "Loop");

@@ -185,13 +185,41 @@ namespace jucyaudio
             {
                 initializeConfigRoot();
                 setupLogging();
+
+                const auto arguments = juce::StringArray::fromTokens(commandLine, true);
+                if (!setUtf8Locale())
+                {
+                    // Before anything reads the library. quit() needs a running message loop, so it is called from
+                    // the message box's callback, or for a headless run, which shows nothing, from a posted call.
+                    setApplicationReturnValue(1);
+                    if (arguments.contains(kSelfTestScanFlag) || arguments.contains(kBackfillFlag) || arguments.contains(kBackfillPartialFlag) ||
+                        arguments.contains(kDurationRepairFlag))
+                    {
+                        juce::MessageManager::callAsync(
+                            []()
+                            {
+                                quit();
+                            });
+                    }
+                    else
+                    {
+                        const juce::String message{"JucyAudio needs Windows 10 version 1803 or later.\n\nThis system cannot provide the "
+                                                   "UTF-8 locale that the file names in the library are read in."};
+                        juce::NativeMessageBox::showAsync(
+                            juce::MessageBoxOptions::makeOptionsOk(juce::MessageBoxIconType::WarningIcon, getApplicationName(), message),
+                            [](int)
+                            {
+                                quit();
+                            });
+                    }
+                    return;
+                }
                 generateSampleConfigIfNeeded();
 
                 // Headless self test: no splash, no main window, no plugin scan. Deferred to the timer
                 // like the normal startup path, because quit() needs a message loop that is running.
                 // Matched as a whole argument: this mode writes to the database and moves files about,
                 // so it must not switch on because some other argument happens to contain the text.
-                const auto arguments = juce::StringArray::fromTokens(commandLine, true);
                 if (arguments.contains(kSelfTestScanFlag))
                 {
                     spdlog::info("Command line requested {}; starting headless.", kSelfTestScanFlag);
@@ -714,6 +742,31 @@ namespace jucyaudio
                 spdlog::info("Sample configuration file created successfully");
             }
 
+            /// @brief Sets the UTF-8 locale that stored paths are read in.
+            /// @return false when the app cannot run on this system.
+            ///
+            /// The library stores paths as UTF-8, and on Windows a std::string becomes a std::filesystem::path in the
+            /// C locale's code page, which is UTF-8 only once this succeeds. The C runtime has UTF-8 locales from
+            /// Windows 10 1803, the minimum supported version; on an older system the stored paths would be read in
+            /// the ANSI code page, and a library written on one side of that line would not match itself on the other
+            /// (#192). On macOS a path is its bytes, so a failure there is logged and the app goes on, as before.
+            bool setUtf8Locale()
+            {
+                if (const auto error = setGlobalLocale("en_US.UTF-8"))
+                {
+                    spdlog::error("Locale error: {}", *error);
+#if JUCE_WINDOWS
+                    spdlog::error("The UTF-8 locale is not available: JucyAudio needs Windows 10 version 1803 or later.");
+                    return false;
+#else
+                    return true;
+#endif
+                }
+                spdlog::info("Locale set to: {}", std::locale{}.name());
+                spdlog::info("info: {:L}", 1234567); // Test formatting with thousands separators
+                return true;
+            }
+
             void setupLogging()
             {
                 // --- Setup Logging ---
@@ -772,18 +825,6 @@ namespace jucyaudio
                     if (const auto sinceStart = millisecondsSinceProcessStart())
                     {
                         spdlog::info("[Startup] Logging began {} ms after the process started.", *sinceStart);
-                    }
-
-                    try
-                    {
-                        std::locale loc("en_US.UTF-8");
-                        std::locale::global(loc);
-                        spdlog::info("Locale set to: {}", loc.name());
-                        spdlog::info("info: {:L}", 1234567); // Test formatting with thousands separators
-                    }
-                    catch (const std::runtime_error &e)
-                    {
-                        spdlog::error("Locale error: {}", e.what());
                     }
                 }
                 catch (const spdlog::spdlog_ex &ex)
