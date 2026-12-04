@@ -44,6 +44,12 @@ namespace jucyaudio
             bool getNumberOfRows(int64_t &outCount) const override;
             bool getAggregateStats(AggregateStats &outStats) const override;
             void refreshCache(bool flushCache) const override;
+            /// A mix is loaded whole and is small; it is read again, as before.
+            bool refreshAfterTrackPlayed([[maybe_unused]] TrackId trackId) const override
+            {
+                refreshCache(true);
+                return true;
+            }
 
             /// @brief Whether the last refreshCache actually got the mix out of the database.
             ///

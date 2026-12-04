@@ -337,14 +337,10 @@ namespace jucyaudio
             // Track change callback for playlist mode - update UI when track changes
             m_playbackController.onCurrentTrackChanged = [this](TrackId trackId, [[maybe_unused]] size_t index)
             {
-                // The controller has just written the track's last_played. Read the view's rows again before the
-                // highlight looks the track up, as playing a single row does; the node holds two pages and
-                // scrolling between them reads neither again (#127).
-                if (m_currentNode)
-                {
-                    m_currentNode->refreshCache(true);
-                    m_dataViewComponent.refreshView();
-                }
+                // The controller has just written the track's last_played. Bring the view's rows up to date
+                // before the highlight looks the track up, as playing a single row does; the node holds two
+                // pages and scrolling between them reads neither again (#127).
+                refreshViewAfterTrackPlayed(trackId);
 
                 // Update track highlight in DataView
                 m_dataViewComponent.setPlayingTrackId(trackId);
@@ -2327,6 +2323,24 @@ namespace jucyaudio
                 });
         }
 
+        void MainComponent::refreshViewAfterTrackPlayed(TrackId trackId)
+        {
+            if (!m_currentNode)
+            {
+                return;
+            }
+            // A node that only replaced the track's row has the same rows in the same order, and the same
+            // totals: the view paints again and reads nothing (#144).
+            if (m_currentNode->refreshAfterTrackPlayed(trackId))
+            {
+                m_dataViewComponent.refreshView();
+            }
+            else
+            {
+                m_dataViewComponent.repaint();
+            }
+        }
+
         // --- Action Execution Method Stubs ---
         void MainComponent::playDataRow(RowIndex_t rowIndex)
         {
@@ -2391,11 +2405,7 @@ namespace jucyaudio
                     theTrackLibrary.getTrackDatabase().incrementTrackPlayCount(track.trackId);
 
                     // Refresh the data view so play count / last_played are visible immediately
-                    if (m_currentNode)
-                    {
-                        m_currentNode->refreshCache(true);
-                        m_dataViewComponent.refreshView();
-                    }
+                    refreshViewAfterTrackPlayed(track.trackId);
 
                     // Load waveform when playback starts successfully
                     m_enhancedPlayer.loadFile(audioFile, std::format("{} / {} / {}", track.artist_name, track.album_title, track.title), track.trackId);

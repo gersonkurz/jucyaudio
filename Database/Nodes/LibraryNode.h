@@ -66,6 +66,13 @@ namespace jucyaudio
             /// Protected, not private like the other overrides: VirtualFolderNode adds to a flush and calls this.
             void refreshCache(bool flushCache = false) const override;
 
+        public:
+            /// Reads the one track again and copies what playing wrote into its row on the held pages, unless
+            /// the view is sorted or filtered by what playing changes. Reading the page again is one statement
+            /// over the whole view when the sort column has no index: 0.35 s by duration and 4.8 s by date
+            /// added on 1.5 million tracks (#144).
+            bool refreshAfterTrackPlayed(TrackId trackId) const override;
+
         private:
 
             // INavigationNode interface

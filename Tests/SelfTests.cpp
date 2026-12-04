@@ -17915,6 +17915,14 @@ namespace jucyaudio
                         const auto before = displayed(wsId);
                         const TrackId moved = before.size() > 3 ? before[3] : -1;
                         const bool lastPageHeld = moved > 0 && asNode->getTrackIdForRow(before.size() - 1) == before.back();
+                        // Only the last page held. The first page, which the earlier lookups left as the other page,
+                        // has the track at its old row, and a held page is taken as it is (#144): the node would answer
+                        // with the row it still shows the track on. What is checked here is the lookup of a track
+                        // that no held page has.
+                        if (lastPageHeld)
+                        {
+                            asNode->refreshCache(true);
+                        }
                         const bool reordered =
                             lastPageHeld && direct.execute(std::format("UPDATE WorkingSetTracks SET position = (SELECT MAX(position) + 1 FROM "
                                                                        "WorkingSetTracks WHERE ws_id = {0}) WHERE ws_id = {0} AND track_id = {1};",
@@ -18305,6 +18313,164 @@ namespace jucyaudio
                     report.check(changed && nowFirst == moved && restored,
                         std::format(
                             "#127: refreshCache(true) drops the other page as well (row 0 shows track {}, the track moved there is {})", nowFirst, moved));
+                }
+
+                // #144: playing a track read the view's page again, one statement over the whole view when the
+                // sort column has no index. The node now reads the one track and puts it where it is on the pages
+                // it holds, unless the view is sorted by what playing changes.
+                {
+                    INavigationNode *played = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    EnsureNodeIsReleased releasePlayed{played};
+                    const bool ready = shown && played->prepareToShowData() && played->setSortOrder(byYear);
+                    const auto above = ready ? played->getTrackIdForRow(lastOfFirst) : -1;
+                    const auto below = ready ? played->getTrackIdForRow(firstOfSecond) : -1;
+                    const auto lastPlayedOnRow = [&](RowIndex_t row)
+                    {
+                        // The public way to a row's track, which the UI uses to play it.
+                        const auto infos = played->getTrackInfosForOperation({row}).trackInfos;
+                        return infos.empty() ? Timestamp_t{} : infos.front().last_played;
+                    };
+                    const auto aboveBefore = lastPlayedOnRow(lastOfFirst);
+                    const auto belowBefore = lastPlayedOnRow(firstOfSecond);
+
+                    // Something other than playing changes the track's sort key after its page was read, as a
+                    // background analysis can. Taking it into the held row would show it out of the held order.
+                    const auto yearOnRow = [&](RowIndex_t row)
+                    {
+                        const auto infos = played->getTrackInfosForOperation({row}).trackInfos;
+                        return infos.empty() ? -1 : infos.front().year;
+                    };
+                    const auto aboveYear = yearOnRow(lastOfFirst);
+                    const bool yearChanged =
+                        ready && aboveYear >= 0 && direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", aboveYear + 500, above));
+
+                    bool reread{true};
+                    int statements{0};
+                    for (const auto trackId : {above, below})
+                    {
+                        const bool counted = ready && trackDb.incrementTrackPlayCount(trackId).isOk();
+                        statements += SqliteDatabaseTestAccess::statementsRunBy(connection,
+                            [&]()
+                            {
+                                reread = played->refreshAfterTrackPlayed(trackId) || !counted;
+                            });
+                    }
+                    Timestamp_t aboveAfter{};
+                    Timestamp_t belowAfter{};
+                    std::optional<RowIndex_t> aboveRow;
+                    std::optional<RowIndex_t> belowRow;
+                    // What the UI does next: show the rows, and find the playing track's row to highlight it.
+                    const auto statementsToShow = SqliteDatabaseTestAccess::statementsRunBy(connection,
+                        [&]()
+                        {
+                            aboveAfter = lastPlayedOnRow(lastOfFirst);
+                            belowAfter = lastPlayedOnRow(firstOfSecond);
+                            aboveRow = played->getRowForTrackId(above);
+                            belowRow = played->getRowForTrackId(below);
+                        });
+                    report.check(ready && !reread && aboveAfter > aboveBefore && belowAfter > belowBefore && statements == 4 && statementsToShow == 0 &&
+                                     aboveRow == lastOfFirst && belowRow == firstOfSecond,
+                        std::format("#144: after a track is played, a view not sorted by play shows its new last-played time on both held pages, and finds "
+                                    "both tracks' rows, without reading a page (read again: {}, {} statement(s) for two tracks, {} to show them and find "
+                                    "their rows, newer: {} and {}, rows {} and {})",
+                            reread,
+                            statements,
+                            statementsToShow,
+                            aboveAfter > aboveBefore,
+                            belowAfter > belowBefore,
+                            aboveRow.value_or(-1),
+                            belowRow.value_or(-1)));
+
+                    const auto yearShown = yearOnRow(lastOfFirst);
+                    const bool yearRestored = !yearChanged || direct.execute(std::format("UPDATE Tracks SET year = {} WHERE track_id = {};", aboveYear, above));
+                    report.check(yearChanged && yearRestored && yearShown == aboveYear,
+                        std::format("#144: of the played track's row only what playing wrote is taken; a sort key changed meanwhile is not (year "
+                                    "on the page {}, in the database {}, shown {})",
+                            aboveYear,
+                            aboveYear + 500,
+                            yearShown));
+
+                    // Sorted by last played, newest first: the track played now moves to row 0, so the page is read again.
+                    const bool sortedByPlay = ready && played->setSortOrder({SortOrderInfo{"last_played", true}});
+                    const auto firstBefore = sortedByPlay ? played->getTrackIdForRow(0) : -1;
+                    const auto movingId = expected[2] != firstBefore ? expected[2] : expected[0];
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1100}); // last_played is kept in whole seconds
+                    const bool countedMoving = sortedByPlay && trackDb.incrementTrackPlayCount(movingId).isOk();
+                    const bool rereadWhenSorted = countedMoving && played->refreshAfterTrackPlayed(movingId);
+                    const auto firstAfter = sortedByPlay ? played->getTrackIdForRow(0) : -1;
+                    report.check(rereadWhenSorted && firstAfter == movingId,
+                        std::format("#144: a view sorted by last played is read again, and the track played now is its first row (read again: {}, row "
+                                    "0 was track {}, is {}, played {})",
+                            rereadWhenSorted,
+                            firstBefore,
+                            firstAfter,
+                            movingId));
+
+                    // Filtered by play count: a track played once more no longer matches, and leaves the view.
+                    INavigationNode *filtered = new LibraryNode{nullptr, "", "Library", "Libraries"};
+                    EnsureNodeIsReleased releaseFiltered{filtered};
+                    const auto playsBefore = [&]() -> int
+                    {
+                        SqliteStatement read{connection, std::format("SELECT play_count FROM Tracks WHERE track_id = {};", expected[1])};
+                        return read.isValid() && read.getNextResult() ? read.getInt32(0) : -1;
+                    }();
+                    const bool filterReady = shown && playsBefore >= 0 && filtered->prepareToShowData() && filtered->setSortOrder(byYear) &&
+                                             filtered->setSearchTerms({std::format("play_count:<{}", playsBefore + 1)});
+                    const bool listedBefore = filterReady && filtered->getRowForTrackId(expected[1]).has_value();
+                    const bool countedFiltered = listedBefore && trackDb.incrementTrackPlayCount(expected[1]).isOk();
+                    const bool rereadWhenFiltered = countedFiltered && filtered->refreshAfterTrackPlayed(expected[1]);
+                    // The held page is looked at first, so a page that kept the track would still name a row for it.
+                    const bool shownAfterPlay = !rereadWhenFiltered || filtered->getRowForTrackId(expected[1]).has_value();
+                    report.check(listedBefore && rereadWhenFiltered && !shownAfterPlay,
+                        std::format("#144: a view filtered by play count is read again, and a track that no longer matches is not on its pages (listed "
+                                    "before: {}, read again: {}, still shown: {}, track {})",
+                            listedBefore,
+                            rereadWhenFiltered,
+                            shownAfterPlay,
+                            expected[1]));
+
+                    // A working set sorted by last played is in its stored positions, which playing does not change:
+                    // the row is updated where it is, nothing is read again, and the set keeps its order.
+                    const std::vector<TrackId> members{allIds.begin(), allIds.begin() + 40};
+                    const auto wsId = createSet("WsOrder 144", members);
+                    const auto sets = wsManager.getWorkingSets(TrackQueryArgs{});
+                    const auto wsInfo = std::ranges::find_if(sets,
+                        [wsId](const WorkingSetInfo &ws)
+                        {
+                            return ws.id == wsId;
+                        });
+                    INavigationNode *wsNode = wsInfo != sets.end() ? new WorkingSetNode{nullptr, *wsInfo} : nullptr;
+                    EnsureNodeIsReleased releaseWsNode{wsNode};
+                    const bool wsReady = wsNode != nullptr && wsNode->prepareToShowData() && wsNode->setSortOrder({SortOrderInfo{"last_played", true}});
+                    const auto wsRows = [&]()
+                    {
+                        std::vector<TrackId> ids;
+                        for (RowIndex_t row = 0; wsReady && row < members.size(); ++row)
+                        {
+                            ids.push_back(wsNode->getTrackIdForRow(row));
+                        }
+                        return ids;
+                    };
+                    const auto wsOrderBefore = wsRows();
+                    const auto wsPositionsBefore = wsReady ? positions(wsId) : decltype(positions(wsId)){};
+                    const RowIndex_t wsLast{members.size() - 1};
+                    const auto wsTrack = wsReady ? wsNode->getTrackIdForRow(wsLast) : -1;
+                    const auto wsLastPlayed = [&]()
+                    {
+                        const auto infos = wsReady ? wsNode->getTrackInfosForOperation({wsLast}).trackInfos : std::vector<TrackInfo>{};
+                        return infos.empty() ? Timestamp_t{} : infos.front().last_played;
+                    };
+                    const auto wsPlayedBefore = wsLastPlayed();
+                    const bool wsCounted = wsReady && trackDb.incrementTrackPlayCount(wsTrack).isOk();
+                    const bool wsReread = !wsCounted || wsNode->refreshAfterTrackPlayed(wsTrack);
+                    const auto wsPlayedAfter = wsLastPlayed();
+                    report.check(wsReady && !wsReread && wsPlayedAfter > wsPlayedBefore && wsRows() == wsOrderBefore && positions(wsId) == wsPositionsBefore,
+                        std::format("#144: a working set sorted by last played keeps its rows after a play and shows the new time where the track is "
+                                    "(read again: {}, newer: {}, same order: {}, same positions: {})",
+                            wsReread,
+                            wsPlayedAfter > wsPlayedBefore,
+                            wsRows() == wsOrderBefore,
+                            positions(wsId) == wsPositionsBefore));
                 }
             }
 

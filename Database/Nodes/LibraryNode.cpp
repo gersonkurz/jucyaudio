@@ -561,6 +561,16 @@ namespace jucyaudio
                 {
                     return static_cast<RowIndex_t>(m_queryArgs.offset) + static_cast<RowIndex_t>(onPage - m_tracks.begin());
                 }
+                // The other held page too. A playlist that moves on to a track there would otherwise rank the track
+                // with a statement over the whole view and read a page it already holds (#144).
+                if (m_otherPageOffset)
+                {
+                    const auto onOtherPage = std::ranges::find(m_otherPage, trackId, &TrackInfo::trackId);
+                    if (onOtherPage != m_otherPage.end())
+                    {
+                        return *m_otherPageOffset + static_cast<RowIndex_t>(onOtherPage - m_otherPage.begin());
+                    }
+                }
             }
 
             // One statement for the ids of the whole view, in its order. Walking the rows instead loads
@@ -635,6 +645,50 @@ namespace jucyaudio
                     m_cachedRowCount = -1;
                 }
             }
+        }
+
+        bool LibraryNode::refreshAfterTrackPlayed(TrackId trackId) const
+        {
+            // Playing writes play_count, last_played and status (incrementTrackPlayCount, playDataRow).
+            const auto changedByPlay = [](const std::string &column)
+            {
+                return column == "last_played" || column == "play_count";
+            };
+            // Sorted by what playing changes, the track has moved, and other rows with it. Not in a working set:
+            // its rows are in their stored positions whatever it was sorted by, because a sort renumbers them
+            // once (WorkingSetNode::setSortOrder) and the statement orders by position (addOrderByClause).
+            const auto sortedByPlay = m_queryArgs.workingSetId == 0 && std::ranges::any_of(m_queryArgs.sortBy,
+                                                                           [&](const SortOrderInfo &sort)
+                                                                           {
+                                                                               return changedByPlay(sort.columnName);
+                                                                           });
+            // Filtered by it, the track can have left the view, in a working set too.
+            const auto filteredByPlay = std::ranges::any_of(m_queryArgs.filterCriteria,
+                [&](const utils::FilterCriterion &criterion)
+                {
+                    return changedByPlay(utils::mapFieldToColumn(criterion.fieldName));
+                });
+            const auto viewDependsOnPlay = sortedByPlay || filteredByPlay;
+            // A page whose read failed is read again, as refreshCache(true) would.
+            const auto current =
+                viewDependsOnPlay || !m_bCacheInitialized || !m_heldPageRead ? std::nullopt : theTrackLibrary.getTrackDatabase().getTrackById(trackId);
+            if (!current)
+            {
+                refreshCache(true);
+                return true;
+            }
+            // Only what playing wrote; a TrackInfo holds no play count. The rest of the row stays as it was read
+            // with the page: a field something else has changed since - a BPM analysis, say - could belong on
+            // another row of the held order, and a tag read that failed here would drop tags the page has.
+            for (auto *page : {&m_tracks, &m_otherPage})
+            {
+                if (const auto held = std::ranges::find(*page, trackId, &TrackInfo::trackId); held != page->end())
+                {
+                    held->last_played = current->last_played;
+                    held->status = current->status;
+                }
+            }
+            return false;
         }
 
         const TrackQueryArgs *LibraryNode::getQueryArgs() const

@@ -163,6 +163,17 @@ namespace jucyaudio
             /// but it may update internal caches or data structures.
             virtual void refreshCache(bool flushCache = false) const = 0;
 
+            /// @brief Brings the node's rows up to date after a track was played, which changed that track's
+            /// last-played time and play count, and possibly its status, and nothing else.
+            ///
+            /// @return true if the node read its rows again, so that rows may have moved and the view has to
+            /// refresh; false if it replaced the one row where it was, so that a repaint is enough.
+            virtual bool refreshAfterTrackPlayed([[maybe_unused]] TrackId trackId) const
+            {
+                refreshCache(true);
+                return true;
+            }
+
             virtual INavigationNode *get(const std::string &name) const = 0;
 
             /// @brief Get a navigation node by its unique ID.

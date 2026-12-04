@@ -141,6 +141,7 @@ namespace jucyaudio
 
             void seekToTimelinePosition(double timePosition);
             void removeTrackFromMix(TrackId trackId);
+            void refreshViewAfterTrackPlayed(TrackId trackId);
 
             // menu management --------------------------------
             bool onShowScanDialog();
