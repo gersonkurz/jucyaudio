@@ -946,15 +946,20 @@ namespace jucyaudio
                     // Tell timeline to reposition this specific track
                     m_timeline.repositionTrack(track.trackId);
 
-                    // Tell playback controller to reload if positions changed
-                    // Note: cueStart of first track affects global offset, attach points affect all positions
+                    // The engine takes every row's cue start (where it reads the file from), the mix's length (which
+                    // the cue ends decide) and the track starts (which the attach points decide) when the mix is
+                    // loaded. Only attach edits and the first row's cue start used to reload, and a cue end edit left
+                    // playback stopping at the old end (#207). The other cue edits reload only the mix that is
+                    // loaded: they must not replace a library track that is playing with this mix. Attach edits and
+                    // the first row's cue start reload as they always did.
                     const auto isFirstTrack = (track.orderInMix == 0);
-                    const auto needsRecalc = attachChanged || (isFirstTrack && cueStartChanged);
+                    const auto reloadedBefore = attachChanged || (isFirstTrack && cueStartChanged);
+                    const auto needsRecalc = reloadedBefore || ((cueStartChanged || cueEndChanged) && m_playbackController &&
+                                                                   m_playbackController->isMixLoaded(&m_node->getMixProjectLoader()));
 
                     if (needsRecalc && m_playbackController)
                     {
-                        spdlog::info("Reloading mix after {} change",
-                                    attachChanged ? "attach point" : "first track cueStart");
+                        spdlog::info("Reloading mix after a {} change", attachChanged ? "attach point" : "cue point");
                         // Reload the mix to update positions, preserving playhead (loadMix resets engine to 0)
                         const bool wasPlaying = m_playbackController->isPlaying();
                         const double playbackPosition = m_playbackController->getCurrentPositionSeconds();

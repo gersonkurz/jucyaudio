@@ -16344,6 +16344,114 @@ namespace jucyaudio
                 }
             }
 
+            // --- 14c. A cue end edit reaches the playback engine (#207) ---
+            //
+            // The engine takes the mix's length when the mix is loaded, and the editor reloaded it after an attach edit
+            // or a cue start edit on the first row only. A one-track mix is as long as its track plus the cue end, an
+            // offset from the track's end, so extending that cue end has to make the loaded mix longer. A real PlaybackController, as in 13a.
+            {
+                MixId cueMixId{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo cueMix{};
+                    cueMix.name = "SelfTest Cue End Reload";
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(cueMix, rows))
+                        {
+                            cueMixId = cueMix.mixId;
+                        }
+                    }
+                }
+                report.check(cueMixId > 0, "#207: a mix of one track was created");
+                if (cueMixId > 0)
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(cueMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    ui::PlaybackController controller;
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.setPlaybackController(&controller);
+                        editor.loadMix(node);
+                        controller.prepareToPlay(512, 44100.0);
+                        juce::AudioBuffer<float> block{2, 512};
+                        const auto runAudioBlock = [&controller, &block]()
+                        {
+                            controller.getNextAudioBlock(juce::AudioSourceChannelInfo{&block, 0, block.getNumSamples()});
+                        };
+                        auto &loader = node->getMixProjectLoader();
+                        auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+                        const auto rowTrack =
+                            loader.getMixTracks().size() == 1 ? theTrackLibrary.getTrackById(loader.getMixTracks().front().trackId) : std::nullopt;
+                        const bool hasRow = rowTrack.has_value();
+                        report.check(hasRow, std::format("#207: the editor read the mix's one row and its track ({} rows)", loader.getMixTracks().size()));
+                        const auto editCueEnd = [&](Duration_t cueEnd)
+                        {
+                            auto edited = loader.getMixTracks().front();
+                            edited.cueEnd = cueEnd;
+                            timeline.onCueAttachChanged(edited.orderInMix, edited);
+                        };
+                        if (hasRow)
+                        {
+                            // A library track is playing, not the mix: a cue end edit leaves it playing.
+                            const auto trackFile = juce::File{pathToString(rowTrack->reconstructFullPath(theTrackLibrary.getTrackDatabase()))};
+                            const bool trackPlaying = controller.loadAndPlayFile(trackFile);
+                            editCueEnd(loader.getMixTracks().front().cueEnd + Duration_t{1000});
+                            const bool stillTrack =
+                                !controller.isMixMode() && controller.isPlaying() && controller.getCurrentFilepath() == trackFile.getFullPathName();
+                            report.check(trackPlaying && stillTrack,
+                                std::format("#207: a cue edit leaves a library track that is playing alone (loaded: {}, still that track: {})",
+                                    trackPlaying,
+                                    stillTrack));
+                            controller.stop();
+
+                            // The mix loaded: extending its only track's cue end lengthens it by as much.
+                            const bool loaded = controller.loadMix(&loader);
+                            const auto lengthBefore = controller.getLengthInSeconds();
+                            editCueEnd(loader.getMixTracks().front().cueEnd + Duration_t{3000});
+                            const auto lengthAfter = controller.getLengthInSeconds();
+                            report.check(loaded && std::abs(lengthAfter - (lengthBefore + 3.0)) < 0.01,
+                                std::format("#207: extending the cue end of a mix's last track lengthens the loaded mix by as much (loaded: {}, {:.3f} s, "
+                                            "then {:.3f} s)",
+                                    loaded,
+                                    lengthBefore,
+                                    lengthAfter));
+
+                            // Paused near the end, then shortened under the playhead to the track's own end (a cue end of
+                            // 0): the mix stays paused, and the position it reports is inside the shorter mix.
+                            controller.playMixFrom(lengthAfter - 0.5);
+                            runAudioBlock();
+                            controller.pause();
+                            const auto pausedAt = controller.getCurrentPositionSeconds();
+                            editCueEnd(Duration_t{0});
+                            const auto trackSeconds = std::chrono::duration<double>(rowTrack->duration).count();
+                            const auto shortLength = controller.getLengthInSeconds();
+                            const auto positionNow = controller.getCurrentPositionSeconds();
+                            const bool stillPaused = controller.isMixMode() && !controller.isPlaying();
+                            // Paused at the new end, not stopped at 0.
+                            const bool shortened = std::abs(shortLength - trackSeconds) < 0.01;
+                            const bool atNewEnd = std::abs(positionNow - shortLength) < 0.01;
+                            report.check(pausedAt > trackSeconds + 0.5 && shortened && atNewEnd && stillPaused,
+                                std::format("#207: shortening a paused mix under its playhead keeps the position inside it (paused at {:.3f} s; "
+                                            "{:.3f} s long, at {:.3f} s, paused: {})",
+                                    pausedAt,
+                                    shortLength,
+                                    positionNow,
+                                    stillPaused));
+                        }
+                        controller.stop();
+                        controller.releaseResources();
+                        editor.setPlaybackController(nullptr);
+                    }
+                    theTrackLibrary.getMixManager().removeMix(cueMixId);
+                }
+            }
+
             // --- 15. The process start is measurable, for the startup log lines (#73) ---
             {
                 const auto first = millisecondsSinceProcessStart();
