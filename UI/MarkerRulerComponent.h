@@ -40,7 +40,9 @@ namespace jucyaudio
             }
 
             // Set the current playback position (for visual feedback)
-            void setPlaybackPosition(double positionMs);
+            /// Repaints only when the position line moves to another pixel, or appears or disappears; it is set at
+            /// 30 Hz (#146). Returns whether it repainted.
+            bool setPlaybackPosition(double positionMs);
 
             // Callbacks
             std::function<void(std::chrono::milliseconds position)> onMarkerAdded;
@@ -53,6 +55,10 @@ namespace jucyaudio
             std::optional<database::MixMarker> findMarkerAtPosition(int xPos) const;
             int getXForTime(std::chrono::milliseconds time) const;
             std::chrono::milliseconds getTimeForX(int xPos) const;
+            /// The pixel the playback line is drawn at for a fraction of the mix, or none: for a fraction that is not
+            /// finite, not above 0, or not below 1 - a position past the end of a duration that is out of date, say -
+            /// and while there is no duration. Below 1, the product is below the width before it is converted.
+            std::optional<int> playbackLineX(double fraction) const;
 
             std::vector<database::MixMarker> m_markers;
             std::chrono::milliseconds m_mixDuration{0};

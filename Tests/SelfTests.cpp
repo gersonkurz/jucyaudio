@@ -70,9 +70,11 @@
 #include <UI/DynamicColumnManager.h>
 #include <UI/DynamicToolbarComponent.h>
 #include <UI/EditMixMetaDataDialog.h>
+#include <UI/EnhancedPlayerComponent.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
 #include <UI/MarkerEditDialog.h>
+#include <UI/MarkerRulerComponent.h>
 #include <UI/MixEditorComponent.h>
 #include <UI/PlaybackController.h>
 #include <UI/Settings.h>
@@ -602,6 +604,12 @@ namespace jucyaudio
             {
                 dialog.finishAppendToMix(targetMix);
             }
+        };
+
+        /// @brief The player's waveform display, for the #146 checks.
+        struct EnhancedPlayerTestAccess
+        {
+            using Waveform = EnhancedPlayerComponent::WaveformDisplay;
         };
 
         /// @brief A VU meter's level and peak, for the #145 checks.
@@ -15523,6 +15531,75 @@ namespace jucyaudio
                         lowerHold,
                         silentPeak,
                         silentHold));
+            }
+
+            // --- 11c. Playheads repaint when they move on screen, not at every timer tick (#146) ---
+            {
+                // Each is set at its timer's rate; a repaint is asked for only when a pixel changes, or the line appears or goes.
+                ui::PlayheadOverlay overlay;
+                overlay.setSize(1000, 100);
+                // Pixel values half way between whole pixels, so that no product lands just below one.
+                const std::vector<bool> overlayRepaints{overlay.setPlayheadPosition(1.02, 10.0),
+                    overlay.setPlayheadPosition(1.08, 10.0),
+                    overlay.setPlayheadPosition(1.15, 10.0),
+                    overlay.setPlayheadPosition(1.15, 20.0),
+                    overlay.setPlayheadPosition(-1.0, 20.0),
+                    overlay.setPlayheadPosition(-1.0, 20.0)};
+
+                ui::MarkerRulerComponent ruler;
+                ruler.setSize(1000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                ruler.setMixDuration(std::chrono::milliseconds{100000});
+                const std::vector<bool> rulerRepaints{ruler.setPlaybackPosition(1020.0),
+                    ruler.setPlaybackPosition(1080.0),
+                    ruler.setPlaybackPosition(1150.0),
+                    ruler.setPlaybackPosition(0.0),
+                    ruler.setPlaybackPosition(0.0)};
+
+                // A position far past a duration that is out of date: 12 minutes on a ruler of 3,000 px that still
+                // thinks the mix is 1 ms long. The line's pixel would be 2,160,000,000, which no int holds; it is off
+                // the ruler, so no line is drawn and nothing is repainted. Paint it, too.
+                ui::MarkerRulerComponent staleRuler;
+                staleRuler.setSize(3000, ui::MarkerRulerComponent::RULER_HEIGHT);
+                staleRuler.setMixDuration(std::chrono::milliseconds{1});
+                const bool offRulerRepainted = staleRuler.setPlaybackPosition(12.0 * 60.0 * 1000.0);
+                juce::Image staleImage{juce::Image::ARGB, 3000, ui::MarkerRulerComponent::RULER_HEIGHT, true};
+                {
+                    juce::Graphics staleGraphics{staleImage};
+                    staleRuler.paint(staleGraphics);
+                }
+                report.check(!offRulerRepainted,
+                    std::format(
+                        "#146: a playback position far past the ruler's duration draws no line and asks for no repaint (repainted: {})", offRulerRepainted));
+
+                juce::AudioFormatManager formats;
+                juce::AudioThumbnailCache thumbnails{1};
+                ui::EnhancedPlayerTestAccess::Waveform waveform{formats, thumbnails};
+                waveform.setSize(104, 40); // 100 px of waveform inside a 2 px margin
+                const std::vector<bool> waveformRepaints{waveform.setPlaybackPosition(0.001),
+                    waveform.setPlaybackPosition(0.005),
+                    waveform.setPlaybackPosition(0.012),
+                    waveform.setPlaybackPosition(1.0),
+                    waveform.setPlaybackPosition(1.5),
+                    waveform.setPlaybackPosition(0.0)};
+
+                const auto asText = [](const std::vector<bool> &repaints)
+                {
+                    std::string text;
+                    for (const auto repainted : repaints)
+                    {
+                        text += repainted ? '1' : '0';
+                    }
+                    return text;
+                };
+                const auto overlayText = asText(overlayRepaints);
+                const auto rulerText = asText(rulerRepaints);
+                const auto waveformText = asText(waveformRepaints);
+                report.check(overlayText == "101110" && rulerText == "10110" && waveformText == "101101",
+                    std::format("#146: the mix playhead, the ruler and the player waveform repaint only when the playhead moves on screen "
+                                "(overlay {}, expected 101110; ruler {}, expected 10110; waveform {}, expected 101101)",
+                        overlayText,
+                        rulerText,
+                        waveformText));
             }
 
             // --- 12. The filter box takes the toolbar's free width, and clears with one click (#71) ---
