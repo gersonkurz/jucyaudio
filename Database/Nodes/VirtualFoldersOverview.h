@@ -35,7 +35,7 @@ namespace jucyaudio
             std::vector<std::string> getCurrentSearchTerms() const override;
             const std::unordered_set<FolderId> *getFoldersMatchingSearch() const override
             {
-                return &m_visibleFolderIds;
+                return m_visibleFolderIds ? &*m_visibleFolderIds : nullptr;
             }
 
             /// A flush asks again which folders hold a match: a scan or an edit changes that under a search
@@ -49,7 +49,7 @@ namespace jucyaudio
 
             // Filter state
             mutable std::vector<std::string> m_searchTerms;
-            mutable std::unordered_set<FolderId> m_visibleFolderIds;
+            mutable std::optional<std::unordered_set<FolderId>> m_visibleFolderIds{std::in_place}; // No value while the search failed.
 
             void loadRootFolders() const;
             void loadVisibleFolders() const;

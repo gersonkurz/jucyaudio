@@ -49,7 +49,7 @@ namespace jucyaudio
         std::vector<std::string> getCurrentSearchTerms() const override;
         const std::unordered_set<FolderId> *getFoldersMatchingSearch() const override
         {
-            return &m_visibleFolderIds;
+            return m_visibleFolderIds ? &*m_visibleFolderIds : nullptr;
         }
 
         /// A flush also asks again whether the folder still exists and has a parent.
@@ -72,9 +72,9 @@ namespace jucyaudio
         mutable std::vector<FolderInfo> m_childFolders;
         mutable bool m_childFoldersLoaded{false};
 
-        // Filter state
-        mutable std::unordered_set<FolderId> m_visibleFolderIds;
-        
+        // Filter state: no value while the last folder search failed.
+        mutable std::optional<std::unordered_set<FolderId>> m_visibleFolderIds{std::in_place};
+
         // Helper to determine row type
         enum class RowType { ParentFolder, ChildFolder, Track };
         RowType getRowType(RowIndex_t rowIndex) const;

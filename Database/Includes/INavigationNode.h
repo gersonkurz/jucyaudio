@@ -246,8 +246,8 @@ namespace jucyaudio
             virtual std::vector<std::string> getCurrentSearchTerms() const = 0;
 
             /// @brief The folders that hold a track matching the node's search terms, their ancestors included,
-            /// as of the last setSearchTerms(). Null for a node that keeps no such set; the two nodes of the
-            /// Folders view do. Empty while no search is active.
+            /// as of the last setSearchTerms(). Null for a node that keeps no such set - the two nodes of the
+            /// Folders view do - and while the last search failed. Empty while no search is active.
             virtual const std::unordered_set<FolderId> *getFoldersMatchingSearch() const
             {
                 return nullptr;

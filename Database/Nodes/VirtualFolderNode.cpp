@@ -344,7 +344,7 @@ namespace jucyaudio
 
                         // Check if folder should be grayed out due to filter. The terms are read in
                         // place: getCurrentSearchTerms() returns a copy, and this runs per painted cell (#142).
-                        if (!m_queryArgs.searchTerms.empty() && m_visibleFolderIds.find(childFolder.folderId) == m_visibleFolderIds.end())
+                        if (!m_queryArgs.searchTerms.empty() && m_visibleFolderIds && !m_visibleFolderIds->contains(childFolder.folderId))
                         {
                             info.state = RenderState::Subdued;
                         }
@@ -560,7 +560,7 @@ namespace jucyaudio
             }
 
             // Update visible folder set
-            m_visibleFolderIds.clear();
+            m_visibleFolderIds.emplace();
             if (!searchTerms.empty())
             {
                 // Get visible folders from database
@@ -584,14 +584,9 @@ namespace jucyaudio
                 return false;
             }
 
-            const auto& visibleFolders = theTrackLibrary.getVisibleFolderIds();
-            if (visibleFolders.empty())
-            {
-                return false;
-            }
-
-            // Gray out if this folder is NOT in the visible set
-            return visibleFolders.find(m_folderId) == visibleFolders.end();
+            // Gray out if this folder is NOT in the visible set. An empty set is a search without a match, so
+            // every folder is grayed out; a search that failed never reaches the shared state (#201).
+            return !theTrackLibrary.getVisibleFolderIds().contains(m_folderId);
         }
 
     } // namespace database

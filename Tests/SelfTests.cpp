@@ -7142,10 +7142,14 @@ namespace jucyaudio
                 const auto foldersBefore = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
                 std::ignore = connection.execute("SELECT * FROM NoSuchTableForTheSelfTest;");
                 const auto foldersAfter = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks({"selftest"});
-                report.check(!foldersBefore.empty() && foldersAfter == foldersBefore,
+                const auto sizeOf = [](const std::optional<std::unordered_set<FolderId>> &folders)
+                {
+                    return folders ? static_cast<int64_t>(folders->size()) : int64_t{-1};
+                };
+                report.check(foldersBefore && !foldersBefore->empty() && foldersAfter == foldersBefore,
                     std::format("#117: a folder search after an unrelated SQLite error finds the same folders ({} before, {} after)",
-                        foldersBefore.size(),
-                        foldersAfter.size()));
+                        sizeOf(foldersBefore),
+                        sizeOf(foldersAfter)));
 
                 // #148: a filter change in the Folders view ran that search twice, once in the node and once in
                 // TrackLibrary::setFolderFilter. The node now hands its answer on, and setFolderFilter keeps what
@@ -7176,20 +7180,74 @@ namespace jucyaudio
                                     "folder node {}, search {}, after clearing {})",
                             overviewSet ? static_cast<int64_t>(overviewSet->size()) : -1,
                             folderSet ? static_cast<int64_t>(folderSet->size()) : -1,
-                            foldersBefore.size(),
+                            sizeOf(foldersBefore),
                             overviewCleared ? static_cast<int64_t>(overviewCleared->size()) : -1));
 
                     // A set the search would not return, to tell "kept" from "searched again".
                     const std::unordered_set<FolderId> given{FolderId{987654321}};
-                    theTrackLibrary.setFolderFilter({"selftest"}, given);
+                    theTrackLibrary.setFolderFilter({"selftest"}, &given);
                     const bool kept = theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds() == given;
-                    theTrackLibrary.setFolderFilter({}, given);
+                    theTrackLibrary.setFolderFilter({}, &given);
                     const bool cleared = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
                     report.check(kept && cleared,
                         std::format("#148: the shared folder filter keeps the set it is given and does not search again; without terms it is empty "
                                     "(kept: {}, cleared: {})",
                             kept,
                             cleared));
+
+                    // #201: a search without a match is an empty set, a search that failed is none. An unterminated
+                    // string is an FTS5 syntax error.
+                    const std::vector<std::string> noMatch{"zzqxjnomatchselftest"};
+                    const std::vector<std::string> broken{"\"unterminated"};
+                    const auto noMatchFolders = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(noMatch);
+                    const auto brokenFolders = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(broken);
+                    const auto overviewNoMatch = setOf(overview, noMatch);
+                    const auto noMatchState = overview->getCellRenderInfo(0, 0).state;
+                    const bool overviewBrokenSearched = overview->setSearchTerms(broken);
+                    const bool overviewBrokenOffersNone = overview->getFoldersMatchingSearch() == nullptr;
+                    const auto brokenState = overview->getCellRenderInfo(0, 0).state;
+                    report.check(noMatchFolders && noMatchFolders->empty() && !brokenFolders && overviewNoMatch && overviewNoMatch->empty() &&
+                                     noMatchState == RenderState::Subdued && overviewBrokenSearched && overviewBrokenOffersNone &&
+                                     brokenState != RenderState::Subdued,
+                        std::format("#201: a folder search without a match finds no folder and dims the roots; one that failed offers no set and "
+                                    "dims nothing (no match {}, failed {}, overview {}, dimmed {} and {}, offers none after failing: {})",
+                            sizeOf(noMatchFolders),
+                            sizeOf(brokenFolders),
+                            sizeOf(overviewNoMatch),
+                            noMatchState == RenderState::Subdued,
+                            brokenState == RenderState::Subdued,
+                            overviewBrokenOffersNone));
+
+                    // #201: in the tree, a filter without a match dims every folder; a filter whose set holds a folder
+                    // leaves that one bright.
+                    const auto *treeFolder = dynamic_cast<VirtualFolderNode *>(folderNode);
+                    const std::unordered_set<FolderId> none{};
+                    const std::unordered_set<FolderId> onlyRoot{rootFolderId};
+                    theTrackLibrary.setFolderFilter(noMatch, &none);
+                    const bool dimmedWithoutMatch = treeFolder && treeFolder->shouldBeSubduedInNav();
+                    theTrackLibrary.setFolderFilter({"selftest"}, &onlyRoot);
+                    const bool brightWhenMatched = treeFolder && !treeFolder->shouldBeSubduedInNav();
+                    report.check(dimmedWithoutMatch && brightWhenMatched,
+                        std::format("#201: a tree folder is dimmed by a filter without a match and bright when it holds one (dimmed: {}, bright: {})",
+                            dimmedWithoutMatch,
+                            brightWhenMatched));
+
+                    // #200: a node that offers no set - outside the Folders view, or after a failed search - keeps
+                    // the shading made for the same terms and clears shading made for other terms.
+                    theTrackLibrary.setFolderFilter({"selftest"}, nullptr);
+                    const bool keptForSameTerms = theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds() == onlyRoot;
+                    theTrackLibrary.setFolderFilter({}, nullptr);
+                    const bool clearedWhenCleared = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
+                    theTrackLibrary.setFolderFilter({"selftest"}, &onlyRoot);
+                    theTrackLibrary.setFolderFilter({"other"}, nullptr);
+                    const bool clearedForOtherTerms = !theTrackLibrary.hasFolderFilter() && theTrackLibrary.getVisibleFolderIds().empty();
+                    report.check(keptForSameTerms && clearedWhenCleared && clearedForOtherTerms,
+                        std::format("#200: without a set the tree's shading is kept for the same terms and cleared otherwise (kept: {}, cleared "
+                                    "with the filter: {}, cleared for other terms: {})",
+                            keptForSameTerms,
+                            clearedWhenCleared,
+                            clearedForOtherTerms));
+                    std::ignore = overview->setSearchTerms({});
                 }
 
                 // #117: a folder-scoped query whose folder table cannot be written is refused. It was built

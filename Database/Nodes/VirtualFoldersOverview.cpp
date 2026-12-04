@@ -117,7 +117,7 @@ namespace jucyaudio
                 info.text = "📁 " + folder.name;
 
                 // Check if folder should be grayed out due to filter
-                if (!m_searchTerms.empty() && m_visibleFolderIds.find(folder.folderId) == m_visibleFolderIds.end())
+                if (!m_searchTerms.empty() && m_visibleFolderIds && !m_visibleFolderIds->contains(folder.folderId))
                 {
                     info.state = RenderState::Subdued;
                 }
@@ -167,7 +167,7 @@ namespace jucyaudio
 
         void VirtualFoldersOverview::loadVisibleFolders() const
         {
-            m_visibleFolderIds.clear();
+            m_visibleFolderIds.emplace();
             if (!m_searchTerms.empty())
             {
                 m_visibleFolderIds = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(m_searchTerms);

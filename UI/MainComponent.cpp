@@ -1679,7 +1679,11 @@ namespace jucyaudio
                     searchTerms.push_back(currentFilterText.toStdString());
                 }
                 // Always set search terms (even if empty) to clear any previous filter on the node
-                m_currentNode->setSearchTerms(searchTerms);
+                const bool searched = m_currentNode->setSearchTerms(searchTerms);
+                // The tree's shading follows the filter here too, not only when it is typed (#200). A node whose
+                // search failed still holds the folders of its previous terms, so it hands on none.
+                theTrackLibrary.setFolderFilter(searchTerms, searched ? m_currentNode->getFoldersMatchingSearch() : nullptr);
+                m_navigationPanel.getTreeView().repaint();
 
                 if (m_currentMainView == MainViewType::MixEditor)
                 {
@@ -1780,7 +1784,13 @@ namespace jucyaudio
                     searchTerms.push_back(newFilterText.toStdString());
                 }
 
-                if (m_currentNode->setSearchTerms(searchTerms))
+                // The nodes of the Folders view keep the set of folders that hold a match; no other node does.
+                // setSearchTerms() has just computed it, so it is handed on and not asked for a second time (#148).
+                // Any other node, or a search that failed, clears shading made for other terms (#200).
+                const bool searched = m_currentNode->setSearchTerms(searchTerms);
+                theTrackLibrary.setFolderFilter(searchTerms, searched ? m_currentNode->getFoldersMatchingSearch() : nullptr);
+                m_navigationPanel.getTreeView().repaint();
+                if (searched)
                 {
                     if (m_currentMainView == MainViewType::MixEditor)
                     {
@@ -1790,18 +1800,6 @@ namespace jucyaudio
                     {
                         m_dataViewComponent.refreshView(); // Tell DataView data has changed due to filter
                         updateTrackCountStatus();
-
-                        // The nodes of the Folders view keep the set of folders that hold a match; no other node
-                        // does. setSearchTerms() above has just computed it, so it is handed on and not asked for
-                        // a second time (#148).
-                        if (const auto *foldersMatchingSearch = m_currentNode->getFoldersMatchingSearch())
-                        {
-                            // Update the shared folder filter state in TrackLibrary
-                            theTrackLibrary.setFolderFilter(searchTerms, *foldersMatchingSearch);
-
-                            // Trigger navigation panel repaint so all folder nodes pick up the new state
-                            m_navigationPanel.getTreeView().repaint();
-                        }
                     }
                 }
             }

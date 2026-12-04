@@ -5067,7 +5067,7 @@ CREATE TABLE MixUndoHistory (
             return true;
         }
 
-        std::unordered_set<FolderId> SqliteTrackDatabase::getFoldersContainingMatchingTracks(const std::vector<std::string>& searchTerms) const
+        std::optional<std::unordered_set<FolderId>> SqliteTrackDatabase::getFoldersContainingMatchingTracks(const std::vector<std::string> &searchTerms) const
         {
             std::unordered_set<FolderId> result;
 
@@ -5102,7 +5102,7 @@ CREATE TABLE MixUndoHistory (
             if (!stmt.isValid() || stmt.hasError())
             {
                 spdlog::error("getFoldersContainingMatchingTracks query failed: {}", m_db.getLastError());
-                return result;
+                return std::nullopt;
             }
 
             // Include all ancestors of matching folders
