@@ -4,12 +4,33 @@
 #include <Utils/UiUtils.h>
 #include <Database/Includes/Constants.h>
 #include <spdlog/spdlog.h>
+#include <chrono>
+#include <thread>
 #include <unordered_map>
 
 namespace jucyaudio
 {
     namespace audio
     {
+        namespace
+        {
+            // How far ahead each prepared source is read, in seconds of its own audio. Long enough that a state
+            // rebuilt during playback finds its buffers still valid where the audio thread places it.
+            constexpr double kReadAheadSeconds{4.0};
+
+            // How far ahead of the clock a source that has not started yet is prepared, in seconds. Every source
+            // starting within it is, however many start together.
+            constexpr double kLookaheadSeconds{2.0};
+
+            // How long the message thread waits for the keeper to fill the window before it starts playback, or
+            // publishes a rebuilt state, without it. Bounded, so a slow read does not hold the UI.
+            constexpr int kWindowWaitMs{250};
+
+            // How much the keeper reads per source per turn, in samples, so one turn does not keep a request
+            // waiting for long.
+            constexpr int kFillChunk{8192};
+        } // namespace
+
         std::shared_ptr<PlaybackState> MixPlaybackEngine::buildPlaybackState(MixProjectLoader* mixLoader)
         {
             if (!mixLoader)
@@ -73,9 +94,9 @@ namespace jucyaudio
                 // edit, track removal, ...) reuses their MP3 frame tables instead of creating
                 // fresh readers that must re-scan on the audio thread. Only fully-warmed
                 // readers are eligible: a still-warming reader would race the warm thread.
-                // Safe: the audio thread reaches a reader only via readerSource (a raw pointer),
-                // never via this shared_ptr, and copying the shared_ptr here just bumps its
-                // atomic refcount.
+                // Safe: the audio thread never reaches a reader; a source's ReadAheadSource reads it, only on the
+                // read-ahead thread, and copying the shared_ptr here just bumps its atomic refcount. A warm thread
+                // never reads a reused reader: it warms only the readers not warmed yet.
                 std::unordered_map<TrackId, std::shared_ptr<juce::AudioFormatReader>> reusableReaders;
                 if (auto oldState = m_currentPlaybackState.load())
                 {
@@ -101,7 +122,7 @@ namespace jucyaudio
                     if (auto rit = reusableReaders.find(mixTrack.trackId); rit != reusableReaders.end())
                         reused = rit->second;
 
-                    if (source->prepare(m_formatManager, m_sampleRate, m_blockSize, state->trackStartTimes[i], std::move(reused)))
+                    if (source->prepare(m_formatManager, m_sampleRate, state->trackStartTimes[i], std::move(reused)))
                     {
                         state->trackSources.push_back(std::move(source));
                     }
@@ -141,6 +162,8 @@ namespace jucyaudio
                 {
                     PlaybackState *raw = state.get();
                     auto nextIndex = std::make_shared<std::atomic<size_t>>(0);
+                    // Before the first thread starts, so no buffer of this state is prepared while one runs.
+                    state->warmRunning.store(true);
                     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
                     const unsigned workers = std::min<unsigned>(hw, static_cast<unsigned>(toWarm->size()));
                     for (unsigned w = 0; w < workers; ++w)
@@ -162,29 +185,52 @@ namespace jucyaudio
                 }
             }
 
+            // While playing, the keeper prepares and fills the window of the new state before it is published, so
+            // a rebuild (an edit during playback) does not leave a gap. The wait is bounded; while paused,
+            // setPaused(false) waits instead.
+            if (m_isPrepared && !warmInBackground)
+            {
+                m_pendingState.store(state);
+                std::ignore = waitForWindow();
+                m_pendingState.store(nullptr);
+            }
+
             spdlog::debug("[PlaybackEngine] buildPlaybackState -> Exit (state created with {} tracks, {} sources)",
                          state->trackInfos.size(), state->trackSources.size());
 
             return state;
         }
 
-        void MixPlaybackEngine::collectGarbage()
+        void MixPlaybackEngine::collectGarbage(bool wait)
         {
-            // Scan garbage list and remove any states that are no longer referenced by the audio thread.
-            // If use_count() == 1, it means m_garbage is the only holder, so audio thread is done.
-            auto it = m_garbage.begin();
-            while (it != m_garbage.end())
+            // use_count() == 1: m_garbage is the only holder. Nothing can take a new reference to a retired state:
+            // the audio thread and the keeper load only the current (or pending) one.
+            std::unique_lock garbageLock{m_garbageMutex, std::defer_lock};
+            if (wait)
             {
-                if (it->use_count() == 1)
-                {
-                    // Safe to delete - destructor runs here on main thread
-                    it = m_garbage.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
+                garbageLock.lock();
             }
+            else if (!garbageLock.try_lock())
+            {
+                return;
+            }
+            std::erase_if(m_garbage,
+                [](const std::shared_ptr<PlaybackState> &state)
+                {
+                    return state.use_count() == 1;
+                });
+        }
+
+        void MixPlaybackEngine::retire(std::shared_ptr<PlaybackState> state)
+        {
+            if (state)
+            {
+                std::lock_guard garbageLock{m_garbageMutex};
+                m_garbage.push_back(std::move(state));
+            }
+            // A callback still rendering it, or the keeper in a turn with it, keeps it; the keeper's next turn
+            // frees it then.
+            collectGarbage(true);
         }
 
         PlaybackTrackSource::PlaybackTrackSource(TrackId id, size_t index, const TrackInfo *ti, const MixTrack& mt)
@@ -195,9 +241,8 @@ namespace jucyaudio
         {
         }
 
-        bool PlaybackTrackSource::prepare(juce::AudioFormatManager &formatManager, double targetSampleRate, int blockSize,
-                                           Duration_t trackStartTime,
-                                           std::shared_ptr<juce::AudioFormatReader> reusedReader)
+        bool PlaybackTrackSource::prepare(
+            juce::AudioFormatManager &formatManager, double targetSampleRate, Duration_t trackStartTime, std::shared_ptr<juce::AudioFormatReader> reusedReader)
         {
             const auto trackPath{trackInfo->reconstructFullPath()};
             juce::File sourceFile{ui::jucePathFromFs(trackPath)};
@@ -249,21 +294,20 @@ namespace jucyaudio
                         reader->bitsPerSample,
                         reader->getFormatName().toStdString());
 
-            readerSource = std::make_unique<juce::AudioFormatReaderSource>(reader.get(), false);
+            const auto channels = static_cast<int>(reader->numChannels);
+            buffered = std::make_unique<ReadAheadSource>(*reader, static_cast<int>(reader->sampleRate * kReadAheadSeconds));
 
             if (std::abs(reader->sampleRate - targetSampleRate) > 0.01)
             {
                 spdlog::debug("Track {} needs resampling from {} to {} Hz",
                             trackId, reader->sampleRate, targetSampleRate);
-                resampler = std::make_unique<juce::ResamplingAudioSource>(readerSource.get(), false, reader->numChannels);
+                resampler = std::make_unique<juce::ResamplingAudioSource>(buffered.get(), false, channels);
                 resampler->setResamplingRatio(reader->sampleRate / targetSampleRate);
-                resampler->prepareToPlay(blockSize, targetSampleRate);
             }
             else
             {
                 spdlog::debug("Track {} no resampling needed (rate={})",
                             trackId, reader->sampleRate);
-                readerSource->prepareToPlay(blockSize, targetSampleRate);
             }
 
             // Pre-calculate sample positions at target sample rate (avoids per-block math)
@@ -317,16 +361,436 @@ namespace jucyaudio
                         trackId, len, juce::Time::getMillisecondCounterHiRes() - startMs);
         }
 
+        ReadAheadSource::ReadAheadSource(juce::AudioFormatReader &reader, int capacitySamples)
+            : m_reader{reader},
+              m_capacity{std::max(capacitySamples, 1)}
+        {
+        }
+
+        void ReadAheadSource::prepareToPlay(int, double)
+        {
+            m_ring.setSize(static_cast<int>(std::max(m_reader.numChannels, 1u)), m_capacity);
+            m_ring.clear();
+            // The consumer copies through these, never through m_ring: AudioBuffer keeps a flag that a write to it
+            // (the producer's) updates, which a copy from it (the consumer's) would read.
+            m_channels.clear();
+            for (int channel = 0; channel < m_ring.getNumChannels(); ++channel)
+            {
+                m_channels.push_back(m_ring.getWritePointer(channel));
+            }
+            // A new epoch, so nothing filled before a release counts as buffered.
+            m_epoch.store((m_epoch.load() + 1) & kEpochMask);
+        }
+
+        void ReadAheadSource::releaseResources()
+        {
+            m_channels.clear();
+            m_ring.setSize(0, 0);
+        }
+
+        void ReadAheadSource::getNextAudioBlock(const juce::AudioSourceChannelInfo &info)
+        {
+            const int wanted = info.numSamples;
+            if (wanted <= 0)
+            {
+                return;
+            }
+            const auto position = m_readPosition.load(std::memory_order_relaxed);
+            const auto published = m_published.load(std::memory_order_acquire);
+            int available = 0;
+            if (static_cast<std::uint32_t>(published >> kEndBits) == m_epoch.load(std::memory_order_relaxed) && !m_channels.empty())
+            {
+                const auto end = static_cast<juce::int64>(published & kEndMask);
+                available = static_cast<int>(std::clamp(end - position, juce::int64{0}, juce::int64{wanted}));
+            }
+
+            const int ringChannels = static_cast<int>(m_channels.size());
+            const int first = static_cast<int>(position % m_capacity);
+            const int head = std::min(available, m_capacity - first);
+            for (int channel = 0; channel < info.buffer->getNumChannels(); ++channel)
+            {
+                // A mono file is read into every output channel, as AudioFormatReader::read does.
+                if (ringChannels > 0)
+                {
+                    const float *from = m_channels[static_cast<size_t>(std::min(channel, ringChannels - 1))];
+                    float *to = info.buffer->getWritePointer(channel, info.startSample);
+                    juce::FloatVectorOperations::copy(to, from + first, head);
+                    juce::FloatVectorOperations::copy(to + head, from, available - head);
+                }
+                if (available < wanted)
+                {
+                    info.buffer->clear(channel, info.startSample + available, wanted - available);
+                }
+            }
+
+            // On, in the same epoch, whether or not anything was there: the mix keeps time, and a fill that is
+            // under way for this position is still valid for the next block when it is published. Release: the
+            // producer may now overwrite the slots just read.
+            m_readPosition.store(position + wanted, std::memory_order_release);
+        }
+
+        void ReadAheadSource::setReadPosition(juce::int64 position)
+        {
+            const auto current = m_readPosition.load(std::memory_order_relaxed);
+            const auto published = m_published.load(std::memory_order_acquire);
+            const auto epoch = m_epoch.load(std::memory_order_relaxed);
+            const bool sameEpoch = static_cast<std::uint32_t>(published >> kEndBits) == epoch;
+            if (sameEpoch && position >= current && position <= static_cast<juce::int64>(published & kEndMask))
+            {
+                // Forward within what is buffered, or the same position: keep it.
+                m_readPosition.store(position, std::memory_order_release);
+                return;
+            }
+            // The position before the epoch: a producer that sees the new epoch also sees where it starts.
+            m_readPosition.store(position, std::memory_order_release);
+            m_epoch.store((epoch + 1) & kEpochMask, std::memory_order_release);
+        }
+
+        bool ReadAheadSource::fill(int maxSamples)
+        {
+            if (m_channels.empty() || maxSamples <= 0)
+            {
+                return false;
+            }
+            const auto publish = [this](std::uint32_t epoch)
+            {
+                m_published.store((std::uint64_t{epoch} << kEndBits) | (static_cast<std::uint64_t>(m_fillEnd) & kEndMask), std::memory_order_release);
+            };
+
+            const auto epoch = m_epoch.load(std::memory_order_acquire);
+            if (epoch != m_fillEpoch)
+            {
+                // Restart where the consumer now reads. Nothing is buffered for this epoch until it is filled.
+                m_fillEpoch = epoch;
+                m_fillEnd = m_readPosition.load(std::memory_order_acquire);
+                publish(epoch);
+            }
+            const auto readPosition = m_readPosition.load(std::memory_order_acquire);
+            // The consumer is past the filled end after blocks it found nothing for; the samples in between are
+            // never read, so the fill goes on from where it is read.
+            m_fillEnd = std::max(m_fillEnd, readPosition);
+            const auto room = readPosition + m_capacity - m_fillEnd;
+            const int count = static_cast<int>(std::min<juce::int64>(room, maxSamples));
+            if (count <= 0)
+            {
+                return false;
+            }
+
+            // In at most two pieces, around the end of the ring. A piece the reader could not read is silence:
+            // a reader that fails may leave the slots as they were, holding audio from a lap before.
+            const int first = static_cast<int>(m_fillEnd % m_capacity);
+            const int head = std::min(count, m_capacity - first);
+            const auto readPiece = [this](int slot, int samples, juce::int64 from)
+            {
+                if (samples > 0 && !m_reader.read(&m_ring, slot, samples, from, true, true))
+                {
+                    m_ring.clear(slot, samples);
+                }
+            };
+            readPiece(first, head, m_fillEnd);
+            readPiece(0, count - head, m_fillEnd + head);
+            m_fillEnd += count;
+            publish(epoch);
+            return room > count;
+        }
+
+        bool ReadAheadSource::isBuffered(int samples) const
+        {
+            return isBufferedAt(m_readPosition.load(), samples);
+        }
+
+        bool ReadAheadSource::isBufferedAt(juce::int64 position, int samples) const
+        {
+            const auto published = m_published.load(std::memory_order_acquire);
+            return static_cast<std::uint32_t>(published >> kEndBits) == m_epoch.load() && position >= m_readPosition.load() &&
+                   static_cast<juce::int64>(published & kEndMask) - position >= samples;
+        }
+
         MixPlaybackEngine::MixPlaybackEngine()
         {
             m_formatManager.registerBasicFormats();
             m_isPaused = true;
+            m_readAheadThread.startThread();
+            m_readAheadThread.addTimeSliceClient(&m_windowKeeper);
         }
 
         MixPlaybackEngine::~MixPlaybackEngine()
         {
+            // The keeper first, so it does not reach for a state while they go. This waits for a turn under way,
+            // and so for a read it is in: the reader belongs to a state, which must outlive the read.
+            m_readAheadThread.removeTimeSliceClient(&m_windowKeeper);
             unloadMix();
-            // m_garbage is cleared automatically by vector destructor, destroying any remaining states
+            {
+                std::lock_guard garbageLock{m_garbageMutex};
+                m_garbage.clear();
+            }
+            m_readAheadThread.stopThread(2000);
+        }
+
+        int MixPlaybackEngine::WindowKeeper::useTimeSlice()
+        {
+            // Retired states first, while this thread holds no reference to one.
+            engine.collectGarbage(false);
+
+            // The window is chosen, and buffers are prepared, placed and released, under m_windowMutex. The reads
+            // that fill them are not: a read that takes long holds up neither a device call nor a control call.
+            std::shared_ptr<PlaybackState> pending;
+            std::shared_ptr<PlaybackState> current;
+            std::vector<PlaybackTrackSource *> toFill;
+            std::uint64_t ticket{0};
+            bool requested{false};
+            std::function<void()> inReadForTest;
+            {
+                // Only tried: this turn is skipped while releaseResources or prepareToPlay holds it.
+                std::unique_lock windowLock{engine.m_windowMutex, std::try_to_lock};
+                if (!windowLock.owns_lock() || !engine.m_isPrepared.load())
+                {
+                    return 20;
+                }
+                ticket = engine.m_windowRequested.load();
+                requested = ticket > engine.m_windowServed.load();
+                if (engine.m_isPaused.load() && !requested)
+                {
+                    return 20;
+                }
+
+                // A pending state is one being built during playback; it is filled before it is published, and is
+                // what a request waits for. Both are held until the end of the turn, so the sources filled outside
+                // the lock outlive their fill.
+                pending = engine.m_pendingState.load();
+                current = engine.m_currentPlaybackState.load();
+                if (engine.m_inTurnForTest)
+                {
+                    engine.m_inTurnForTest();
+                }
+                inReadForTest = engine.m_inReadForTest;
+                if (pending)
+                {
+                    engine.keepWindow(*pending, engine.clockToRenderFrom(*pending), false, toFill);
+                }
+                if (current)
+                {
+                    engine.keepWindow(*current, engine.clockToRenderFrom(*current), true, toFill);
+                }
+            }
+
+            // No lock held. Nothing else prepares or releases a source: releaseResources leaves one marked
+            // `filling` prepared, and this turn releases it below. The audio thread may place a source it can read,
+            // which the ring allows during a fill.
+            if (inReadForTest)
+            {
+                inReadForTest();
+            }
+            bool more = false;
+            for (auto *source : toFill)
+            {
+                more = source->buffered->fill(kFillChunk) || more;
+            }
+
+            std::lock_guard windowLock{engine.m_windowMutex};
+            for (auto *source : toFill)
+            {
+                source->filling = false;
+                if (!engine.m_isPrepared.load() && source->chainPrepared)
+                {
+                    // The device was released during the fill.
+                    engine.releaseChain(*source);
+                }
+            }
+            bool ready = false;
+            if (engine.m_isPrepared.load())
+            {
+                // At the clock now, which has moved on since the window was chosen if the mix is playing.
+                ready = pending ? engine.windowReady(*pending, engine.clockToRenderFrom(*pending))
+                                : current && engine.windowReady(*current, engine.clockToRenderFrom(*current));
+            }
+            if (ready && requested)
+            {
+                engine.m_windowServed.store(ticket);
+            }
+            return more || (requested && !ready) ? 1 : 20;
+        }
+
+        juce::int64 MixPlaybackEngine::sourcePositionAt(const PlaybackTrackSource &source, juce::int64 clockSamples) const
+        {
+            if (!source.reader)
+            {
+                return 0;
+            }
+            if (clockSamples >= source.startSampleAtTargetRate)
+            {
+                // Account for cueStart when calculating file position
+                const auto positionInTrack = clockSamples - source.startSampleAtTargetRate;
+                const auto positionInSource = static_cast<juce::int64>(positionInTrack * source.reader->sampleRate / m_sampleRate);
+                return std::max(juce::int64{0}, positionInSource + source.cueStartSamples);
+            }
+            // Before this track starts - position at cueStart (or 0 if negative cueStart)
+            return std::max(juce::int64{0}, source.cueStartSamples);
+        }
+
+        void MixPlaybackEngine::placeSource(PlaybackTrackSource &source, juce::int64 clockSamples)
+        {
+            const auto position = sourcePositionAt(source, clockSamples);
+            source.currentPositionInSourceSamples = position;
+            if (source.buffered)
+            {
+                // A buffer already holding this position stays valid.
+                source.buffered->setReadPosition(position);
+            }
+            // Note: ResamplingAudioSource's internal buffer is not reset here.
+            // prepareToPlay() would reset it but is not RT-safe (allocates).
+            // This may cause brief interpolation artifacts (~one block) on seek.
+        }
+
+        void MixPlaybackEngine::keepWindow(PlaybackState &state, juce::int64 clockSamples, bool published, std::vector<PlaybackTrackSource *> &toFill)
+        {
+            if (state.warmRunning.load())
+            {
+                return;
+            }
+
+            // Every source playing at the clock or starting within kLookaheadSeconds of it, however many start
+            // together, in whatever row order.
+            const auto horizon = clockSamples + static_cast<juce::int64>(kLookaheadSeconds * m_sampleRate);
+            // The audio thread places every source at clockSamples before it reads this state again: a seek it has
+            // not applied yet, or a state it has not rendered. A prepared source of the published state is placed
+            // there first by this thread while paused, so it is filled where it will be read. A pending state's are
+            // not: it may be published while this turn runs, and the audio thread places them itself at its first
+            // block. (Preparing and releasing are safe either way: the audio thread reads no source whose
+            // bufferReady is false.)
+            const bool placing = m_pendingSeek.load() || !state.positioned.load();
+            const bool mayMove = published && m_isPaused.load();
+            for (auto &source : state.trackSources)
+            {
+                if (!source || !source->buffered)
+                {
+                    continue;
+                }
+                const bool inWindow = source->endSampleAtTargetRate > clockSamples && source->startSampleAtTargetRate <= horizon;
+                if (inWindow && !source->chainPrepared)
+                {
+                    // Not readable by the audio thread yet, so this thread may place it. The audio thread places it
+                    // again at its own clock before reading it: the same position keeps the buffer, a later one
+                    // within it skips ahead.
+                    source->getAudioSource()->prepareToPlay(m_blockSize, m_sampleRate);
+                    source->chainPrepared = true;
+                    placeSource(*source, clockSamples);
+                    source->needsPlacement.store(true);
+                    source->bufferReady.store(true);
+                }
+                else if (!inWindow && source->chainPrepared)
+                {
+                    releaseChain(*source);
+                }
+                else if (inWindow && placing && mayMove && source->buffered->getReadPosition() != sourcePositionAt(*source, clockSamples))
+                {
+                    // Prepared, and about to be placed somewhere else, such as a seek back within the same source
+                    // while paused: placed now, so it is filled where it will be read. Taken out of the audio
+                    // thread's reach first, as for a release, in case a callback from before the pause is in flight
+                    // or the pause has just ended.
+                    source->bufferReady.store(false);
+                    waitForAudioThreadToLeave();
+                    placeSource(*source, clockSamples);
+                    source->needsPlacement.store(true);
+                    source->bufferReady.store(true);
+                }
+
+                if (source->chainPrepared)
+                {
+                    source->filling = true;
+                    toFill.push_back(source.get());
+                }
+            }
+        }
+
+        bool MixPlaybackEngine::windowReady(const PlaybackState &state, juce::int64 clockSamples) const
+        {
+            if (state.warmRunning.load())
+            {
+                return false;
+            }
+            // A state the audio thread has not rendered yet: it places each source at its clock at the first block,
+            // and during playback that clock moves on while a rebuild waits, past where the source entered the
+            // window. So the block is counted from there, with one more to spare for a block the old state may
+            // render between this and the new one being published. A rendered state is read on from the read
+            // position, where keepWindow has also placed a paused seek's sources.
+            const bool unrendered = !state.positioned.load();
+            for (const auto &source : state.trackSources)
+            {
+                if (!source || !source->chainPrepared)
+                {
+                    continue;
+                }
+                const int block = sourceSamplesPerBlock(*source);
+                const bool buffered =
+                    unrendered ? source->buffered->isBufferedAt(sourcePositionAt(*source, clockSamples), 2 * block) : source->buffered->isBuffered(block);
+                if (!buffered)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        int MixPlaybackEngine::sourceSamplesPerBlock(const PlaybackTrackSource &source) const
+        {
+            if (!source.resampler || !source.reader)
+            {
+                return m_blockSize;
+            }
+            // What juce::ResamplingAudioSource::getNextAudioBlock asks its input for, with the ratio prepare() set.
+            return juce::roundToInt(m_blockSize * source.reader->sampleRate / m_sampleRate) + 3;
+        }
+
+        void MixPlaybackEngine::releaseChain(PlaybackTrackSource &source)
+        {
+            source.bufferReady.store(false);
+            waitForAudioThreadToLeave();
+            source.getAudioSource()->releaseResources();
+            source.chainPrepared = false;
+            source.needsPlacement.store(false);
+        }
+
+        bool MixPlaybackEngine::waitForWindow()
+        {
+            const auto ticket = m_windowRequested.fetch_add(1) + 1;
+            m_readAheadThread.moveToFrontOfQueue(&m_windowKeeper);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{kWindowWaitMs};
+            while (m_windowServed.load() < ticket)
+            {
+                if (std::chrono::steady_clock::now() >= deadline)
+                {
+                    spdlog::warn("[PlaybackEngine] The read-ahead window was not ready within {} ms; playback starts without it", kWindowWaitMs);
+                    return false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+            return true;
+        }
+
+        void MixPlaybackEngine::waitForAudioThreadToLeave() const
+        {
+            // A callback that started before bufferReady was cleared may still be reading; one that starts after
+            // cannot, because it reads bufferReady after setting m_inCallback (both sequentially consistent).
+            if (!m_inCallback.load())
+            {
+                return;
+            }
+            const auto seen = m_callbacksCompleted.load();
+            while (m_inCallback.load() && m_callbacksCompleted.load() == seen)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds{200});
+            }
+        }
+
+        juce::int64 MixPlaybackEngine::clockToRenderFrom(const PlaybackState &state) const
+        {
+            if (m_pendingSeek.load())
+            {
+                const auto target = std::clamp(Duration_t{m_targetPositionMs.load()}, Duration_t{0}, state.totalDuration);
+                return static_cast<juce::int64>((target.count() / 1000.0) * m_sampleRate);
+            }
+            return m_currentPositionSamples.load();
         }
 
         bool MixPlaybackEngine::loadMix(MixProjectLoader *mixLoader)
@@ -347,17 +811,8 @@ namespace jucyaudio
                 return false;
             }
 
-            // Atomic swap - replace current state with new state
-            auto oldState = m_currentPlaybackState.exchange(newState);
-
-            // Add old state to garbage for deferred deletion
-            if (oldState)
-            {
-                m_garbage.push_back(oldState);
-            }
-
-            // Attempt to collect garbage (free states that audio thread is done with)
-            collectGarbage();
+            // Swap in the new state; the old one is freed once nothing renders it.
+            retire(m_currentPlaybackState.exchange(newState));
 
             spdlog::info("[PlaybackEngine] loadMix -> Exit (success)");
             return true;
@@ -374,15 +829,7 @@ namespace jucyaudio
             spdlog::debug("[PlaybackEngine] unloadMixInternal -> Entry");
             m_isPaused = true;
 
-            // Atomic swap to null
-            auto oldState = m_currentPlaybackState.exchange(std::shared_ptr<PlaybackState>{nullptr});
-            if (oldState)
-            {
-                m_garbage.push_back(oldState);
-            }
-
-            // Collect garbage
-            collectGarbage();
+            retire(m_currentPlaybackState.exchange(std::shared_ptr<PlaybackState>{nullptr}));
 
             m_mixLoader = nullptr;
             m_currentPositionSamples = 0;
@@ -405,12 +852,7 @@ namespace jucyaudio
             auto newState = buildPlaybackState(m_mixLoader);
             if (newState)
             {
-                auto oldState = m_currentPlaybackState.exchange(newState);
-                if (oldState)
-                {
-                    m_garbage.push_back(oldState);
-                }
-                collectGarbage();
+                retire(m_currentPlaybackState.exchange(newState));
             }
         }
 
@@ -418,51 +860,21 @@ namespace jucyaudio
         {
             m_currentPositionSamples = positionSamples;
 
-            // Reposition all track sources using PlaybackState
-            for (size_t i = 0; i < state.trackSources.size(); ++i)
+            for (auto &source : state.trackSources)
             {
-                auto &source = state.trackSources[i];
-
-                if (source->mixTrackIndex >= state.trackStartTimes.size())
+                if (!source)
                 {
                     continue;
                 }
-
-                Duration_t trackStartMs = state.trackStartTimes[source->mixTrackIndex];
-                juce::int64 trackStartSamples = static_cast<juce::int64>((trackStartMs.count() / 1000.0) * m_sampleRate);
-
-                if (positionSamples >= trackStartSamples)
+                if (source->bufferReady.load())
                 {
-                    juce::int64 positionInTrack = positionSamples - trackStartSamples;
-
-                    juce::int64 positionInSourceSamples = 0;
-                    if (source->reader)
-                    {
-                        // Account for cueStart when calculating file position
-                        positionInSourceSamples = static_cast<juce::int64>(positionInTrack * source->reader->sampleRate / m_sampleRate);
-                        positionInSourceSamples = std::max(juce::int64(0), positionInSourceSamples + source->cueStartSamples);
-                    }
-
-                    source->currentPositionInSourceSamples = positionInSourceSamples;
-
-                    if (source->readerSource)
-                    {
-                        source->readerSource->setNextReadPosition(positionInSourceSamples);
-                    }
-                    // Note: ResamplingAudioSource's internal buffer is not reset here.
-                    // prepareToPlay() would reset it but is not RT-safe (allocates).
-                    // This may cause brief interpolation artifacts (~one block) on seek.
-                    // If testers flag this, consider moving seek handling to UI thread.
+                    placeSource(*source, positionSamples);
+                    source->needsPlacement.store(false);
                 }
                 else
                 {
-                    // Before this track starts - position at cueStart (or 0 if negative cueStart)
-                    juce::int64 initialPosition = std::max(juce::int64(0), source->cueStartSamples);
-                    source->currentPositionInSourceSamples = initialPosition;
-                    if (source->readerSource)
-                    {
-                        source->readerSource->setNextReadPosition(initialPosition);
-                    }
+                    // Not readable yet: recorded, and placed by the audio thread when it enters the window.
+                    source->currentPositionInSourceSamples = sourcePositionAt(*source, positionSamples);
                 }
             }
         }
@@ -472,6 +884,8 @@ namespace jucyaudio
             // Lock-free seek: just set atomic flags, audio thread will apply the seek
             m_targetPositionMs = positionMs.count();
             m_pendingSeek = true;
+            // The window keeper runs now rather than at its next turn, to prepare the sources around the target.
+            m_readAheadThread.moveToFrontOfQueue(&m_windowKeeper);
         }
 
         Duration_t MixPlaybackEngine::getPosition() const
@@ -489,7 +903,16 @@ namespace jucyaudio
             if (!shouldPause)
             {
                 if (auto state = m_currentPlaybackState.load())
+                {
                     state->stopWarm();
+                    // The keeper fills the window where the first blocks read it, so playback does not start with a
+                    // gap; this waits for it, bounded. Sources already ready keep their place, also when this is an
+                    // unpause while playing (a seek through playMixFrom): only the audio thread moves those.
+                    if (m_isPrepared.load())
+                    {
+                        std::ignore = waitForWindow();
+                    }
+                }
             }
 
             m_isPaused = shouldPause;
@@ -501,8 +924,12 @@ namespace jucyaudio
 
             auto currentPos = m_currentPositionSamples.load();
 
-            m_sampleRate = sampleRate;
-            m_blockSize = samplesPerBlockExpected;
+            {
+                // The window keeper reads both under this mutex.
+                std::lock_guard windowLock{m_windowMutex};
+                m_sampleRate = sampleRate;
+                m_blockSize = samplesPerBlockExpected;
+            }
             m_isPrepared = true;
 
             // Pre-allocate scratch buffer for audio callback (stereo, block size)
@@ -516,12 +943,7 @@ namespace jucyaudio
                 auto newState = buildPlaybackState(m_mixLoader);
                 if (newState)
                 {
-                    auto oldState = m_currentPlaybackState.exchange(newState);
-                    if (oldState)
-                    {
-                        m_garbage.push_back(oldState);
-                    }
-                    collectGarbage();
+                    retire(m_currentPlaybackState.exchange(newState));
                 }
 
                 if (currentPos > 0)
@@ -535,23 +957,50 @@ namespace jucyaudio
         {
             const juce::ScopedLock lock(m_critSec);
 
-            auto state = m_currentPlaybackState.load();
-            if (state)
             {
-                for (auto &source : state->trackSources)
+                std::lock_guard windowLock{m_windowMutex};
+                // Under the lock, so the keeper cannot prepare a source again between this loop and the flag.
+                m_isPrepared = false;
+                if (const auto state = m_currentPlaybackState.load())
                 {
-                    if (source && source->getAudioSource())
+                    for (auto &source : state->trackSources)
                     {
-                        source->getAudioSource()->releaseResources();
+                        if (source && source->chainPrepared)
+                        {
+                            if (source->filling)
+                            {
+                                // The keeper is reading into it with no lock held; it releases it when the read
+                                // returns. Waiting here would hold the device call for as long as the read takes.
+                                source->bufferReady.store(false);
+                                continue;
+                            }
+                            releaseChain(*source);
+                        }
                     }
                 }
             }
-
-            m_isPrepared = false;
+            // And the retired states, which hold their buffers until they are freed.
+            collectGarbage(true);
         }
 
         void MixPlaybackEngine::getNextAudioBlock(const juce::AudioSourceChannelInfo &bufferToFill)
         {
+            // For the window keeper, which must not release a buffer this callback may be reading.
+            struct CallbackScope
+            {
+                MixPlaybackEngine &engine;
+                explicit CallbackScope(MixPlaybackEngine &e)
+                    : engine{e}
+                {
+                    engine.m_inCallback.store(true);
+                }
+                ~CallbackScope()
+                {
+                    engine.m_inCallback.store(false);
+                    engine.m_callbacksCompleted.fetch_add(1);
+                }
+            } callbackScope{*this};
+
             // No m_mixLoader check here: it is a plain pointer the message thread writes, and reading it
             // on this thread was a data race (#102). The published state answers the same question - it
             // is null exactly when no mix is loaded (unloadMixInternal swaps it out before clearing the
@@ -570,21 +1019,28 @@ namespace jucyaudio
                 bufferToFill.clearActiveBufferRegion();
                 return;
             }
+            if (m_inCallbackForTest)
+            {
+                m_inCallbackForTest();
+            }
 
             bufferToFill.clearActiveBufferRegion();
 
-            // Only this thread moves the sources of a published state, so neither step takes a lock. A state
-            // rendered for the first time is placed at the clock first; then a pending seek, if any, moves it.
+            // Only this thread moves the sources of a published state, so this takes no lock. A state rendered for
+            // the first time is placed at the clock, or at a pending seek's target if there is one: placed once, so
+            // a buffer filled at the target (setPaused, a rebuild) is not first moved away from it.
             // exchange, not load-then-store, so a seek requested while this one is applied is not lost.
-            if (!state->positioned)
+            const bool seek = m_pendingSeek.exchange(false);
+            if (!state->positioned.load() || seek)
             {
-                state->positioned = true;
-                setPositionInternal(*state, m_currentPositionSamples.load());
-            }
-            if (m_pendingSeek.exchange(false))
-            {
-                const auto target = std::clamp(Duration_t{m_targetPositionMs.load()}, Duration_t{0}, state->totalDuration);
-                setPositionInternal(*state, static_cast<juce::int64>((target.count() / 1000.0) * m_sampleRate));
+                state->positioned.store(true);
+                auto clock = m_currentPositionSamples.load();
+                if (seek)
+                {
+                    const auto target = std::clamp(Duration_t{m_targetPositionMs.load()}, Duration_t{0}, state->totalDuration);
+                    clock = static_cast<juce::int64>((target.count() / 1000.0) * m_sampleRate);
+                }
+                setPositionInternal(*state, clock);
             }
 
             juce::int64 startSample = m_currentPositionSamples.load();
@@ -656,6 +1112,16 @@ namespace jucyaudio
                 if (!source || !source->trackInfo || !source->reader)
                 {
                     continue;
+                }
+
+                // Outside the window, or not yet prepared: nothing to read, and nothing read from the file here.
+                if (!source->bufferReady.load())
+                {
+                    continue;
+                }
+                if (source->needsPlacement.exchange(false))
+                {
+                    placeSource(*source, startSample);
                 }
 
                 const MixTrack &mixTrack = source->mixTrack;

@@ -588,6 +588,74 @@ namespace jucyaudio
                 }
                 return misplaced;
             }
+
+            /// @brief The mix rows whose buffers are prepared, comma separated, in mix order (#151).
+            static std::string preparedSources(MixPlaybackEngine &engine)
+            {
+                std::lock_guard windowLock{engine.m_windowMutex};
+                std::string rows;
+                if (const auto state = engine.m_currentPlaybackState.load())
+                {
+                    for (const auto &source : state->trackSources)
+                    {
+                        if (source && source->chainPrepared)
+                        {
+                            rows += std::format("{}{}", rows.empty() ? "" : ",", source->mixTrackIndex);
+                        }
+                    }
+                }
+                return rows;
+            }
+
+            /// @brief Where each ready source reads next in its file, as row:position, in mix order (#151).
+            static std::string readPositions(const MixPlaybackEngine &engine)
+            {
+                std::string rows;
+                if (const auto state = engine.m_currentPlaybackState.load())
+                {
+                    for (const auto &source : state->trackSources)
+                    {
+                        if (source && source->bufferReady.load())
+                        {
+                            rows += std::format("{}{}:{}", rows.empty() ? "" : ",", source->mixTrackIndex, source->buffered->getReadPosition());
+                        }
+                    }
+                }
+                return rows;
+            }
+
+            /// @brief Whether a state being built during playback waits to be published (#151). Takes no lock.
+            static bool hasPending(const MixPlaybackEngine &engine)
+            {
+                return engine.m_pendingState.load() != nullptr;
+            }
+
+            /// @brief How many retired states the engine still holds (#151). Message thread.
+            static size_t retiredStates(const MixPlaybackEngine &engine)
+            {
+                return engine.m_garbage.size();
+            }
+
+            /// @brief Runs `hook` in the keeper's turn, under m_windowMutex, before it chooses the window; empty to clear.
+            static void setInTurn(MixPlaybackEngine &engine, std::function<void()> hook)
+            {
+                std::lock_guard windowLock{engine.m_windowMutex};
+                engine.m_inTurnForTest = std::move(hook);
+            }
+
+            /// @brief Runs `hook` where the keeper reads, without m_windowMutex, before it fills; empty to clear.
+            /// The keeper takes it under the lock, so it applies from the next turn.
+            static void setInRead(MixPlaybackEngine &engine, std::function<void()> hook)
+            {
+                std::lock_guard windowLock{engine.m_windowMutex};
+                engine.m_inReadForTest = std::move(hook);
+            }
+
+            /// @brief Runs `hook` in the audio callback once it is in flight. Only while no callback runs.
+            static void setInCallback(MixPlaybackEngine &engine, std::function<void()> hook)
+            {
+                engine.m_inCallbackForTest = std::move(hook);
+            }
         };
     } // namespace audio
 
@@ -15305,6 +15373,982 @@ namespace jucyaudio
 
                     engine.setPaused(true);
                     engine.releaseResources();
+                }
+            }
+
+            // --- 7b. Sources are read through a buffer the read-ahead thread fills, for a window of them (#151) ---
+            //
+            // The audio thread used to read and decode every playing file itself, and every source of the mix was
+            // prepared up front. Now each source reads from a ReadAheadSource the engine's read-ahead thread fills,
+            // without a lock on the audio thread, and only the sources playing and the next two to start are
+            // prepared. One-second ramps, each its own level, so a sample read from the wrong file, the wrong place
+            // or not at all is told apart from the right one. Blocks are rendered at about the real-time rate.
+            {
+                using Engine = audio::MixPlaybackEngineTestAccess;
+                constexpr int kRampFiles = 5;
+                constexpr int kRampSamples = 44100;
+                constexpr int kCueMs = 100;
+                constexpr int kSegmentMs = 900;
+                constexpr int kBlock = 512;
+                // Sample n of ramp k (1-based) holds base(k) + 4 * (n % 1000): a step of four, so a one-sample slip
+                // shows even where rows overlap and their samples add up.
+                const auto rampValue = [](int k, juce::int64 n)
+                {
+                    return 4000 * k + 4 * static_cast<int>(n % 1000);
+                };
+
+                // A mono 16-bit WAV of ramp k, `samples` long, at `rate`.
+                const auto writeRamp = [&rampValue](const std::filesystem::path &path, int k, int rate, int samples)
+                {
+                    std::ofstream out{path, std::ios::binary};
+                    const auto u32 = [&out](uint32_t v)
+                    {
+                        const unsigned char bytes[4]{static_cast<unsigned char>(v & 0xFF),
+                            static_cast<unsigned char>((v >> 8) & 0xFF),
+                            static_cast<unsigned char>((v >> 16) & 0xFF),
+                            static_cast<unsigned char>((v >> 24) & 0xFF)};
+                        out.write(reinterpret_cast<const char *>(bytes), 4);
+                    };
+                    const auto u16 = [&out](uint16_t v)
+                    {
+                        const unsigned char bytes[2]{static_cast<unsigned char>(v & 0xFF), static_cast<unsigned char>((v >> 8) & 0xFF)};
+                        out.write(reinterpret_cast<const char *>(bytes), 2);
+                    };
+                    out.write("RIFF", 4);
+                    u32(36 + samples * 2);
+                    out.write("WAVEfmt ", 8);
+                    u32(16);
+                    u16(1);
+                    u16(1);
+                    u32(rate);
+                    u32(rate * 2);
+                    u16(2);
+                    u16(16);
+                    out.write("data", 4);
+                    u32(samples * 2);
+                    for (int n = 0; n < samples; ++n)
+                    {
+                        u16(static_cast<uint16_t>(rampValue(k, n)));
+                    }
+                    return out.good();
+                };
+                const auto rampDir = workRoot / "Ramps";
+                std::filesystem::create_directories(rampDir, ec);
+                bool written = !ec;
+                for (int k = 1; k <= kRampFiles && written; ++k)
+                {
+                    written = writeRamp(rampDir / std::format("ramp{}.wav", k), k, 44100, kRampSamples);
+                }
+                // One second of ramp 1 at 96 kHz, alone in its folder, so the same loader plays it.
+                const auto ramp96Dir = workRoot / "Ramps96";
+                std::filesystem::create_directories(ramp96Dir, ec);
+                written = written && !ec && writeRamp(ramp96Dir / "ramp1.wav", 1, 96000, 96000);
+
+                // A loader filled directly: these rows need no database, only a folder their paths resolve under.
+                // Row k plays ramp k+1 from its cue point, with the attach points given.
+                struct RampMixLoader final : audio::MixProjectLoader
+                {
+                    RampMixLoader(FolderId folderId, const std::vector<std::pair<int, int>> &attach)
+                    {
+                        m_trackInfos.reserve(attach.size());
+                        for (int k = 1; k <= static_cast<int>(attach.size()); ++k)
+                        {
+                            TrackInfo info{};
+                            info.trackId = 9150 + k;
+                            info.folderId = folderId;
+                            info.filename = std::format("ramp{}.wav", k);
+                            info.duration = Duration_t{1000};
+                            info.samplerate = 44100;
+                            m_trackInfos.push_back(info);
+
+                            MixTrack row{};
+                            row.trackId = info.trackId;
+                            row.orderInMix = k - 1;
+                            row.cueStart = Duration_t{kCueMs};
+                            row.attachFrom = Duration_t{attach[k - 1].first};
+                            row.attachTo = Duration_t{attach[k - 1].second};
+                            m_mixTracks.push_back(row);
+                        }
+                        for (const auto &info : m_trackInfos)
+                        {
+                            m_trackInfosMap[info.trackId] = &info;
+                        }
+                    }
+                };
+
+                // Rows back to back: each starts where the one before ends.
+                const std::vector<std::pair<int, int>> sequential(kRampFiles, {kCueMs, kCueMs + kSegmentMs});
+
+                const auto rampFolder = written ? db.getFolderDatabase().findOrCreateFolderByPath(rampDir) : FolderId{-1};
+                const auto ramp96Folder = written ? db.getFolderDatabase().findOrCreateFolderByPath(ramp96Dir) : FolderId{-1};
+                report.check(rampFolder > 0 && ramp96Folder > 0, "#151: the ramp fixtures are written and their folders resolve");
+
+                struct Tally
+                {
+                    int blocks{0};
+                    int silentBlocks{0};
+                    int wrongSamples{0};
+                    std::string firstWrong;
+
+                    bool clean() const
+                    {
+                        return silentBlocks == 0 && wrongSamples == 0;
+                    }
+                    std::string describe() const
+                    {
+                        return std::format(
+                            "{} blocks, {} silent, {} wrong{}{}", blocks, silentBlocks, wrongSamples, firstWrong.empty() ? "" : ", ", firstWrong);
+                    }
+                };
+
+                // One engine over one ramp mix at 44.1 kHz, and what it must play.
+                struct RampPlayer
+                {
+                    RampMixLoader loader;
+                    audio::MixPlaybackEngine engine;
+                    juce::AudioBuffer<float> buffer{2, kBlock};
+                    std::vector<juce::int64> starts;
+                    juce::int64 segment{0};
+                    juce::int64 cue{0};
+                    juce::int64 mixEnd{0};
+                    bool loaded{false};
+
+                    RampPlayer(FolderId folder, const std::vector<std::pair<int, int>> &attach)
+                        : loader{folder, attach}
+                    {
+                        constexpr double kRate{44100.0};
+                        segment = static_cast<juce::int64>(kSegmentMs * kRate / 1000.0);
+                        cue = static_cast<juce::int64>(kCueMs * kRate / 1000.0);
+                        for (const auto start : database::calculateMixTrackStarts(loader.getMixTracks()))
+                        {
+                            starts.push_back(static_cast<juce::int64>((start.count() / 1000.0) * kRate));
+                            mixEnd = std::max(mixEnd, starts.back() + segment);
+                        }
+                        engine.prepareToPlay(kBlock, kRate);
+                        loaded = engine.loadMix(&loader);
+                    }
+                };
+
+                // What the sample at mix clock c must be: every row playing there, each from its cue point.
+                const auto expectedAt = [&](const RampPlayer &player, juce::int64 c)
+                {
+                    int value = 0;
+                    for (size_t k = 0; k < player.starts.size(); ++k)
+                    {
+                        if (c >= player.starts[k] && c < player.starts[k] + player.segment)
+                        {
+                            value += rampValue(static_cast<int>(k) + 1, c - player.starts[k] + player.cue);
+                        }
+                    }
+                    return value;
+                };
+
+                // Renders one block and compares it with the ramps. The block starts where the clock is after it,
+                // less its length, so a seek applied at its start is accounted for; at the end of the mix, where the
+                // clock stops, it starts where the clock was before it. No sample the mix plays is zero,
+                // so a zero is a buffer not filled in time and counts the block as silent; any other mismatch is a
+                // sample read from the wrong place or missing a row.
+                const auto renderAndCompare = [&](RampPlayer &player, Tally &tally)
+                {
+                    const juce::AudioSourceChannelInfo block{&player.buffer, 0, kBlock};
+                    const auto before = Engine::clock(player.engine);
+                    player.engine.getNextAudioBlock(block);
+                    const auto after = Engine::clock(player.engine);
+                    const auto from = after == player.mixEnd ? before : after - kBlock;
+                    bool silent = false;
+                    for (int i = 0; i < kBlock && from + i < player.mixEnd; ++i)
+                    {
+                        const auto got = static_cast<int>(std::lround(player.buffer.getSample(0, i) * 32768.0f));
+                        const auto expected = expectedAt(player, from + i);
+                        if (got == 0)
+                        {
+                            silent = true;
+                        }
+                        else if (std::abs(got - expected) > 2)
+                        {
+                            ++tally.wrongSamples;
+                            if (tally.firstWrong.empty())
+                            {
+                                tally.firstWrong = std::format("clock {}: {} instead of {}", from + i, got, expected);
+                            }
+                        }
+                    }
+                    ++tally.blocks;
+                    tally.silentBlocks += silent ? 1 : 0;
+                };
+                const auto pace = []
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{11});
+                };
+                const auto playUntil = [&](RampPlayer &player, juce::int64 clock)
+                {
+                    Tally tally;
+                    while (Engine::clock(player.engine) < clock)
+                    {
+                        pace();
+                        renderAndCompare(player, tally);
+                    }
+                    return tally;
+                };
+                const auto waitForPrepared = [&](RampPlayer &player, const std::string &rows)
+                {
+                    for (int i = 0; i < 100 && Engine::preparedSources(player.engine) != rows; ++i)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                    }
+                    return Engine::preparedSources(player.engine);
+                };
+                // Waits for `flag`, for at most two seconds; says whether it came.
+                const auto waitFor = [](const std::atomic<bool> &flag)
+                {
+                    for (int i = 0; i < 400 && !flag.load(); ++i)
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                    }
+                    return flag.load();
+                };
+                // A hook that says it was entered and then holds its thread until released.
+                struct Gate
+                {
+                    std::atomic<bool> entered{false};
+                    std::atomic<bool> open{false};
+                    std::function<void()> hook()
+                    {
+                        return [this]
+                        {
+                            entered.store(true);
+                            for (int i = 0; i < 2000 && !open.load(); ++i)
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                            }
+                        };
+                    }
+                };
+
+                if (rampFolder > 0)
+                {
+                    RampPlayer player{rampFolder, sequential};
+                    auto &engine = player.engine;
+                    const auto segment = player.segment;
+                    if (!player.loaded)
+                    {
+                        report.check(false, "#151: the ramp mix loads into a playback engine");
+                    }
+                    else
+                    {
+                        report.check(engine.getTotalDuration().count() == kRampFiles * kSegmentMs,
+                            std::format("#151: the ramp mix is {} ms long (says {})", kRampFiles * kSegmentMs, engine.getTotalDuration().count()));
+                        report.check(Engine::preparedSources(engine).empty(),
+                            std::format("#151: while paused, loading a mix prepares no buffer (prepared: '{}')", Engine::preparedSources(engine)));
+
+                        // Starting playback fills the buffers the first blocks read, before the first block.
+                        engine.setPaused(false);
+                        report.check(Engine::preparedSources(engine) == "0,1,2",
+                            std::format("#151: starting playback prepares the playing source and those starting within two seconds (prepared: '{}')",
+                                Engine::preparedSources(engine)));
+                        Tally first;
+                        renderAndCompare(player, first);
+                        report.check(first.clean(), std::format("#151: and the first block plays the first ramp from its cue point ({})", first.describe()));
+
+                        // Through two transitions at the real-time rate. Every source that starts here was prepared
+                        // by the window keeper.
+                        const auto run = playUntil(player, segment * 2 + segment / 2);
+                        report.check(
+                            run.clean(), std::format("#151: across two track changes every ramp plays from its cue point, gapless ({})", run.describe()));
+                        const auto windowMid = waitForPrepared(player, "2,3,4");
+                        report.check(windowMid == "2,3,4",
+                            std::format("#151: in the third track, the two that ended are released and the two starting within two seconds are prepared "
+                                        "(prepared: '{}')",
+                                windowMid));
+
+                        // Into the fourth track, which the keeper prepared while the second played and which no seek
+                        // has placed since.
+                        const auto intoFourth = playUntil(player, segment * 3 + segment / 4);
+                        report.check(intoFourth.clean(),
+                            std::format("#151: and the fourth track, prepared by the keeper, starts from its cue point ({})", intoFourth.describe()));
+
+                        // The keeper stalled in its turn, holding m_windowMutex: the audio thread copies what is
+                        // buffered without waiting for it. The callback runs with a deadline; one that blocks fails
+                        // the check, and the keeper is let go before the callback is waited for, so the suite goes on.
+                        {
+                            Gate stall;
+                            Engine::setInTurn(engine, stall.hook());
+                            const bool stalled = waitFor(stall.entered);
+                            Tally duringStall;
+                            auto callback = std::async(std::launch::async,
+                                [&]
+                                {
+                                    renderAndCompare(player, duringStall);
+                                });
+                            const bool returned = callback.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+                            if (!returned)
+                            {
+                                stall.open.store(true);
+                            }
+                            callback.wait();
+
+                            // Control calls while it is held: a resume and a rebuild each wait for the window, but
+                            // only so long. (The gate lets go by itself after ten seconds, so an unbounded wait shows
+                            // as a slow call here rather than a hung suite.)
+                            const auto timed = [](const auto &call)
+                            {
+                                const auto started = std::chrono::steady_clock::now();
+                                call();
+                                return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                            };
+                            const auto resumeMs = timed(
+                                [&engine]
+                                {
+                                    engine.setPaused(true);
+                                    engine.setPaused(false);
+                                });
+                            const auto rebuildMs = timed(
+                                [&engine]
+                                {
+                                    engine.recalculateTrackPositions();
+                                });
+                            stall.open.store(true);
+                            Engine::setInTurn(engine, {});
+                            report.check(stalled && returned && duringStall.clean(),
+                                std::format("#151: while the read-ahead thread is held in its turn, holding the window lock, the audio callback still returns "
+                                            "at once with "
+                                            "the buffered samples (held: {}, returned: {}, {})",
+                                    stalled,
+                                    returned,
+                                    duringStall.describe()));
+                            report.check(resumeMs < 1000 && rebuildMs < 1000,
+                                std::format("#151: and a pause and resume, and a rebuild, each return within a second ({} ms and {} ms)", resumeMs, rebuildMs));
+                            const auto windowAfterStall = waitForPrepared(player, "3,4");
+                            report.check(windowAfterStall == "3,4",
+                                std::format(
+                                    "#151: once the read-ahead thread goes on, the rebuilt state's window is prepared (prepared: '{}')", windowAfterStall));
+                            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                        }
+
+                        // A seek forward within a source's buffer plays at once; a seek to a released source plays no
+                        // wrong sample and recovers within twenty blocks (a quarter second).
+                        const auto afterSeek = [&](Duration_t target, int blocks)
+                        {
+                            engine.setPosition(target);
+                            Tally tally;
+                            int silentFirst = 0;
+                            for (int i = 0; i < blocks; ++i)
+                            {
+                                pace();
+                                const auto silentBefore = tally.silentBlocks;
+                                renderAndCompare(player, tally);
+                                silentFirst += (tally.silentBlocks > silentBefore && silentFirst == i) ? 1 : 0;
+                            }
+                            return std::pair{tally, silentFirst};
+                        };
+                        const auto [forward, forwardSilent] = afterSeek(Duration_t{3 * kSegmentMs + 600}, 10);
+                        report.check(forward.clean(), std::format("#151: a seek forward within a buffered source plays at once ({})", forward.describe()));
+                        const auto [back, backSilent] = afterSeek(Duration_t{200}, 40);
+                        report.check(back.wrongSamples == 0 && back.silentBlocks == backSilent && backSilent <= 20,
+                            std::format("#151: a seek back to a released source plays the right samples once it is filled ({} silent blocks first, {})",
+                                backSilent,
+                                back.describe()));
+                        const auto windowBack = waitForPrepared(player, "0,1,2");
+                        report.check(windowBack == "0,1,2", std::format("#151: and the window follows it (prepared: '{}')", windowBack));
+
+                        // An unpause while playing (playMixFrom seeks and calls setPaused(false) without pausing)
+                        // with a callback in flight: no ready source is moved off the audio thread.
+                        {
+                            Gate inFlight;
+                            Engine::setInCallback(engine, inFlight.hook());
+                            Tally held;
+                            auto callback = std::async(std::launch::async,
+                                [&]
+                                {
+                                    renderAndCompare(player, held);
+                                });
+                            const bool entered = waitFor(inFlight.entered);
+                            const auto before = Engine::readPositions(engine);
+                            engine.setPosition(Duration_t{450});
+                            auto unpause = std::async(std::launch::async,
+                                [&engine]
+                                {
+                                    engine.setPaused(false);
+                                });
+                            const bool unpaused = unpause.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+                            const auto after = Engine::readPositions(engine);
+                            inFlight.open.store(true);
+                            callback.wait();
+                            unpause.wait();
+                            Engine::setInCallback(engine, {});
+                            report.check(entered && unpaused && before == after,
+                                std::format("#151: unpausing while playing, with a callback in flight, returns and moves no ready source "
+                                            "(in flight: {}, returned: {}, '{}' -> '{}')",
+                                    entered,
+                                    unpaused,
+                                    before,
+                                    after));
+                        }
+
+                        // A pause and a resume to a seek outside the window while a callback that began before the
+                        // pause is still in flight. The keeper must not release a source under that callback, so it
+                        // waits for it; the resume waits for the keeper only so long, then plays from the target
+                        // once the keeper has gone on.
+                        {
+                            Gate inFlight;
+                            Engine::setInCallback(engine, inFlight.hook());
+                            Tally held;
+                            auto callback = std::async(std::launch::async,
+                                [&]
+                                {
+                                    renderAndCompare(player, held);
+                                });
+                            const bool entered = waitFor(inFlight.entered);
+                            engine.setPaused(true);
+                            engine.setPosition(Duration_t{4 * kSegmentMs + 300});
+                            auto resume = std::async(std::launch::async,
+                                [&engine]
+                                {
+                                    engine.setPaused(false);
+                                });
+                            const bool returnedWhileHeld = resume.wait_for(std::chrono::seconds{1}) == std::future_status::ready;
+                            inFlight.open.store(true);
+                            callback.wait();
+                            resume.wait();
+                            Engine::setInCallback(engine, {});
+                            report.check(entered && returnedWhileHeld,
+                                std::format("#151: a resume whose window needs a source released under a callback in flight returns within a "
+                                            "second (in flight: {}, returned: {})",
+                                    entered,
+                                    returnedWhileHeld));
+                            Tally resumed;
+                            int silentFirst = 0;
+                            for (int i = 0; i < 20; ++i)
+                            {
+                                pace();
+                                const auto silentBefore = resumed.silentBlocks;
+                                renderAndCompare(player, resumed);
+                                silentFirst += (resumed.silentBlocks > silentBefore && silentFirst == i) ? 1 : 0;
+                            }
+                            report.check(resumed.wrongSamples == 0 && resumed.silentBlocks == silentFirst && silentFirst <= 10,
+                                std::format("#151: and then plays from the seek target ({} silent blocks first, {})", silentFirst, resumed.describe()));
+                        }
+
+                        // Paused, moved, and started again: the fill happens at the target, so nothing is silent.
+                        engine.setPaused(true);
+                        engine.setPosition(Duration_t{kSegmentMs + 450});
+                        engine.setPaused(false);
+                        Tally resumed;
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            renderAndCompare(player, resumed);
+                        }
+                        report.check(resumed.clean(),
+                            std::format("#151: starting playback after a seek while paused plays from the target at once ({})", resumed.describe()));
+
+                        // Played on, paused, and moved back within the same source. Its buffer holds what follows the
+                        // position it had read to, not the target: the keeper places it at the target and fills it
+                        // there before playback starts.
+                        std::ignore = playUntil(player, Engine::clock(engine) + 10 * kBlock);
+                        engine.setPaused(true);
+                        engine.setPosition(Duration_t{kSegmentMs + 150});
+                        engine.setPaused(false);
+                        Tally movedBack;
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            renderAndCompare(player, movedBack);
+                        }
+                        report.check(movedBack.clean(),
+                            std::format("#151: starting playback after a seek back within the same source while paused plays from the target at "
+                                        "once ({})",
+                                movedBack.describe()));
+
+                        // A state rebuilt during playback is filled before it is published, and the one it replaced
+                        // is freed, with its buffers, once nothing holds it: at once, or by the keeper's next turn if
+                        // the keeper was in one with it.
+                        const auto waitForRetired = [&engine]
+                        {
+                            for (int i = 0; i < 100 && Engine::retiredStates(engine) != 0; ++i)
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                            }
+                            return Engine::retiredStates(engine);
+                        };
+                        engine.recalculateTrackPositions();
+                        const auto retiredAfterRebuild = waitForRetired();
+                        report.check(retiredAfterRebuild == 0,
+                            std::format("#151: a rebuild during playback frees the state it replaced ({} retired states held)", retiredAfterRebuild));
+                        Tally rebuilt;
+                        for (int i = 0; i < 5; ++i)
+                        {
+                            renderAndCompare(player, rebuilt);
+                        }
+                        report.check(rebuilt.clean(), std::format("#151: and the rebuilt state plays on without a gap ({})", rebuilt.describe()));
+
+                        engine.recalculateTrackPositions();
+                        engine.setPaused(true);
+                        engine.releaseResources();
+                        const auto retiredAfterRelease = waitForRetired();
+                        // A buffer the keeper was reading into when the device was released is released by the keeper
+                        // when that read returns, so this waits for it as for any change to the window.
+                        const auto preparedAfterRelease = waitForPrepared(player, "");
+                        report.check(preparedAfterRelease.empty() && retiredAfterRelease == 0,
+                            std::format("#151: releasing the device after a rebuild releases every buffer (prepared: '{}', {} retired states held)",
+                                preparedAfterRelease,
+                                retiredAfterRelease));
+                        engine.prepareToPlay(kBlock, 44100.0);
+                        engine.setPaused(false);
+                        engine.recalculateTrackPositions();
+                        engine.unloadMix();
+                        const auto retiredAfterUnload = waitForRetired();
+                        report.check(retiredAfterUnload == 0,
+                            std::format("#151: and unloading after a rebuild frees every state ({} retired states held)", retiredAfterUnload));
+                        engine.releaseResources();
+                    }
+
+                    // Attach points can make a later row start earlier than rows ahead of it, and several rows start
+                    // together: here rows 1 and 2 both start at 400 ms and row 3 at 200 ms. Every row starting within
+                    // the window's lookahead is prepared, whatever its row and however many start at once.
+                    {
+                        RampPlayer attached{rampFolder, {{kCueMs, 500}, {kCueMs, kCueMs}, {kCueMs, kCueMs}, {300, kCueMs}}};
+                        const auto startsMs = database::calculateMixTrackStarts(attached.loader.getMixTracks());
+                        const auto startAt = [&startsMs](size_t row)
+                        {
+                            return row < startsMs.size() ? startsMs[row].count() : -1;
+                        };
+                        report.check(startAt(1) == 400 && startAt(2) == 400 && startAt(3) == 200,
+                            std::format("#151: the attach fixture starts rows 1 and 2 together and row 3 before them ({} ms, {} ms, {} ms)",
+                                startAt(1),
+                                startAt(2),
+                                startAt(3)));
+                        if (attached.loaded)
+                        {
+                            attached.engine.setPaused(false);
+                            report.check(Engine::preparedSources(attached.engine) == "0,1,2,3",
+                                std::format("#151: and starting playback prepares all three (prepared: '{}')", Engine::preparedSources(attached.engine)));
+                            const auto played = playUntil(attached, attached.mixEnd);
+                            report.check(played.clean(), std::format("#151: and the whole mix plays, overlaps included, gapless ({})", played.describe()));
+                            attached.engine.setPaused(true);
+                            attached.engine.releaseResources();
+                        }
+                    }
+
+                    // At a device rate the files do not have, each source goes through a resampler that holds input
+                    // ahead of its output. A pause and a resume without a seek must not move its input back: the
+                    // output then matches playback that was never paused, sample for sample.
+                    {
+                        const auto renderAt48k = [&](bool pauseHalfway)
+                        {
+                            RampMixLoader loader{rampFolder, sequential};
+                            audio::MixPlaybackEngine engine48k;
+                            engine48k.prepareToPlay(kBlock, 48000.0);
+                            std::vector<float> out;
+                            if (!engine48k.loadMix(&loader))
+                            {
+                                return out;
+                            }
+                            engine48k.setPaused(false);
+                            juce::AudioBuffer<float> buffer{2, kBlock};
+                            const juce::AudioSourceChannelInfo block{&buffer, 0, kBlock};
+                            for (int i = 0; i < 70; ++i)
+                            {
+                                if (pauseHalfway && i == 35)
+                                {
+                                    engine48k.setPaused(true);
+                                    std::this_thread::sleep_for(std::chrono::milliseconds{30});
+                                    engine48k.setPaused(false);
+                                }
+                                pace();
+                                engine48k.getNextAudioBlock(block);
+                                out.insert(out.end(), buffer.getReadPointer(0), buffer.getReadPointer(0) + kBlock);
+                            }
+                            engine48k.setPaused(true);
+                            engine48k.releaseResources();
+                            return out;
+                        };
+                        const auto uninterrupted = renderAt48k(false);
+                        const auto paused = renderAt48k(true);
+                        size_t differing = 0;
+                        size_t silent = 0;
+                        for (size_t i = 0; i < std::min(uninterrupted.size(), paused.size()); ++i)
+                        {
+                            differing += std::abs(uninterrupted[i] - paused[i]) > 1.0e-6f ? 1 : 0;
+                            silent += uninterrupted[i] == 0.0f ? 1 : 0;
+                        }
+                        // A few zeros at the very start are the resampler's own run-in; more means nothing was played.
+                        report.check(uninterrupted.size() == 70 * kBlock && paused.size() == uninterrupted.size() && differing == 0 && silent < 16,
+                            std::format("#151: resampled from 44.1 to 48 kHz, a pause and a resume play exactly what uninterrupted playback plays "
+                                        "({} and {} samples, {} differ, {} silent)",
+                                uninterrupted.size(),
+                                paused.size(),
+                                differing,
+                                silent));
+                    }
+
+                    // At a device rate below the file's, a block takes more samples from the buffer than it plays:
+                    // 4096 at 44.1 kHz take 8919 of a 96 kHz file, more than the keeper reads in one turn. Starting
+                    // playback waits until the buffer holds them. Here the keeper's second read is held a tenth of a
+                    // second, and the first block must still play to its end.
+                    if (ramp96Folder > 0)
+                    {
+                        constexpr int kBigBlock = 4096;
+                        RampMixLoader loader{ramp96Folder, {{kCueMs, kCueMs + kSegmentMs}}};
+                        // Before the engine, so they outlive the keeper's last turn.
+                        std::atomic<int> reads{0};
+                        std::atomic<int> pendingTurns{0};
+                        std::atomic<bool> keeperRead{false};
+                        Gate keeperGate;
+                        Gate callbackGate;
+                        std::atomic<int> laterPendingTurns{0};
+                        Gate laterKeeperGate;
+                        audio::MixPlaybackEngine engine96k;
+                        engine96k.prepareToPlay(kBigBlock, 44100.0);
+                        if (!engine96k.loadMix(&loader))
+                        {
+                            report.check(false, "#151: the 96 kHz ramp loads into a playback engine");
+                        }
+                        else
+                        {
+                            Engine::setInRead(engine96k,
+                                [&reads]
+                                {
+                                    if (reads.fetch_add(1) == 1)
+                                    {
+                                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                                    }
+                                });
+                            engine96k.setPaused(false);
+                            juce::AudioBuffer<float> buffer{2, kBigBlock};
+                            engine96k.getNextAudioBlock(juce::AudioSourceChannelInfo{&buffer, 0, kBigBlock});
+                            // The quietest the ramp plays is about 0.12; past the resampler's run-in, anything below
+                            // 0.06 is the buffer running dry.
+                            int quiet = 0;
+                            for (int i = 64; i < kBigBlock; ++i)
+                            {
+                                quiet += std::abs(buffer.getSample(0, i)) < 0.06f ? 1 : 0;
+                            }
+                            // A rebuild during playback, published while the keeper is in a turn with it as the
+                            // pending state. A 4096-sample block here needs two reads, so the keeper's first turn with
+                            // the pending state prepares and reads it without serving the request, and its second is
+                            // held once it has taken the state. The clock moves on, the rebuild times out and
+                            // publishes, a callback on the published state is held in flight, and then the keeper goes
+                            // on: it must move no source the audio thread can now read.
+                            const auto holdKeeper = keeperGate.hook();
+                            Engine::setInTurn(engine96k,
+                                [&]
+                                {
+                                    if (Engine::hasPending(engine96k) && pendingTurns.fetch_add(1) == 1)
+                                    {
+                                        holdKeeper();
+                                    }
+                                });
+                            Engine::setInRead(engine96k,
+                                [&]
+                                {
+                                    if (keeperGate.open.load())
+                                    {
+                                        keeperRead.store(true);
+                                    }
+                                });
+                            auto rebuild = std::async(std::launch::async,
+                                [&engine96k]
+                                {
+                                    engine96k.recalculateTrackPositions();
+                                });
+                            const bool keeperHeld = waitFor(keeperGate.entered);
+                            const bool movedBeforePublish = Engine::hasPending(engine96k);
+                            for (int i = 0; i < 2; ++i)
+                            {
+                                engine96k.getNextAudioBlock(juce::AudioSourceChannelInfo{&buffer, 0, kBigBlock});
+                            }
+                            const bool published = rebuild.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+                            rebuild.wait();
+                            Engine::setInCallback(engine96k, callbackGate.hook());
+                            auto callback = std::async(std::launch::async,
+                                [&]
+                                {
+                                    engine96k.getNextAudioBlock(juce::AudioSourceChannelInfo{&buffer, 0, kBigBlock});
+                                });
+                            const bool inFlight = waitFor(callbackGate.entered);
+                            const auto before = Engine::readPositions(engine96k);
+                            keeperGate.open.store(true);
+                            const bool keeperWentOn = waitFor(keeperRead);
+                            const auto after = Engine::readPositions(engine96k);
+                            callbackGate.open.store(true);
+                            callback.wait();
+                            Engine::setInCallback(engine96k, {});
+                            Engine::setInTurn(engine96k, {});
+                            Engine::setInRead(engine96k, {});
+
+                            // A rebuild during playback that is ready in time, while the old state plays on: the new
+                            // state's first block starts where the clock is then, not where its source entered the
+                            // window, so it must be buffered from there. The keeper's second turn with the pending
+                            // state is held while the old state renders a block (8916 samples of the file), then let
+                            // go; the rebuild must finish within the wait, and the new state's first block play to
+                            // its end.
+                            const auto holdLaterKeeper = laterKeeperGate.hook();
+                            Engine::setInTurn(engine96k,
+                                [&]
+                                {
+                                    if (Engine::hasPending(engine96k) && laterPendingTurns.fetch_add(1) == 1)
+                                    {
+                                        holdLaterKeeper();
+                                    }
+                                });
+                            const auto rebuildStarted = std::chrono::steady_clock::now();
+                            auto laterRebuild = std::async(std::launch::async,
+                                [&engine96k]
+                                {
+                                    engine96k.recalculateTrackPositions();
+                                });
+                            const bool laterHeld = waitFor(laterKeeperGate.entered);
+                            engine96k.getNextAudioBlock(juce::AudioSourceChannelInfo{&buffer, 0, kBigBlock});
+                            laterKeeperGate.open.store(true);
+                            laterRebuild.wait();
+                            const auto laterRebuildMs =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - rebuildStarted).count();
+                            Engine::setInTurn(engine96k, {});
+                            engine96k.getNextAudioBlock(juce::AudioSourceChannelInfo{&buffer, 0, kBigBlock});
+                            int laterQuiet = 0;
+                            for (int i = 64; i < kBigBlock; ++i)
+                            {
+                                laterQuiet += std::abs(buffer.getSample(0, i)) < 0.06f ? 1 : 0;
+                            }
+                            report.check(laterHeld && laterRebuildMs < 200 && laterQuiet == 0,
+                                std::format("#151: a rebuild during playback that is ready in time plays its first block to its end from where the "
+                                            "clock has moved on to (held: {}, {} ms, {} quiet samples)",
+                                    laterHeld,
+                                    laterRebuildMs,
+                                    laterQuiet));
+
+                            engine96k.setPaused(true);
+                            engine96k.releaseResources();
+                            report.check(keeperHeld && movedBeforePublish && published && inFlight && keeperWentOn && !before.empty() && before == after,
+                                std::format("#151: a rebuilt state published while the keeper holds it as pending has none of its sources moved "
+                                            "by the keeper under a callback (held: {}, clock moved first: {}, published: {}, in flight: {}, went on: {}, "
+                                            "'{}' -> '{}')",
+                                    keeperHeld,
+                                    movedBeforePublish,
+                                    published,
+                                    inFlight,
+                                    keeperWentOn,
+                                    before,
+                                    after));
+                            report.check(quiet == 0,
+                                std::format(
+                                    "#151: resampled from 96 to 44.1 kHz with 4096-sample blocks, the first block plays to its end ({} quiet samples)", quiet));
+                        }
+                    }
+
+                    // A read that does not return. Releasing the device does not wait for it: the buffers being read
+                    // into are released when it returns. Destroying the engine does wait for it, because the reader
+                    // belongs to the engine's state, and then finishes.
+                    {
+                        auto held = std::make_unique<RampPlayer>(rampFolder, sequential);
+                        auto &heldEngine = held->engine;
+                        if (!held->loaded)
+                        {
+                            report.check(false, "#151: the ramp mix loads into a second playback engine");
+                        }
+                        else
+                        {
+                            heldEngine.setPaused(false);
+                            Gate read;
+                            Engine::setInRead(heldEngine, read.hook());
+                            const bool inRead = waitFor(read.entered);
+                            const auto started = std::chrono::steady_clock::now();
+                            heldEngine.releaseResources();
+                            const auto releaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+                            const auto preparedDuringRead = Engine::preparedSources(heldEngine);
+                            read.open.store(true);
+                            const auto preparedAfterRead = waitForPrepared(*held, "");
+                            report.check(inRead && releaseMs < 1000 && preparedAfterRead.empty(),
+                                std::format("#151: with the read-ahead thread held in a read, releasing the device returns at once, and the buffers "
+                                            "being read into are released when the read returns (held: {}, {} ms, prepared: '{}' during, '{}' after)",
+                                    inRead,
+                                    releaseMs,
+                                    preparedDuringRead,
+                                    preparedAfterRead));
+
+                            heldEngine.prepareToPlay(kBlock, 44100.0);
+                            Gate shutdownRead;
+                            Engine::setInRead(heldEngine, shutdownRead.hook());
+                            const bool inSecondRead = waitFor(shutdownRead.entered);
+                            auto destroy = std::async(std::launch::async,
+                                [&held]
+                                {
+                                    held.reset();
+                                });
+                            const bool waited = destroy.wait_for(std::chrono::milliseconds{300}) == std::future_status::timeout;
+                            shutdownRead.open.store(true);
+                            const bool finished = destroy.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
+                            destroy.wait();
+                            report.check(inSecondRead && waited && finished,
+                                std::format("#151: destroying the engine with the read-ahead thread held in a read waits for the read, whose reader "
+                                            "it owns, and then finishes (held: {}, waited: {}, finished: {})",
+                                    inSecondRead,
+                                    waited,
+                                    finished));
+                        }
+                    }
+
+                    // A block the buffer has nothing for still moves the source on, and the fill then starts where
+                    // the mix is.
+                    {
+                        juce::AudioFormatManager formats;
+                        formats.registerBasicFormats();
+                        std::unique_ptr<juce::AudioFormatReader> reader{formats.createReaderFor(juce::File{juce::String{pathToString(rampDir / "ramp2.wav")}})};
+                        if (!reader)
+                        {
+                            report.check(false, "#151: the ramp fixture opens for the read-position check");
+                        }
+                        else
+                        {
+                            juce::AudioBuffer<float> buffer{2, kBlock};
+                            const juce::AudioSourceChannelInfo block{&buffer, 0, kBlock};
+                            audio::ReadAheadSource buffered{*reader, kRampSamples};
+                            buffered.prepareToPlay(kBlock, 44100.0);
+                            buffered.setReadPosition(1000);
+                            buffered.getNextAudioBlock(block);
+                            const auto afterMiss = buffered.getReadPosition();
+                            const auto missSilent = buffer.getMagnitude(0, kBlock) == 0.0f;
+                            report.check(afterMiss == 1000 + kBlock && missSilent,
+                                std::format(
+                                    "#151: a block with nothing buffered is silent and moves the read position on by the block ({} -> {})", 1000, afterMiss));
+                            std::ignore = buffered.fill(4096);
+                            buffered.getNextAudioBlock(block);
+                            const auto got = static_cast<int>(std::lround(buffer.getSample(0, 0) * 32768.0f));
+                            const auto gotRight = static_cast<int>(std::lround(buffer.getSample(1, kBlock - 1) * 32768.0f));
+                            report.check(got == rampValue(2, 1000 + kBlock) && gotRight == rampValue(2, 1000 + 2 * kBlock - 1),
+                                std::format("#151: and the next fill and block play from there, mono into both channels ({} and {}, expected {} and {})",
+                                    got,
+                                    gotRight,
+                                    rampValue(2, 1000 + kBlock),
+                                    rampValue(2, 1000 + 2 * kBlock - 1)));
+                            buffered.releaseResources();
+                        }
+                    }
+
+                    // A reader that can be held inside a read, or made to fail without writing anything, over the same
+                    // ramp as ramp2.wav.
+                    struct TestRampReader final : juce::AudioFormatReader
+                    {
+                        std::atomic<bool> gated{false};
+                        std::atomic<bool> entered{false};
+                        std::atomic<bool> open{false};
+                        std::atomic<bool> failing{false};
+                        std::function<int(juce::int64)> value;
+
+                        explicit TestRampReader(std::function<int(juce::int64)> v)
+                            : juce::AudioFormatReader{nullptr, "test ramp"},
+                              value{std::move(v)}
+                        {
+                            sampleRate = 44100.0;
+                            bitsPerSample = 32;
+                            lengthInSamples = kRampSamples;
+                            numChannels = 1;
+                            usesFloatingPointData = true;
+                        }
+
+                        bool readSamples(
+                            int *const *destChannels, int numDestChannels, int startOffsetInDestBuffer, juce::int64 startSampleInFile, int numSamples) override
+                        {
+                            if (gated.load())
+                            {
+                                entered.store(true);
+                                for (int i = 0; i < 2000 && !open.load(); ++i)
+                                {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
+                                }
+                            }
+                            if (failing.load())
+                            {
+                                return false;
+                            }
+                            for (int channel = 0; channel < numDestChannels; ++channel)
+                            {
+                                if (destChannels[channel] != nullptr)
+                                {
+                                    auto *out = reinterpret_cast<float *>(destChannels[channel]) + startOffsetInDestBuffer;
+                                    for (int i = 0; i < numSamples; ++i)
+                                    {
+                                        out[i] = static_cast<float>(value(startSampleInFile + i)) / 32768.0f;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                    };
+                    const auto ramp2 = [&rampValue](juce::int64 n)
+                    {
+                        return rampValue(2, n);
+                    };
+                    const auto firstSample = [](const juce::AudioBuffer<float> &buffer)
+                    {
+                        return static_cast<int>(std::lround(buffer.getSample(0, 0) * 32768.0f));
+                    };
+
+                    // A fill is under way when the audio thread finds nothing for a block. The block is silent and the
+                    // read position moves on in the same epoch, so when the fill is published the next block plays
+                    // from it, at the right place. (A miss that started a new epoch threw that fill away, and with a
+                    // fill slower than a block, every fill after it.)
+                    {
+                        TestRampReader reader{ramp2};
+                        juce::AudioBuffer<float> buffer{2, kBlock};
+                        const juce::AudioSourceChannelInfo block{&buffer, 0, kBlock};
+                        audio::ReadAheadSource buffered{reader, 8192};
+                        buffered.prepareToPlay(kBlock, 44100.0);
+                        buffered.setReadPosition(1000);
+                        reader.gated.store(true);
+                        auto filling = std::async(std::launch::async,
+                            [&buffered]
+                            {
+                                std::ignore = buffered.fill(4096);
+                            });
+                        const bool inRead = waitFor(reader.entered);
+                        buffered.getNextAudioBlock(block);
+                        const bool missSilent = buffer.getMagnitude(0, kBlock) == 0.0f;
+                        reader.open.store(true);
+                        filling.wait();
+                        buffered.getNextAudioBlock(block);
+                        const auto got = firstSample(buffer);
+                        report.check(inRead && missSilent && got == rampValue(2, 1000 + kBlock),
+                            std::format("#151: a block missed while a fill is under way is silent, and the next one plays that fill from the "
+                                        "right place (in the read: {}, silent: {}, {} instead of {})",
+                                inRead,
+                                missSilent,
+                                got,
+                                rampValue(2, 1000 + kBlock)));
+                        buffered.releaseResources();
+                    }
+
+                    // A read that fails once the ring has gone round: what it leaves is silence, not the audio of the
+                    // lap before.
+                    {
+                        TestRampReader reader{ramp2};
+                        juce::AudioBuffer<float> buffer{2, kBlock};
+                        const juce::AudioSourceChannelInfo block{&buffer, 0, kBlock};
+                        constexpr int kSmallRing = 2048;
+                        audio::ReadAheadSource buffered{reader, kSmallRing};
+                        buffered.prepareToPlay(kBlock, 44100.0);
+                        buffered.setReadPosition(0);
+                        bool lapsPlayed = true;
+                        for (int lap = 0; lap < 2; ++lap)
+                        {
+                            std::ignore = buffered.fill(kSmallRing);
+                            for (int i = 0; i < kSmallRing / kBlock; ++i)
+                            {
+                                const auto at = buffered.getReadPosition();
+                                buffered.getNextAudioBlock(block);
+                                lapsPlayed = lapsPlayed && firstSample(buffer) == rampValue(2, at);
+                            }
+                        }
+                        reader.failing.store(true);
+                        std::ignore = buffered.fill(kSmallRing);
+                        buffered.getNextAudioBlock(block);
+                        const auto afterFailure = buffer.getMagnitude(0, kBlock);
+                        report.check(lapsPlayed && afterFailure == 0.0f,
+                            std::format("#151: a read that fails after the ring has gone round twice plays silence, not the lap before "
+                                        "(laps played: {}, peak after the failure: {})",
+                                lapsPlayed,
+                                afterFailure));
+                        buffered.releaseResources();
+                    }
                 }
             }
 
