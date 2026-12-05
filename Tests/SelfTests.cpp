@@ -630,15 +630,32 @@ namespace jucyaudio
                 return engine.m_pendingState.load() != nullptr;
             }
 
+            /// @brief Runs `hook` on each warm-up thread for the row it has claimed, in states built from now on
+            /// (#151). Message thread, before the mix is loaded.
+            static void setInWarm(MixPlaybackEngine &engine, std::function<void(size_t)> hook)
+            {
+                engine.m_inWarmForTest = std::move(hook);
+            }
+
             /// @brief How many sources the audio thread visited for the last block it mixed (#151).
             static int sourcesVisited(const MixPlaybackEngine &engine)
             {
                 return engine.m_sourcesVisitedForTest.load();
             }
 
-            /// @brief How many retired states the engine still holds (#151). Message thread.
-            static size_t retiredStates(const MixPlaybackEngine &engine)
+            /// @brief Opens MP3s with JUCE's own reader only, as on Windows, for states built from now on (#151).
+            /// On macOS CoreAudio is registered first and opens them under another format name, which is not warmed.
+            static void openMp3WithJuceOnly(MixPlaybackEngine &engine)
             {
+                engine.m_formatManager.clearFormats();
+                engine.m_formatManager.registerFormat(new juce::MP3AudioFormat(), true);
+            }
+
+            /// @brief How many retired states the engine still holds (#151). Under m_garbageMutex: the keeper sweeps
+            /// them on its own thread.
+            static size_t retiredStates(MixPlaybackEngine &engine)
+            {
+                std::lock_guard garbageLock{engine.m_garbageMutex};
                 return engine.m_garbage.size();
             }
 
@@ -15453,9 +15470,13 @@ namespace jucyaudio
                 // A loader filled directly: these rows need no database, only a folder their paths resolve under.
                 // Row k plays ramp k+1 from its cue point, with the attach points given, and to its end or, where
                 // `cueEnds` has an entry for it, that many milliseconds from its end (a negative cueEnd ends it early).
+                // The files are ramp<k>.<extension>.
                 struct RampMixLoader final : audio::MixProjectLoader
                 {
-                    RampMixLoader(FolderId folderId, const std::vector<std::pair<int, int>> &attach, const std::vector<int> &cueEnds = {})
+                    RampMixLoader(FolderId folderId,
+                        const std::vector<std::pair<int, int>> &attach,
+                        const std::vector<int> &cueEnds = {},
+                        const std::string &extension = "wav")
                     {
                         m_trackInfos.reserve(attach.size());
                         for (int k = 1; k <= static_cast<int>(attach.size()); ++k)
@@ -15463,7 +15484,7 @@ namespace jucyaudio
                             TrackInfo info{};
                             info.trackId = 9150 + k;
                             info.folderId = folderId;
-                            info.filename = std::format("ramp{}.wav", k);
+                            info.filename = std::format("ramp{}.{}", k, extension);
                             info.duration = Duration_t{1000};
                             info.samplerate = 44100;
                             m_trackInfos.push_back(info);
@@ -15971,6 +15992,136 @@ namespace jucyaudio
                                     "#151: and the whole mix plays, the long row included while the short ones after it have ended ({})", played.describe()));
                             nested.engine.setPaused(true);
                             nested.engine.releaseResources();
+                        }
+                    }
+
+                    // Starting playback asks the warm-up threads to stop and does not wait for them (#151, change 3).
+                    // Only MP3 readers are warmed, so these rows are MP3s, long enough (25 s) that warming reads
+                    // them. The warm-up thread of row 0, the one that plays first, is held once it has claimed its
+                    // reader: setPaused(false) returns after the bounded window wait rather than joining it, and the
+                    // keeper prepares the other rows of the window but not that one until the thread lets it go.
+                    {
+                        const auto warmDir = workRoot / "Warm";
+                        std::filesystem::create_directories(warmDir, ec);
+                        bool mp3sWritten = !ec;
+                        for (int k = 1; k <= 3 && mp3sWritten; ++k)
+                        {
+                            mp3sWritten = writeTwoToneMp3(warmDir / std::format("ramp{}.mp3", k), 44100, 25 * 44100);
+                        }
+                        const auto warmFolder = mp3sWritten ? db.getFolderDatabase().findOrCreateFolderByPath(warmDir) : FolderId{-1};
+                        report.check(warmFolder > 0, "#151: the MP3 fixtures are written and their folder resolves");
+                        if (warmFolder > 0)
+                        {
+                            // Declared before the engine: its warm-up threads run the hook until the state is freed.
+                            Gate warming;
+                            const auto hold = warming.hook();
+                            RampMixLoader loader{warmFolder, {sequential.begin(), sequential.begin() + 3}, {}, "mp3"};
+                            audio::MixPlaybackEngine engineMp3;
+                            Engine::openMp3WithJuceOnly(engineMp3);
+                            engineMp3.prepareToPlay(kBlock, 44100.0);
+                            Engine::setInWarm(engineMp3,
+                                [&hold](size_t row)
+                                {
+                                    if (row == 0)
+                                    {
+                                        hold();
+                                    }
+                                });
+                            const bool loadedMp3 = engineMp3.loadMix(&loader);
+                            const bool held = loadedMp3 && waitFor(warming.entered);
+
+                            const auto resumeStarted = std::chrono::steady_clock::now();
+                            engineMp3.setPaused(false);
+                            const auto resumeMs =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - resumeStarted).count();
+                            const auto preparedNow = [&engineMp3](const std::string &rows)
+                            {
+                                for (int i = 0; i < 100 && Engine::preparedSources(engineMp3) != rows; ++i)
+                                {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                                }
+                                return Engine::preparedSources(engineMp3);
+                            };
+                            const auto whileHeld = preparedNow("1,2");
+                            const bool stillHeld = !warming.open.load();
+                            warming.open.store(true);
+                            const auto afterRelease = preparedNow("0,1,2");
+
+                            // 250 ms is kWindowWaitMs: the window is not ready while row 0 is held, so the wait runs
+                            // out. Joining the held thread would take until the gate lets go by itself, ten seconds.
+                            report.check(held && resumeMs >= 200 && resumeMs < 2000,
+                                std::format("#151: with a warm-up thread holding the first row's file, starting playback returns after the bounded "
+                                            "window wait without waiting for the thread (held: {}, {} ms)",
+                                    held,
+                                    resumeMs));
+                            report.check(stillHeld && whileHeld == "1,2",
+                                std::format("#151: and the keeper prepares the other rows of the window but not the held one (still held: {}, "
+                                            "prepared: '{}')",
+                                    stillHeld,
+                                    whileHeld));
+                            report.check(afterRelease == "0,1,2",
+                                std::format("#151: and prepares the first row once the thread lets its file go (prepared: '{}')", afterRelease));
+                            engineMp3.setPaused(true);
+                            engineMp3.releaseResources();
+                        }
+
+                        // An edit right after starting playback, with the old state's warm-up thread still held: the
+                        // rebuild retires that state, which is not freed while its thread runs, so neither the
+                        // rebuild nor the keeper waits for the thread; the keeper frees it once the thread is done.
+                        if (warmFolder > 0)
+                        {
+                            Gate warming;
+                            const auto hold = warming.hook();
+                            RampMixLoader loader{warmFolder, {sequential.begin(), sequential.begin() + 3}, {}, "mp3"};
+                            audio::MixPlaybackEngine engineMp3;
+                            Engine::openMp3WithJuceOnly(engineMp3);
+                            engineMp3.prepareToPlay(kBlock, 44100.0);
+                            Engine::setInWarm(engineMp3,
+                                [&hold](size_t row)
+                                {
+                                    if (row == 0)
+                                    {
+                                        hold();
+                                    }
+                                });
+                            const bool held = engineMp3.loadMix(&loader) && waitFor(warming.entered);
+                            engineMp3.setPaused(false);
+
+                            const auto rebuildStarted = std::chrono::steady_clock::now();
+                            engineMp3.recalculateTrackPositions();
+                            const auto rebuildMs =
+                                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - rebuildStarted).count();
+                            std::string rebuiltPrepared;
+                            for (int i = 0; i < 100 && (rebuiltPrepared = Engine::preparedSources(engineMp3)) != "0,1,2"; ++i)
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                            }
+                            const auto retiredWhileHeld = Engine::retiredStates(engineMp3);
+                            const bool stillHeld = !warming.open.load();
+                            warming.open.store(true);
+                            size_t retiredAfter = Engine::retiredStates(engineMp3);
+                            for (int i = 0; i < 100 && retiredAfter != 0; ++i)
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                                retiredAfter = Engine::retiredStates(engineMp3);
+                            }
+
+                            // The rebuild waits for the new state's window, at most 250 ms; freeing the old state
+                            // would wait for the gate, ten seconds.
+                            report.check(held && stillHeld && rebuildMs < 2000,
+                                std::format("#151: an edit right after starting playback, with a warm-up thread of the old state still in a read, "
+                                            "returns without waiting for it (held: {}, still held: {}, {} ms)",
+                                    held,
+                                    stillHeld,
+                                    rebuildMs));
+                            report.check(rebuiltPrepared == "0,1,2" && retiredWhileHeld == 1,
+                                std::format("#151: and the keeper prepares the new state's window while the old state is kept (prepared: '{}', "
+                                            "{} retired)",
+                                    rebuiltPrepared,
+                                    retiredWhileHeld));
+                            report.check(retiredAfter == 0, std::format("#151: and frees the old state once its thread is done ({} retired)", retiredAfter));
+                            engineMp3.setPaused(true);
+                            engineMp3.releaseResources();
                         }
                     }
 

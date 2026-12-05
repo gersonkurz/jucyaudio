@@ -70,14 +70,17 @@ namespace jucyaudio
             std::atomic<bool> positioned{false};
 
             // Background pre-warming of MP3 seek indexes (see buildPlaybackState). A bounded
-            // pool warms the first tracks in timeline order while paused; warming is stopped
-            // (and joined) before playback starts, so it never races the audio thread. Threads
-            // are owned by this state, so the sources they touch always outlive them.
+            // pool warms the first tracks in timeline order while paused. Starting playback asks it to stop and
+            // does not wait for it (#151): a warm thread reads only a reader it has claimed, which the keeper does
+            // not prepare until the thread lets it go. Threads are owned by this state and joined when it is
+            // destroyed, so the sources they touch always outlive them.
             std::atomic<bool> warmStop{false};
             std::vector<std::thread> warmThreads;
-            // True from the moment warm threads are started until stopWarm() has joined them. While it is
-            // true their readers may be read on those threads, so no buffer of this state is prepared (#151).
-            std::atomic<bool> warmRunning{false};
+            // How many warm threads have not finished. A retired state is freed only once it is zero, so the join in
+            // the destructor never waits for a read in progress, on the message thread or the keeper.
+            std::atomic<int> warmActive{0};
+            // Self test only (#151): run by a warm thread for the row it has claimed, before it warms it.
+            std::function<void(size_t row)> inWarmForTest;
 
             void stopWarm()
             {
@@ -85,7 +88,6 @@ namespace jucyaudio
                 for (auto &t : warmThreads)
                     if (t.joinable())
                         t.join();
-                warmRunning.store(false);
             }
 
             ~PlaybackState()
@@ -204,8 +206,24 @@ namespace jucyaudio
 
             // True once this source's MP3 seek index is fully built (or for formats that
             // don't need one). Used only to decide whether a rebuilt state can inherit this
-            // reader; it does NOT gate playback (warming is stopped before playback starts).
+            // reader: a warm thread never reads a warmed reader, so a reused one is read by the keeper only.
             std::atomic<bool> warmed{true};
+
+            // Who may read `reader`: nobody, a warm thread warming it, or the keeper through the prepared chain.
+            // Taken from kReaderFree with a compare-exchange and given back by its holder, so a warm thread and
+            // the keeper never read it at once (#151).
+            enum : int
+            {
+                kReaderFree,
+                kReaderWarming,
+                kReaderInChain
+            };
+            std::atomic<int> readerUser{kReaderFree};
+            bool claimReader(int user)
+            {
+                int expected{kReaderFree};
+                return readerUser.compare_exchange_strong(expected, user);
+            }
 
             // Pre-calculated sample positions at target sample rate (avoids per-block math)
             juce::int64 startSampleAtTargetRate{0};
@@ -394,6 +412,8 @@ namespace jucyaudio
             std::function<void()> m_inTurnForTest;
             std::function<void()> m_inReadForTest;
             std::function<void()> m_inCallbackForTest;
+            // Self test only (#151): copied into each state built while paused, for its warm threads.
+            std::function<void(size_t row)> m_inWarmForTest;
             // Self test only (#151): how many sources the audio thread visited for the last block it mixed.
             std::atomic<int> m_sourcesVisitedForTest{0};
 
@@ -425,7 +445,8 @@ namespace jucyaudio
             // will place there before reading (a seek not applied yet) is placed there now, out of the audio
             // thread's reach while it moves. A pending state's prepared sources are never moved: `published` is
             // false for it, and it may be published during the turn. Read-ahead thread, with m_windowMutex held.
-            void keepWindow(PlaybackState &state, juce::int64 clockSamples, bool published, std::vector<PlaybackTrackSource *> &toFill);
+            // Returns false if a source of the window was left unprepared because a warm thread holds its reader.
+            bool keepWindow(PlaybackState &state, juce::int64 clockSamples, bool published, std::vector<PlaybackTrackSource *> &toFill);
 
             // Whether every prepared source of `state` holds the first block the audio thread will read from it,
             // counted in the source's own samples: from the read position, or for a state not rendered yet from

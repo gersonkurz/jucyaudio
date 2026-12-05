@@ -136,9 +136,9 @@ namespace jucyaudio
 
             // Pre-build MP3 seek indexes off the audio thread so scrubbing doesn't stall the
             // realtime callback. Reused readers are already warmed; this only touches new
-            // (first-seen) readers, and only while paused - setPaused(false) stops and joins
-            // the pool before the audio thread reads anything, so warming never races playback
-            // (that's why mixActiveTracksForBlock has no readiness gate).
+            // (first-seen) readers, and only while paused. setPaused(false) asks the pool to stop and does not
+            // wait: a warm thread reads only a reader it has claimed, and the keeper prepares a source only once
+            // it has claimed its reader itself, so the two never read one at once (#151).
             //
             // Bounded on two axes so a huge mix (e.g. 1000+ tracks) can't explode: at most
             // kMaxEagerWarm tracks, in timeline order (you play from the start), via a pool of
@@ -163,10 +163,10 @@ namespace jucyaudio
                 {
                     PlaybackState *raw = state.get();
                     auto nextIndex = std::make_shared<std::atomic<size_t>>(0);
-                    // Before the first thread starts, so no buffer of this state is prepared while one runs.
-                    state->warmRunning.store(true);
+                    state->inWarmForTest = m_inWarmForTest;
                     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
                     const unsigned workers = std::min<unsigned>(hw, static_cast<unsigned>(toWarm->size()));
+                    state->warmActive.store(static_cast<int>(workers));
                     for (unsigned w = 0; w < workers; ++w)
                     {
                         state->warmThreads.emplace_back(
@@ -175,12 +175,21 @@ namespace jucyaudio
                                 for (;;)
                                 {
                                     if (raw->warmStop.load(std::memory_order_acquire))
-                                        return;
+                                        break;
                                     const size_t i = nextIndex->fetch_add(1, std::memory_order_relaxed);
                                     if (i >= toWarm->size())
-                                        return;
-                                    (*toWarm)[i]->warmSeekIndex(raw->warmStop);
+                                        break;
+                                    auto *source = (*toWarm)[i];
+                                    // Taken by the keeper: it reads this reader now, and it plays unwarmed.
+                                    if (!source->claimReader(PlaybackTrackSource::kReaderWarming))
+                                        continue;
+                                    if (raw->inWarmForTest)
+                                        raw->inWarmForTest(source->mixTrackIndex);
+                                    source->warmSeekIndex(raw->warmStop);
+                                    source->readerUser.store(PlaybackTrackSource::kReaderFree);
                                 }
+                                // The last thing this thread does with the state.
+                                raw->warmActive.fetch_sub(1);
                             });
                     }
                 }
@@ -237,7 +246,8 @@ namespace jucyaudio
         void MixPlaybackEngine::collectGarbage(bool wait)
         {
             // use_count() == 1: m_garbage is the only holder. Nothing can take a new reference to a retired state:
-            // the audio thread and the keeper load only the current (or pending) one.
+            // the audio thread and the keeper load only the current (or pending) one. warmActive == 0: its warm
+            // threads have finished, so its destructor joins them without waiting for a read (#151).
             std::unique_lock garbageLock{m_garbageMutex, std::defer_lock};
             if (wait)
             {
@@ -250,7 +260,7 @@ namespace jucyaudio
             std::erase_if(m_garbage,
                 [](const std::shared_ptr<PlaybackState> &state)
                 {
-                    return state.use_count() == 1;
+                    return state.use_count() == 1 && state->warmActive.load() == 0;
                 });
         }
 
@@ -258,6 +268,8 @@ namespace jucyaudio
         {
             if (state)
             {
+                // Its warm threads stop after the read they are in; it is freed once they have.
+                state->warmStop.store(true, std::memory_order_release);
                 std::lock_guard garbageLock{m_garbageMutex};
                 m_garbage.push_back(std::move(state));
             }
@@ -573,6 +585,8 @@ namespace jucyaudio
             std::uint64_t ticket{0};
             bool requested{false};
             std::function<void()> inReadForTest;
+            // Whether the window of the state checked for readiness has every source prepared.
+            bool complete{true};
             {
                 // Only tried: this turn is skipped while releaseResources or prepareToPlay holds it.
                 std::unique_lock windowLock{engine.m_windowMutex, std::try_to_lock};
@@ -599,11 +613,12 @@ namespace jucyaudio
                 inReadForTest = engine.m_inReadForTest;
                 if (pending)
                 {
-                    engine.keepWindow(*pending, engine.clockToRenderFrom(*pending), false, toFill);
+                    complete = engine.keepWindow(*pending, engine.clockToRenderFrom(*pending), false, toFill);
                 }
                 if (current)
                 {
-                    engine.keepWindow(*current, engine.clockToRenderFrom(*current), true, toFill);
+                    const bool currentComplete = engine.keepWindow(*current, engine.clockToRenderFrom(*current), true, toFill);
+                    complete = pending ? complete : currentComplete;
                 }
             }
 
@@ -631,7 +646,7 @@ namespace jucyaudio
                 }
             }
             bool ready = false;
-            if (engine.m_isPrepared.load())
+            if (complete && engine.m_isPrepared.load())
             {
                 // At the clock now, which has moved on since the window was chosen if the mix is playing.
                 ready = pending ? engine.windowReady(*pending, engine.clockToRenderFrom(*pending))
@@ -675,12 +690,9 @@ namespace jucyaudio
             // This may cause brief interpolation artifacts (~one block) on seek.
         }
 
-        void MixPlaybackEngine::keepWindow(PlaybackState &state, juce::int64 clockSamples, bool published, std::vector<PlaybackTrackSource *> &toFill)
+        bool MixPlaybackEngine::keepWindow(PlaybackState &state, juce::int64 clockSamples, bool published, std::vector<PlaybackTrackSource *> &toFill)
         {
-            if (state.warmRunning.load())
-            {
-                return;
-            }
+            bool complete{true};
 
             // Every source playing at the clock or starting within kLookaheadSeconds of it, however many start
             // together, in whatever row order.
@@ -700,7 +712,13 @@ namespace jucyaudio
                     continue;
                 }
                 const bool inWindow = source->endSampleAtTargetRate > clockSamples && source->startSampleAtTargetRate <= horizon;
-                if (inWindow && !source->chainPrepared)
+                if (inWindow && !source->chainPrepared && !source->claimReader(PlaybackTrackSource::kReaderInChain))
+                {
+                    // A warm thread is reading its file. Asked to stop once playback starts, it lets go within one
+                    // read; a later turn prepares the source then.
+                    complete = false;
+                }
+                else if (inWindow && !source->chainPrepared)
                 {
                     // Not readable by the audio thread yet, so this thread may place it. The audio thread places it
                     // again at its own clock before reading it: the same position keeps the buffer, a later one
@@ -734,20 +752,17 @@ namespace jucyaudio
                     toFill.push_back(source.get());
                 }
             }
+            return complete;
         }
 
         bool MixPlaybackEngine::windowReady(const PlaybackState &state, juce::int64 clockSamples) const
         {
-            if (state.warmRunning.load())
-            {
-                return false;
-            }
             // A state the audio thread has not rendered yet: it places each source at its clock at the first block,
             // and during playback that clock moves on while a rebuild waits, past where the source entered the
-            // window. So the block is counted from there, with one more block as a scheduling margin: it covers one
-            // callback of the old state between this check and the new state being published, not a longer delay
-            // there. A rendered state is read on from the read position, where keepWindow has also placed a paused
-            // seek's sources.
+            // window. So the block is counted from there, with one more block as a scheduling margin: one configured
+            // block of samples the old state may render between this check and the new state being published (a
+            // device callback can render several), not a longer delay there. A rendered state is read on from the
+            // read position, where keepWindow has also placed a paused seek's sources.
             const bool unrendered = !state.positioned.load();
             for (const auto &source : state.trackSources)
             {
@@ -783,6 +798,7 @@ namespace jucyaudio
             source.getAudioSource()->releaseResources();
             source.chainPrepared = false;
             source.needsPlacement.store(false);
+            source.readerUser.store(PlaybackTrackSource::kReaderFree);
         }
 
         bool MixPlaybackEngine::waitForWindow()
@@ -932,13 +948,14 @@ namespace jucyaudio
         {
             spdlog::debug("MixPlaybackEngine::setPaused -> {}", shouldPause);
 
-            // Warm-up runs only while paused and must not touch a reader once the audio
-            // thread does. Stop and join it before un-pausing so the two never overlap.
+            // Warm-up runs only while paused. Asked to stop, not waited for (#151): a thread may be in the middle
+            // of a read of several seconds of an MP3. The keeper prepares no source whose reader a warm thread
+            // still holds, and the window wait below waits for it, bounded.
             if (!shouldPause)
             {
                 if (auto state = m_currentPlaybackState.load())
                 {
-                    state->stopWarm();
+                    state->warmStop.store(true, std::memory_order_release);
                     // The keeper fills the window where the first blocks read it, so playback does not start with a
                     // gap; this waits for it, bounded. Sources already ready keep their place, also when this is an
                     // unpause while playing (a seek through playMixFrom): only the audio thread moves those.
@@ -1139,7 +1156,8 @@ namespace jucyaudio
             const int numChannels = buffer.getNumChannels();
 
             // Only the sources around this block, not every source of the mix (safe: the shared_ptr keeps the state,
-            // and with it the sources, alive for the duration of this callback).
+            // and with it the sources, alive for the duration of this callback). They are added in start order, not
+            // row order, so where three or more overlap the float sum can round differently in its last bit.
             const auto sources = state->sourcesAround(startSample, startSample + numSamples);
             m_sourcesVisitedForTest.store(static_cast<int>(sources.size()), std::memory_order_relaxed);
             for (auto *source : sources)
