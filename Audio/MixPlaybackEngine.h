@@ -12,6 +12,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -46,6 +47,21 @@ namespace jucyaudio
             std::vector<std::unique_ptr<PlaybackTrackSource>> trackSources;
             std::vector<Duration_t> trackStartTimes;
             Duration_t totalDuration{0};
+
+            // The sources ordered by where they start in the mix, and for each of them the latest end of it and of
+            // every source before it in that order. Built with the sources, and not changed after (#151).
+            std::vector<PlaybackTrackSource *> sourcesByStart;
+            std::vector<juce::int64> latestEndByStart;
+
+            // Orders the sources into sourcesByStart and fills latestEndByStart. Once, after the sources are prepared.
+            void indexSources();
+
+            // The sources of sourcesByStart that can play in [fromSample, toSample): from the first whose latest end
+            // is after fromSample to the last that starts before toSample. Two binary searches, so the audio thread
+            // visits the sources around the block rather than every source of the mix. Every source that plays in
+            // the range is in it; one that has ended before it can be, where a source ahead of it in the order
+            // plays on past it.
+            std::span<PlaybackTrackSource *const> sourcesAround(juce::int64 fromSample, juce::int64 toSample) const;
 
             // Whether the audio thread has placed every source at the playback clock. A state is built and
             // published with its sources unplaced; the audio thread places them the first time it renders the
@@ -378,6 +394,8 @@ namespace jucyaudio
             std::function<void()> m_inTurnForTest;
             std::function<void()> m_inReadForTest;
             std::function<void()> m_inCallbackForTest;
+            // Self test only (#151): how many sources the audio thread visited for the last block it mixed.
+            std::atomic<int> m_sourcesVisitedForTest{0};
 
             // Helper methods
             std::shared_ptr<PlaybackState> buildPlaybackState(MixProjectLoader* mixLoader);
@@ -411,7 +429,7 @@ namespace jucyaudio
 
             // Whether every prepared source of `state` holds the first block the audio thread will read from it,
             // counted in the source's own samples: from the read position, or for a state not rendered yet from
-            // where `clockSamples` places it, with a block to spare. Read-ahead thread, with m_windowMutex held.
+            // where `clockSamples` places it, with one more block as a scheduling margin. Read-ahead thread, with m_windowMutex held.
             bool windowReady(const PlaybackState &state, juce::int64 clockSamples) const;
 
             // How many samples of its file one block takes from `source`'s buffer: more than the block at a device

@@ -131,6 +131,7 @@ namespace jucyaudio
                         spdlog::error("[PlaybackEngine] buildPlaybackState -> Failed to prepare track source for trackId={}", mixTrack.trackId);
                     }
                 }
+                state->indexSources();
             }
 
             // Pre-build MP3 seek indexes off the audio thread so scrubbing doesn't stall the
@@ -199,6 +200,38 @@ namespace jucyaudio
                          state->trackInfos.size(), state->trackSources.size());
 
             return state;
+        }
+
+        void PlaybackState::indexSources()
+        {
+            sourcesByStart.clear();
+            for (const auto &source : trackSources)
+            {
+                sourcesByStart.push_back(source.get());
+            }
+            // Attach points can start a later row before the rows ahead of it.
+            std::ranges::stable_sort(sourcesByStart, {}, &PlaybackTrackSource::startSampleAtTargetRate);
+            latestEndByStart.clear();
+            juce::int64 latestEnd{std::numeric_limits<juce::int64>::min()};
+            for (const auto *source : sourcesByStart)
+            {
+                latestEnd = std::max(latestEnd, source->endSampleAtTargetRate);
+                latestEndByStart.push_back(latestEnd);
+            }
+        }
+
+        std::span<PlaybackTrackSource *const> PlaybackState::sourcesAround(juce::int64 fromSample, juce::int64 toSample) const
+        {
+            // ponytail: a source that plays on past many later ones keeps them all in the range while it plays; an
+            // interval tree if a mix like that has enough rows for it to matter.
+            const auto first = static_cast<size_t>(std::ranges::upper_bound(latestEndByStart, fromSample) - latestEndByStart.begin());
+            const auto last = static_cast<size_t>(std::ranges::partition_point(sourcesByStart,
+                                                      [toSample](const PlaybackTrackSource *source)
+                                                      {
+                                                          return source->startSampleAtTargetRate < toSample;
+                                                      }) -
+                                                  sourcesByStart.begin());
+            return std::span{sourcesByStart}.subspan(first, std::max(first, last) - first);
         }
 
         void MixPlaybackEngine::collectGarbage(bool wait)
@@ -711,9 +744,10 @@ namespace jucyaudio
             }
             // A state the audio thread has not rendered yet: it places each source at its clock at the first block,
             // and during playback that clock moves on while a rebuild waits, past where the source entered the
-            // window. So the block is counted from there, with one more to spare for a block the old state may
-            // render between this and the new one being published. A rendered state is read on from the read
-            // position, where keepWindow has also placed a paused seek's sources.
+            // window. So the block is counted from there, with one more block as a scheduling margin: it covers one
+            // callback of the old state between this check and the new state being published, not a longer delay
+            // there. A rendered state is read on from the read position, where keepWindow has also placed a paused
+            // seek's sources.
             const bool unrendered = !state.positioned.load();
             for (const auto &source : state.trackSources)
             {
@@ -1104,12 +1138,13 @@ namespace jucyaudio
 
             const int numChannels = buffer.getNumChannels();
 
-            // Use state->trackSources (safe: shared_ptr keeps state alive for the duration of this callback)
-            for (size_t i = 0; i < state->trackSources.size(); ++i)
+            // Only the sources around this block, not every source of the mix (safe: the shared_ptr keeps the state,
+            // and with it the sources, alive for the duration of this callback).
+            const auto sources = state->sourcesAround(startSample, startSample + numSamples);
+            m_sourcesVisitedForTest.store(static_cast<int>(sources.size()), std::memory_order_relaxed);
+            for (auto *source : sources)
             {
-                auto &source = state->trackSources[i];
-
-                if (!source || !source->trackInfo || !source->reader)
+                if (!source->trackInfo || !source->reader)
                 {
                     continue;
                 }

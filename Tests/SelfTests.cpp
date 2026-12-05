@@ -630,6 +630,12 @@ namespace jucyaudio
                 return engine.m_pendingState.load() != nullptr;
             }
 
+            /// @brief How many sources the audio thread visited for the last block it mixed (#151).
+            static int sourcesVisited(const MixPlaybackEngine &engine)
+            {
+                return engine.m_sourcesVisitedForTest.load();
+            }
+
             /// @brief How many retired states the engine still holds (#151). Message thread.
             static size_t retiredStates(const MixPlaybackEngine &engine)
             {
@@ -15445,10 +15451,11 @@ namespace jucyaudio
                 written = written && !ec && writeRamp(ramp96Dir / "ramp1.wav", 1, 96000, 96000);
 
                 // A loader filled directly: these rows need no database, only a folder their paths resolve under.
-                // Row k plays ramp k+1 from its cue point, with the attach points given.
+                // Row k plays ramp k+1 from its cue point, with the attach points given, and to its end or, where
+                // `cueEnds` has an entry for it, that many milliseconds from its end (a negative cueEnd ends it early).
                 struct RampMixLoader final : audio::MixProjectLoader
                 {
-                    RampMixLoader(FolderId folderId, const std::vector<std::pair<int, int>> &attach)
+                    RampMixLoader(FolderId folderId, const std::vector<std::pair<int, int>> &attach, const std::vector<int> &cueEnds = {})
                     {
                         m_trackInfos.reserve(attach.size());
                         for (int k = 1; k <= static_cast<int>(attach.size()); ++k)
@@ -15467,6 +15474,7 @@ namespace jucyaudio
                             row.cueStart = Duration_t{kCueMs};
                             row.attachFrom = Duration_t{attach[k - 1].first};
                             row.attachTo = Duration_t{attach[k - 1].second};
+                            row.cueEnd = Duration_t{k <= static_cast<int>(cueEnds.size()) ? cueEnds[k - 1] : 0};
                             m_mixTracks.push_back(row);
                         }
                         for (const auto &info : m_trackInfos)
@@ -15489,6 +15497,8 @@ namespace jucyaudio
                     int silentBlocks{0};
                     int wrongSamples{0};
                     std::string firstWrong;
+                    // The most sources the audio thread visited for one block.
+                    int mostVisited{0};
 
                     bool clean() const
                     {
@@ -15508,21 +15518,26 @@ namespace jucyaudio
                     audio::MixPlaybackEngine engine;
                     juce::AudioBuffer<float> buffer{2, kBlock};
                     std::vector<juce::int64> starts;
+                    // How long each row plays, and how long one plays that has no cueEnd.
+                    std::vector<juce::int64> lengths;
                     juce::int64 segment{0};
                     juce::int64 cue{0};
                     juce::int64 mixEnd{0};
                     bool loaded{false};
 
-                    RampPlayer(FolderId folder, const std::vector<std::pair<int, int>> &attach)
-                        : loader{folder, attach}
+                    RampPlayer(FolderId folder, const std::vector<std::pair<int, int>> &attach, const std::vector<int> &cueEnds = {})
+                        : loader{folder, attach, cueEnds}
                     {
                         constexpr double kRate{44100.0};
                         segment = static_cast<juce::int64>(kSegmentMs * kRate / 1000.0);
                         cue = static_cast<juce::int64>(kCueMs * kRate / 1000.0);
-                        for (const auto start : database::calculateMixTrackStarts(loader.getMixTracks()))
+                        const auto &rows = loader.getMixTracks();
+                        const auto rowStarts = database::calculateMixTrackStarts(rows);
+                        for (size_t k = 0; k < rows.size(); ++k)
                         {
-                            starts.push_back(static_cast<juce::int64>((start.count() / 1000.0) * kRate));
-                            mixEnd = std::max(mixEnd, starts.back() + segment);
+                            starts.push_back(static_cast<juce::int64>((rowStarts[k].count() / 1000.0) * kRate));
+                            lengths.push_back(static_cast<juce::int64>(((kSegmentMs + rows[k].cueEnd.count()) / 1000.0) * kRate));
+                            mixEnd = std::max(mixEnd, starts.back() + lengths.back());
                         }
                         engine.prepareToPlay(kBlock, kRate);
                         loaded = engine.loadMix(&loader);
@@ -15535,7 +15550,7 @@ namespace jucyaudio
                     int value = 0;
                     for (size_t k = 0; k < player.starts.size(); ++k)
                     {
-                        if (c >= player.starts[k] && c < player.starts[k] + player.segment)
+                        if (c >= player.starts[k] && c < player.starts[k] + player.lengths[k])
                         {
                             value += rampValue(static_cast<int>(k) + 1, c - player.starts[k] + player.cue);
                         }
@@ -15554,6 +15569,7 @@ namespace jucyaudio
                     const auto before = Engine::clock(player.engine);
                     player.engine.getNextAudioBlock(block);
                     const auto after = Engine::clock(player.engine);
+                    tally.mostVisited = std::max(tally.mostVisited, Engine::sourcesVisited(player.engine));
                     const auto from = after == player.mixEnd ? before : after - kBlock;
                     bool silent = false;
                     for (int i = 0; i < kBlock && from + i < player.mixEnd; ++i)
@@ -15655,6 +15671,11 @@ namespace jucyaudio
                         const auto run = playUntil(player, segment * 2 + segment / 2);
                         report.check(
                             run.clean(), std::format("#151: across two track changes every ramp plays from its cue point, gapless ({})", run.describe()));
+                        // Rows back to back: a block overlaps one row, or two where one ends inside it.
+                        report.check(run.mostVisited >= 1 && run.mostVisited <= 2,
+                            std::format("#151: and the audio thread visits the one or two rows around each block, not all {} ({} at most)",
+                                kRampFiles,
+                                run.mostVisited));
                         const auto windowMid = waitForPrepared(player, "2,3,4");
                         report.check(windowMid == "2,3,4",
                             std::format("#151: in the third track, the two that ended are released and the two starting within two seconds are prepared "
@@ -15916,6 +15937,7 @@ namespace jucyaudio
                                 startAt(1),
                                 startAt(2),
                                 startAt(3)));
+                        report.check(attached.loaded, "#151: the attach fixture loads into a playback engine");
                         if (attached.loaded)
                         {
                             attached.engine.setPaused(false);
@@ -15925,6 +15947,30 @@ namespace jucyaudio
                             report.check(played.clean(), std::format("#151: and the whole mix plays, overlaps included, gapless ({})", played.describe()));
                             attached.engine.setPaused(true);
                             attached.engine.releaseResources();
+                        }
+                    }
+
+                    // Rows of different lengths: row 0 plays 0-900 ms, rows 1 and 2 are short and end inside it
+                    // (100-300 ms, 350-550 ms), row 3 plays 600-1500 ms. From 550 ms on, row 0 is still playing behind
+                    // two rows that have ended, so the audio thread must look back past them by the latest end, not by
+                    // each row's own end.
+                    {
+                        RampPlayer nested{rampFolder, {{kCueMs, 200}, {kCueMs, 350}, {kCueMs, 350}, {kCueMs, kCueMs}}, {0, -700, -700, 0}};
+                        const auto startsMs = database::calculateMixTrackStarts(nested.loader.getMixTracks());
+                        report.check(startsMs.size() == 4 && startsMs[1].count() == 100 && startsMs[2].count() == 350 && startsMs[3].count() == 600 &&
+                                         nested.lengths[1] == nested.lengths[2] && nested.lengths[1] * 4 < nested.lengths[0],
+                            std::format("#151: the nested fixture starts rows 1, 2 and 3 at 100, 350 and 600 ms, rows 1 and 2 short (row 3 at {} ms)",
+                                startsMs.size() == 4 ? startsMs[3].count() : -1));
+                        report.check(nested.loaded, "#151: the nested fixture loads into a playback engine");
+                        if (nested.loaded)
+                        {
+                            nested.engine.setPaused(false);
+                            const auto played = playUntil(nested, nested.mixEnd);
+                            report.check(played.clean(),
+                                std::format(
+                                    "#151: and the whole mix plays, the long row included while the short ones after it have ended ({})", played.describe()));
+                            nested.engine.setPaused(true);
+                            nested.engine.releaseResources();
                         }
                     }
 
