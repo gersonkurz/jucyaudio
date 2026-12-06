@@ -31,6 +31,11 @@ namespace jucyaudio
 
             // This is the key method for selection changes on THIS item
             void itemSelectionChanged(bool isNowSelected) override;
+            // The node's name and unique id, which a folder node takes from its folder: how a rebuilt branch finds
+            // what was open and selected in it again (#188).
+            juce::String getUniqueName() const override;
+            // Rebuilds the sub-items from the node's children, keeping open the branches below that were open and
+            // the selected item if it is still there (selected again without a notification).
             void rebuildSubItemsFromModel(bool forceOpen = false);
 
             // itemClicked can be useful if you need to distinguish single
@@ -57,8 +62,7 @@ namespace jucyaudio
         class NavigationPanelComponent : public juce::Component
         {
         public:
-
-            explicit NavigationPanelComponent(MainComponent &owner); // Pass MainComponent if needed for other reasons
+            NavigationPanelComponent();
             ~NavigationPanelComponent() override;
 
             void resized() override;
@@ -74,6 +78,9 @@ namespace jucyaudio
             void selectNode(const INavigationNode *nodeToSelect);         // Selects a node in the
             void expand(INavigationNode *node);
             void clearSelection();
+            // After a scan or an edit of the library roots: flushes each top-level node, and rebuilds the Folders
+            // branch from its node if it is open, so it shows the roots and folders there are now (#188).
+            void refreshAfterLibraryChange();
             bool expandPathAndSelectTarget(const std::vector<INavigationNode*>& pathFromRoot);
 
             // Callback for when a node is selected in the TreeView

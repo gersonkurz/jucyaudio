@@ -189,9 +189,9 @@ namespace jucyaudio
             : MenuPresenter{commandManager},
               m_commandManager{commandManager},
               m_currentMainView{MainViewType::DataView},
-              m_currentMainViewComponent{nullptr},  // Set after m_dataViewComponent is constructed
+              m_currentMainViewComponent{nullptr}, // Set after m_dataViewComponent is constructed
               m_dataViewComponent{*this},
-              m_navigationPanel{*this},
+              m_navigationPanel{},
               m_navigationTree{m_navigationPanel, m_dataViewComponent},
               m_verticalDivider{*this, true},
               m_playbackController{},
@@ -3991,24 +3991,10 @@ namespace jucyaudio
             {
                 spdlog::info("MainComponent: Scan completed. Refreshing views.");
 
-                if (auto rootNavigationNode = m_navigationTree.getRootNode())
-                {
-                    std::vector<INavigationNode *> children;
-                    rootNavigationNode->expand(children);
-                    for (const auto node : children)
-                    {
-                        node->refreshCache(true); // true = flush cache
-                        if (auto *treeItem = m_navigationPanel.findTreeViewItemForNode(node))
-                        {
-                            treeItem->treeHasChanged();
-                        }
-                        node->release(REFCOUNT_DEBUG_ARGS);
-                    }
-                    rootNavigationNode->release(REFCOUNT_DEBUG_ARGS); // Release the root node after use
-                }
+                m_navigationPanel.refreshAfterLibraryChange();
 
-                // Also refresh the data view of the currently selected node. The loop above flushes the
-                // root's immediate children, which covers the Library node but not a nested working set
+                // Also refresh the data view of the currently selected node. The panel refresh above flushes
+                // the root's immediate children, which covers the Library node but not a nested working set
                 // or virtual folder the user happens to be sitting in - and a scan is exactly when
                 // is_missing changes underneath them.
                 if (m_currentMainView == MainViewType::DataView)
@@ -4025,21 +4011,7 @@ namespace jucyaudio
             scanDialog->onDialogClosed = [this]()
             {
                 spdlog::info("MainComponent: ScanDialogComponent closed");
-                if (auto rootNavigationNode = m_navigationTree.getRootNode())
-                {
-                    std::vector<INavigationNode *> children;
-                    rootNavigationNode->expand(children);
-                    for (const auto node : children)
-                    {
-                        node->refreshCache(true); // true = flush cache
-                        if (auto *treeItem = m_navigationPanel.findTreeViewItemForNode(node))
-                        {
-                            treeItem->treeHasChanged();
-                        }
-                        node->release(REFCOUNT_DEBUG_ARGS);
-                    }
-                    rootNavigationNode->release(REFCOUNT_DEBUG_ARGS); // Release the root node after use
-                }
+                m_navigationPanel.refreshAfterLibraryChange();
                 // If we are in DataView, we refresh it. Flushing for the same reason as on scan
                 // completion: a scan may have run while the dialog was open.
                 if (m_currentMainView == MainViewType::DataView)

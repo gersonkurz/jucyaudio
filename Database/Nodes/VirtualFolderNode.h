@@ -12,7 +12,11 @@ namespace jucyaudio
         class VirtualFolderNode : public LibraryNode
         {
         public:
+            // Retains `parent` and releases it when destroyed. A folder node is held by whoever shows it - a tree
+            // item, the data view - and its ".." row reads its parent, which nothing else may hold by then: the tree
+            // items of a branch are deleted when it is rebuilt or closed and opened again (#188).
             VirtualFolderNode(INavigationNode *parent, const FolderInfo &folderInfo);
+            ~VirtualFolderNode() override;
 
             // Override INavigationNode interface
             bool canExpand() override;

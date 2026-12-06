@@ -18,6 +18,18 @@ namespace jucyaudio
             m_queryArgs.folderIds.push_back(m_folderId);
             m_queryArgs.recursive = false;
             spdlog::debug("VirtualFolderNode created for folder '{}' (ID: {}) with recursive={}", folderInfo.name, m_folderId, m_queryArgs.recursive);
+            if (parent)
+            {
+                parent->retain(REFCOUNT_DEBUG_ARGS);
+            }
+        }
+
+        VirtualFolderNode::~VirtualFolderNode()
+        {
+            if (auto *parent = getParent())
+            {
+                parent->release(REFCOUNT_DEBUG_ARGS);
+            }
         }
 
         bool VirtualFolderNode::canExpand()
@@ -445,8 +457,7 @@ namespace jucyaudio
                             if (parentInfo)
                             {
                                 result.type = RowActivationResultType::NavigateToNode;
-                                result.newNode = new VirtualFolderNode{getParent(), *parentInfo};
-                                result.newNode->retain(REFCOUNT_DEBUG_ARGS); // Caller must release
+                                result.newNode = new VirtualFolderNode{getParent(), *parentInfo}; // Its one reference is the caller's
                             }
                         }
                         else
@@ -483,8 +494,7 @@ namespace jucyaudio
                                 childFolder.name, childFolder.folderId);
                     result.type = RowActivationResultType::NavigateToNode;
                     // The parent of the child folder is THIS node, not our parent!
-                    result.newNode = new VirtualFolderNode{this, childFolder};
-                    result.newNode->retain(REFCOUNT_DEBUG_ARGS); // Caller must release
+                    result.newNode = new VirtualFolderNode{this, childFolder}; // Its one reference is the caller's
                 }
                 else
                 {

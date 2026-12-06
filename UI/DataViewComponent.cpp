@@ -708,9 +708,10 @@ namespace jucyaudio
                 case RowActivationResultType::NavigateToNode:
                     if (result.newNode)
                     {
-                        // Tell MainComponent to navigate to the new node
+                        // MainComponent takes the reference onRowActivated returned (handleNodeSelection), as it
+                        // does from showTrackInLibrary. Releasing it here as well could free the node it now shows:
+                        // ".." returns the parent, whose other owner may be the child navigated away from (#188).
                         m_mainComponent.navigateToNode(result.newNode);
-                        result.newNode->release(REFCOUNT_DEBUG_ARGS); // We own the reference, must release
                     }
                     break;
                     

@@ -44,6 +44,7 @@
 #include <Database/Nodes/BaseNode.h>
 #include <Database/Nodes/LibraryNode.h>
 #include <Database/Nodes/MixNode.h>
+#include <Database/Nodes/RootNode.h>
 #include <Database/Nodes/VirtualFolderNode.h>
 #include <Database/Nodes/VirtualFoldersOverview.h>
 #include <Database/Nodes/WorkingSetNode.h>
@@ -77,6 +78,7 @@
 #include <UI/MarkerEditDialog.h>
 #include <UI/MarkerRulerComponent.h>
 #include <UI/MixEditorComponent.h>
+#include <UI/NavigationPanelComponent.h>
 #include <UI/PlaybackController.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
@@ -7994,6 +7996,235 @@ namespace jucyaudio
                                 rootsUnflushed,
                                 rootsFlushed,
                                 rootsAfter));
+
+                        // The sidebar: an open Folders branch shows the roots there are after the dialog that manages
+                        // them closes, and keeps open what was open in it and selected what was selected (#188). The
+                        // tree items were updated from the children they already had, so a root that was added did
+                        // not appear until Folders was closed and opened again.
+                        {
+                            const auto kid188Id = folders.findOrCreateFolderByPath(std::filesystem::path{rootInfo186->path} / "nav188");
+                            folders.invalidateCache();
+                            // As the app does at startup: an offline root's folder does not expand. The fixture's root is on disk.
+                            rootManager.refreshRootStatuses();
+                            ui::NavigationPanelComponent panel;
+                            int selectionsSent = 0;
+                            panel.m_onNodeSelected = [&selectionsSent](INavigationNode *node)
+                            {
+                                ++selectionsSent;
+                                if (node)
+                                {
+                                    node->release(REFCOUNT_DEBUG_ARGS);
+                                }
+                            };
+                            INavigationNode *navRoot = new RootNode{};
+                            EnsureNodeIsReleased releaseNavRoot{navRoot};
+                            const bool rooted = panel.setRootNode(navRoot);
+                            // The sub-item of `item` whose node passes `matches`, or null.
+                            const auto childOf = [](juce::TreeViewItem *item, const auto &matches) -> ui::NavTreeViewItem *
+                            {
+                                for (int i = 0; item && i < item->getNumSubItems(); ++i)
+                                {
+                                    if (auto *child = dynamic_cast<ui::NavTreeViewItem *>(item->getSubItem(i)); child && matches(child->getNode()))
+                                    {
+                                        return child;
+                                    }
+                                }
+                                return nullptr;
+                            };
+                            const auto isFolder = [](FolderId id)
+                            {
+                                return [id](INavigationNode *node)
+                                {
+                                    return dynamic_cast<VirtualFolderNode *>(node) && node->getUniqueId() == id;
+                                };
+                            };
+                            auto *foldersItem = childOf(panel.getTreeView().getRootItem(),
+                                [](INavigationNode *node)
+                                {
+                                    return dynamic_cast<VirtualFoldersOverview *>(node) != nullptr;
+                                });
+                            if (foldersItem)
+                            {
+                                foldersItem->setOpen(true);
+                            }
+                            // The folder the data view shows, held as MainComponent holds its current node.
+                            INavigationNode *activeNode = nullptr;
+                            if (auto *rootItem = childOf(foldersItem, isFolder(rootFolderId)))
+                            {
+                                rootItem->setOpen(true);
+                                if (auto *kidItem = childOf(rootItem, isFolder(kid188Id)))
+                                {
+                                    kidItem->setSelected(true, true, juce::dontSendNotification);
+                                    activeNode = kidItem->getNode();
+                                    activeNode->retain(REFCOUNT_DEBUG_ARGS);
+                                }
+                            }
+                            // The other top-level branches, opened, and the items they hold: a library refresh leaves them.
+                            std::vector<juce::TreeViewItem *> otherItems;
+                            const auto otherItemsNow = [&]()
+                            {
+                                std::vector<juce::TreeViewItem *> items;
+                                auto *top = panel.getTreeView().getRootItem();
+                                for (int i = 0; top && i < top->getNumSubItems(); ++i)
+                                {
+                                    if (auto *item = top->getSubItem(i); item != foldersItem)
+                                    {
+                                        for (int k = 0; k < item->getNumSubItems(); ++k)
+                                        {
+                                            items.push_back(item->getSubItem(k));
+                                        }
+                                    }
+                                }
+                                return items;
+                            };
+                            for (int i = 0; panel.getTreeView().getRootItem() && i < panel.getTreeView().getRootItem()->getNumSubItems(); ++i)
+                            {
+                                if (auto *item = panel.getTreeView().getRootItem()->getSubItem(i); item != foldersItem)
+                                {
+                                    item->setOpen(true);
+                                }
+                            }
+                            otherItems = otherItemsNow();
+                            // Whether the root folder is open and the folder below it selected, in the items there are now.
+                            const auto keptOpenAndSelected = [&]()
+                            {
+                                auto *rootItem = childOf(foldersItem, isFolder(rootFolderId));
+                                auto *selected = dynamic_cast<ui::NavTreeViewItem *>(panel.getTreeView().getSelectedItem(0));
+                                return rootItem && rootItem->isOpen() && selected && selected->getParentItem() == rootItem &&
+                                       isFolder(kid188Id)(selected->getNode());
+                            };
+                            // What the check sees, for its message: the root folder's item, whether it is open, and what is selected.
+                            const auto describeTree = [&]()
+                            {
+                                auto *rootItem = childOf(foldersItem, isFolder(rootFolderId));
+                                auto *selected = dynamic_cast<ui::NavTreeViewItem *>(panel.getTreeView().getSelectedItem(0));
+                                return std::format("root folder item: {}, online: {}, {} child folder(s), open: {}, {} sub-item(s), selected: '{}'",
+                                    rootItem != nullptr,
+                                    rootItem && rootItem->getNode()->isOnline(),
+                                    folders.getChildFolders(rootFolderId).size(),
+                                    rootItem && rootItem->isOpen(),
+                                    rootItem ? rootItem->getNumSubItems() : -1,
+                                    selected && selected->getNode() ? selected->getNode()->getName() : std::string{});
+                            };
+                            const bool setUp = rooted && foldersItem && keptOpenAndSelected();
+                            const auto setUpTree = describeTree();
+                            const auto rootItemsBefore = foldersItem ? foldersItem->getNumSubItems() : -1;
+
+                            const auto extra188 = std::filesystem::path{rootInfo186->path}.parent_path() / "root188";
+                            const auto added188 = rootManager.addRoot(pathToString(extra188));
+                            panel.refreshAfterLibraryChange();
+                            const auto rootItemsAdded = foldersItem ? foldersItem->getNumSubItems() : -1;
+                            const bool keptAfterAdd = keptOpenAndSelected();
+                            const auto afterAddTree = describeTree();
+                            const bool removed188 = added188 && rootManager.removeRoot(added188->id);
+                            panel.refreshAfterLibraryChange();
+                            const auto rootItemsRemoved = foldersItem ? foldersItem->getNumSubItems() : -1;
+                            const bool keptAfterRemove = keptOpenAndSelected();
+                            // The root folder closed with the folder selected in it: it stays closed, and the folder
+                            // stays selected. Finding the selected item opens the items on the way to it.
+                            bool keptClosed = false;
+                            if (auto *rootItem = childOf(foldersItem, isFolder(rootFolderId)))
+                            {
+                                rootItem->setOpen(false);
+                                panel.refreshAfterLibraryChange();
+                                auto *rootAfter = childOf(foldersItem, isFolder(rootFolderId));
+                                auto *selected = dynamic_cast<ui::NavTreeViewItem *>(panel.getTreeView().getSelectedItem(0));
+                                keptClosed = rootAfter && !rootAfter->isOpen() && selected && selected->getParentItem() == rootAfter &&
+                                             isFolder(kid188Id)(selected->getNode());
+                            }
+
+                            // Every root removed, as in the dialog: Folders stays open with nothing in it, and shows the
+                            // roots again when they are added back, without being opened again.
+                            const auto roots188 = rootManager.getAllRoots();
+                            bool allRemoved = !roots188.empty();
+                            for (const auto &root : roots188)
+                            {
+                                allRemoved = rootManager.removeRoot(root.id) && allRemoved;
+                            }
+                            panel.refreshAfterLibraryChange();
+                            const bool openWhenEmpty = foldersItem && foldersItem->isOpen() && foldersItem->getNumSubItems() == 0;
+                            bool allAdded = true;
+                            for (const auto &root : roots188)
+                            {
+                                const auto again = rootManager.addRoot(root.path);
+                                allAdded = again.has_value() && allAdded;
+                                if (again && root.lastScanned)
+                                {
+                                    std::ignore = rootManager.updateScanStats(again->id, root.lastScanned);
+                                }
+                            }
+                            rootManager.refreshRootStatuses();
+                            panel.refreshAfterLibraryChange();
+                            const auto rootItemsReadded = foldersItem ? foldersItem->getNumSubItems() : -1;
+
+                            // The folder the data view still shows, whose tree items have all been rebuilt: its ".." row
+                            // reads its parent folder's node, which the tree no longer holds.
+                            std::string upTo;
+                            int64_t upRows = -1;
+                            bool upSelected = false;
+                            if (activeNode)
+                            {
+                                auto up = activeNode->onRowActivated(0);
+                                if (up.type == RowActivationResultType::NavigateToNode && up.newNode)
+                                {
+                                    // The handoff DataViewComponent::cellDoubleClicked makes through navigateToNode:
+                                    // handleNodeSelection takes the reference ".." returned and releases the node it
+                                    // showed, which may be the parent's only other owner; nothing else releases it.
+                                    activeNode->release(REFCOUNT_DEBUG_ARGS);
+                                    activeNode = up.newNode;
+                                    // handleNodeSelection then has the sidebar select it, and the data view shows it.
+                                    panel.selectNode(activeNode);
+                                    auto *selected = dynamic_cast<ui::NavTreeViewItem *>(panel.getTreeView().getSelectedItem(0));
+                                    upSelected = selected && selected == childOf(foldersItem, isFolder(rootFolderId));
+                                    upTo = activeNode->getName();
+                                    std::ignore = activeNode->getNumberOfRows(upRows);
+                                }
+                            }
+                            if (activeNode)
+                            {
+                                activeNode->release(REFCOUNT_DEBUG_ARGS);
+                            }
+                            const bool othersKept = otherItemsNow() == otherItems;
+
+                            for (const auto id : {folders.findOrCreateFolderByPath(extra188), kid188Id})
+                            {
+                                SqliteStatement statement{connection131, "DELETE FROM Folders WHERE folder_id = ?"};
+                                statement.addParam(id);
+                                std::ignore = statement.execute();
+                            }
+                            folders.invalidateCache();
+
+                            report.check(setUp && added188 && removed188 && rootItemsAdded == rootItemsBefore + 1 && rootItemsRemoved == rootItemsBefore,
+                                std::format("#188: an open Folders branch in the sidebar shows a library root that is added, and not one that is removed "
+                                            "(set up: {} ({}), {} root item(s), added: {}, removed: {})",
+                                    setUp,
+                                    setUpTree,
+                                    rootItemsBefore,
+                                    rootItemsAdded,
+                                    rootItemsRemoved));
+                            report.check(setUp && keptAfterAdd && keptAfterRemove && keptClosed && selectionsSent == 0,
+                                std::format("#188: and keeps the open root folder open and the folder selected in it, without telling the data view "
+                                            "(after the add: {} ({}), after the removal: {}, closed and kept closed: {}, selections sent: {})",
+                                    keptAfterAdd,
+                                    afterAddTree,
+                                    keptAfterRemove,
+                                    keptClosed,
+                                    selectionsSent));
+                            report.check(allRemoved && openWhenEmpty && allAdded && rootItemsReadded == rootItemsBefore,
+                                std::format("#188: with every root removed Folders stays open and empty, and shows them again when they are added back "
+                                            "(open and empty: {}, {} root item(s) again)",
+                                    openWhenEmpty,
+                                    rootItemsReadded));
+                            report.check(upTo == rootInfo186->name && upRows > 0 && upSelected,
+                                std::format("#188: the folder the data view shows goes up to its parent after its tree items were rebuilt, "
+                                            "and the sidebar selects the parent (went to '{}', expected '{}', {} row(s), selected: {})",
+                                    upTo,
+                                    rootInfo186->name,
+                                    upRows,
+                                    upSelected));
+                            report.check(
+                                othersKept, std::format("#188: and the other open branches of the sidebar keep their items ({} item(s))", otherItems.size()));
+                        }
 
                         // Starting a track in a view sorted by what playing changes reads the track rows again, and the
                         // view keeps its selection by index after that re-read (owner's decision on #186). A folder that

@@ -1,18 +1,30 @@
 #include <Database/Includes/INavigationNode.h>
 #include <Database/Nodes/RootNode.h>
 #include <Database/Nodes/VirtualFolderNode.h>
+#include <Database/Nodes/VirtualFoldersOverview.h>
 #include <UI/CustomColourIds.h>
 #include <UI/MainComponent.h>
 #include <UI/NavigationPanelComponent.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
 #include <spdlog/spdlog.h>
+#include <typeinfo>
 
 namespace jucyaudio
 {
     namespace ui
     {
         using namespace database;
+
+        namespace
+        {
+            // The same node, or a node for the same item: same type and unique id. Folder nodes are made anew each
+            // time a branch is expanded, with the folder id as their unique id; other nodes' ids are per instance.
+            bool isSameItem(const INavigationNode *a, const INavigationNode *b)
+            {
+                return a == b || (a && b && typeid(*a) == typeid(*b) && a->getUniqueId() == b->getUniqueId());
+            }
+        } // namespace
 
         NavTreeViewItem::NavTreeViewItem(INavigationNode *node, NavigationPanelComponent &owner)
             : m_node{node},
@@ -151,6 +163,11 @@ namespace jucyaudio
             // item is selected (by default).
         }
 
+        juce::String NavTreeViewItem::getUniqueName() const
+        {
+            return m_node ? juce::String::fromUTF8(std::format("{}#{}", m_node->getName(), m_node->getUniqueId()).c_str()) : juce::String{};
+        }
+
         bool NavTreeViewItem::buildSubItems()
         {
             if (!m_node)
@@ -182,10 +199,7 @@ namespace jucyaudio
             return true;
         }
 
-        NavigationPanelComponent::NavigationPanelComponent(MainComponent & /*owner*/) // ownerMainComponent parameter removed as it's not
-                                                                                      // used directly : ownerMainComponent(owner) // No
-                                                                                      // longer storing ownerMainComponent if only for
-                                                                                      // callbacks
+        NavigationPanelComponent::NavigationPanelComponent()
         {
             addAndMakeVisible(m_treeView);
             m_treeView.setIndentSize(20); // Example indent size
@@ -392,9 +406,10 @@ namespace jucyaudio
                 for (int j = 0; j < currentItem->getNumSubItems(); ++j)
                 {
                     auto *subItem = dynamic_cast<NavTreeViewItem *>(currentItem->getSubItem(j));
-                    // Compare by pointer identity. The path nodes come from getParent() chain
-                    // and are the same instances that NavTreeViewItems wrap via expand().
-                    if (subItem && subItem->getNode() == targetChildNode)
+                    // The path nodes come from the getParent() chain. A branch rebuilt since that node was made
+                    // holds new nodes for the same items, so a node of the same type with the same unique id is
+                    // the same item: for a folder node that is the folder id (#188).
+                    if (subItem && isSameItem(subItem->getNode(), targetChildNode))
                     {
                         nextItem = subItem;
                         break;
@@ -412,8 +427,13 @@ namespace jucyaudio
             // 3. At the end of the loop, 'currentItem' is the TreeViewItem we want to select.
             if (currentItem)
             {
-                currentItem->setSelected(true, true);
-                
+                // A node that is not the item's own instance is one the caller is already showing (".." from a
+                // folder whose branch was rebuilt). Selecting it without a notification only highlights it, and
+                // MainComponent keeps the node it has.
+                const auto *selectedNav = dynamic_cast<NavTreeViewItem *>(currentItem);
+                const bool sameInstance = !selectedNav || selectedNav->getNode() == nodeToSelect;
+                currentItem->setSelected(true, true, sameInstance ? juce::sendNotification : juce::dontSendNotification);
+
                 // Defer scrolling to ensure the tree has finished laying out
                 // This is especially important when items have just been expanded
                 // Capture the node (refcounted) and re-resolve TreeViewItem in async to avoid stale pointer
@@ -476,6 +496,33 @@ namespace jucyaudio
         void NavigationPanelComponent::clearSelection()
         {
             m_treeView.clearSelectedItems();
+        }
+
+        void NavigationPanelComponent::refreshAfterLibraryChange()
+        {
+            auto *rootItem = m_treeView.getRootItem();
+            if (!rootItem)
+            {
+                return;
+            }
+            for (int i = 0; i < rootItem->getNumSubItems(); ++i)
+            {
+                if (auto *item = dynamic_cast<NavTreeViewItem *>(rootItem->getSubItem(i)); item && item->getNode())
+                {
+                    item->getNode()->refreshCache(true);
+                    // Only Folders is rebuilt: its items are the roots and folders a scan or a root edit changes.
+                    // The other branches keep their items, as before. A closed branch is built from its node when
+                    // it is next opened.
+                    if (item->isOpen() && dynamic_cast<VirtualFoldersOverview *>(item->getNode()))
+                    {
+                        item->rebuildSubItemsFromModel();
+                    }
+                    else
+                    {
+                        item->treeHasChanged();
+                    }
+                }
+            }
         }
 
         void NavigationPanelComponent::refreshNode(INavigationNode *nodeToRefresh)
@@ -691,6 +738,25 @@ namespace jucyaudio
             const bool wasOpen = isOpen();
             spdlog::debug("[NAV] rebuildSubItemsFromModel: '{}' wasOpen={} forceOpen={}", m_node->getName(), wasOpen, forceOpen);
 
+            // The rebuilt items are new. Which of them were open, and the selected one if it is below this item, are
+            // found again by unique name (#188).
+            const auto openness = wasOpen ? getOpennessState() : nullptr;
+            juce::String selectedId;
+            if (auto *view = getOwnerView())
+            {
+                if (auto *selected = view->getSelectedItem(0))
+                {
+                    for (auto *parent = selected->getParentItem(); parent; parent = parent->getParentItem())
+                    {
+                        if (parent == this)
+                        {
+                            selectedId = selected->getItemIdentifierString();
+                            break;
+                        }
+                    }
+                }
+            }
+
             // Suppress itemOpennessChanged to prevent buildSubItems() from
             // firing when we call setOpen() below — we already have the items.
             m_rebuildingFromModel = true;
@@ -713,17 +779,29 @@ namespace jucyaudio
             spdlog::debug("[NAV] rebuildSubItemsFromModel: '{}' rebuilt with {} sub-items", m_node->getName(), getNumSubItems());
 
             // 3. Manage openness inside the guard so setOpen() doesn't trigger buildSubItems().
-            const bool hasChildren = getNumSubItems() > 0;
-            if (hasChildren)
+            // An open item stays open with no sub-items: Folders with its last root removed shows the next root
+            // added, and a closed item would not be rebuilt for it (#188).
+            if (getNumSubItems() > 0)
             {
                 setOpen(forceOpen || wasOpen);
             }
-            else if (wasOpen)
-            {
-                setOpen(false);
-            }
-
             m_rebuildingFromModel = false;
+
+            // Without a notification: the selection was not changed by the user, and the data view keeps its node.
+            // Finding the item opens every item on the way to it.
+            if (auto *view = getOwnerView(); view && selectedId.isNotEmpty() && isOpen())
+            {
+                if (auto *item = view->findItemFromIdentifierString(selectedId))
+                {
+                    item->setSelected(true, true, juce::dontSendNotification);
+                }
+            }
+            // Then the sub-items open that were open, and closed again that the search opened. This item is open
+            // already, so this opens only sub-items, each building its own from its node as when the user opens it.
+            if (openness && isOpen())
+            {
+                restoreOpennessState(*openness);
+            }
 
             // 4. Force JUCE to recalculate visible rows and repaint.
             treeHasChanged();
