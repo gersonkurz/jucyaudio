@@ -1,6 +1,7 @@
 #include "MarkerRulerComponent.h"
 #include <algorithm>
 #include <cmath>
+#include <format>
 
 namespace jucyaudio
 {
@@ -51,8 +52,7 @@ namespace jucyaudio
                         cacheG.drawLine(x, static_cast<float>(m_tickCacheHeight - 10), x,
                                         static_cast<float>(m_tickCacheHeight), 1.0f);
 
-                        const auto seconds = timeMs / 1000;
-                        const auto timeStr = juce::String::formatted("%d:%02d", seconds / 60, seconds % 60);
+                        const auto timeStr = formatTickLabel(std::chrono::milliseconds{timeMs});
 
                         cacheG.setColour(juce::Colours::lightgrey);
                         cacheG.drawText(timeStr, static_cast<int>(x - 20), 0, 40, 12, juce::Justification::centred);
@@ -160,6 +160,23 @@ namespace jucyaudio
             }
         }
 
+        juce::String MarkerRulerComponent::formatMarkerTime(std::chrono::milliseconds position)
+        {
+            const auto totalMs = position.count();
+            return juce::String{std::format("{}:{:02}.{:03}", totalMs / 60000, (totalMs % 60000) / 1000, totalMs % 1000)};
+        }
+
+        juce::String MarkerRulerComponent::formatTickLabel(std::chrono::milliseconds position)
+        {
+            const auto seconds = position.count() / 1000;
+            return juce::String{std::format("{}:{:02}", seconds / 60, seconds % 60)};
+        }
+
+        juce::String MarkerRulerComponent::formatMarkerTooltip(std::chrono::milliseconds position, const std::string &comment)
+        {
+            return formatMarkerTime(position) + " - " + juce::String::fromUTF8(comment.c_str());
+        }
+
         void MarkerRulerComponent::mouseMove(const juce::MouseEvent &event)
         {
             const auto marker = findMarkerAtPosition(event.x);
@@ -169,13 +186,7 @@ namespace jucyaudio
             {
                 m_hoveredMarkerId = marker->marker_id;
 
-                // Format time for tooltip
-                const auto totalMs = marker->position.count();
-                const auto minutes = totalMs / 60000;
-                const auto seconds = (totalMs % 60000) / 1000;
-                const auto millis = totalMs % 1000;
-
-                m_currentTooltip = juce::String::formatted("%d:%02d.%03d - %s", minutes, seconds, millis, marker->comment.c_str());
+                m_currentTooltip = formatMarkerTooltip(marker->position, marker->comment);
             }
             else
             {

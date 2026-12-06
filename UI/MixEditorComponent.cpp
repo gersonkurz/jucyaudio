@@ -1584,13 +1584,8 @@ namespace jucyaudio
                 return;
                 
             // Show dialog to get marker comment
-            auto* dialog = new juce::AlertWindow{"Add Marker", 
-                                                 juce::String::formatted("Add marker at %d:%02d.%03d", 
-                                                                        position.count() / 60000,
-                                                                        (position.count() % 60000) / 1000,
-                                                                        position.count() % 1000),
-                                                 juce::AlertWindow::NoIcon};
-            
+            auto *dialog = new juce::AlertWindow{"Add Marker", "Add marker at " + MarkerRulerComponent::formatMarkerTime(position), juce::AlertWindow::NoIcon};
+
             dialog->addTextEditor("comment", "", "Comment:");
             dialog->addButton("Add", 1, juce::KeyPress(juce::KeyPress::returnKey));
             dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
@@ -1624,13 +1619,12 @@ namespace jucyaudio
             const auto& mixInfo = m_node->getMixInfo();
             const auto exportFolder = mixInfo.exportFolder.value_or("");
 
-            auto result = juce::AlertWindow::showOkCancelBox(
-                juce::AlertWindow::InfoIcon,
+            auto result = juce::AlertWindow::showOkCancelBox(juce::AlertWindow::InfoIcon,
                 "Mix is Read-Only",
-                juce::String::formatted("This mix was exported to the '%s' folder and is now read-only.\n\n"
-                                       "To edit this mix, you need to move it back to the Mixes folder.\n\n"
-                                       "Move mix back to Mixes for editing?",
-                                       exportFolder.c_str()),
+                "This mix was exported to the '" + juce::String::fromUTF8(exportFolder.c_str()) +
+                    "' folder and is now read-only.\n\n"
+                    "To edit this mix, you need to move it back to the Mixes folder.\n\n"
+                    "Move mix back to Mixes for editing?",
                 "Move Back",
                 "Cancel");
 

@@ -29,6 +29,14 @@ namespace jucyaudio
                 return m_currentTooltip;
             }
 
+            /// A marker's time as m:ss.mmm, and a tick's as m:ss. Formatted with std::format: juce::String::formatted
+            /// reads %s as a wide string on Windows and %d as an int, so a std::string comment or a 64-bit count
+            /// passed to it is undefined (#220).
+            static juce::String formatMarkerTime(std::chrono::milliseconds position);
+            static juce::String formatTickLabel(std::chrono::milliseconds position);
+            /// The tooltip of a hovered marker: its time and its comment.
+            static juce::String formatMarkerTooltip(std::chrono::milliseconds position, const std::string &comment);
+
             // Set the markers to display
             void setMarkers(const std::vector<database::MixMarker> &markers);
 

@@ -17643,6 +17643,18 @@ namespace jucyaudio
                         xEmpty ? std::to_string(*xEmpty) + " px" : std::string{"off"},
                         foundEmpty));
 
+                // #220: the ruler's tooltip and labels take a comment as UTF-8 and times as 64-bit counts. Through
+                // juce::String::formatted the comment was read as a wide string on Windows, and the counts as ints.
+                const auto tooltip = ui::MarkerRulerComponent::formatMarkerTooltip(std::chrono::milliseconds{62345}, "Drop \xc3\xbc here");
+                const auto farTime = ui::MarkerRulerComponent::formatMarkerTime(std::chrono::milliseconds{128849018880123LL});
+                const auto farTick = ui::MarkerRulerComponent::formatTickLabel(std::chrono::milliseconds{128849018880123LL});
+                report.check(tooltip == juce::String::fromUTF8("1:02.345 - Drop \xc3\xbc here") && farTime == "2147483648:00.123" && farTick == "2147483648:00",
+                    std::format("#220: a marker's tooltip shows its comment, and times past an int's range format whole (tooltip '{}', "
+                                "expected '1:02.345 - Drop \xc3\xbc here'; time {}, expected 2147483648:00.123; tick {}, expected 2147483648:00)",
+                        tooltip.toStdString(),
+                        farTime.toStdString(),
+                        farTick.toStdString()));
+
                 juce::AudioFormatManager formats;
                 juce::AudioThumbnailCache thumbnails{1};
                 ui::EnhancedPlayerTestAccess::Waveform waveform{formats, thumbnails};
