@@ -19329,6 +19329,63 @@ namespace jucyaudio
                 return result;
             };
 
+            // --- A folder's first track counts when the album pass decides whether it qualifies (#215) ---
+            //
+            // The row that starts a folder only reset the pass's state, so a two-track folder got an album
+            // from its second track alone, whatever the first one said. A folder of one track still gets no
+            // album (your rule). Its own database, because it writes Albums.
+            {
+                const auto firstRowRoot = selfTestRoot / "foldercache-firstrow";
+                const auto firstRowDb = firstRowRoot / "jucyaudio.db";
+                std::error_code firstRowEc;
+                std::filesystem::remove_all(firstRowRoot, firstRowEc);
+                std::filesystem::create_directories(firstRowRoot, firstRowEc);
+
+                SqliteTrackDatabase scratch;
+                const auto connected = scratch.connect(firstRowDb);
+                report.check(connected.isOk(), std::format("#215: a scratch database could be created (said: '{}')", connected.errorMessage));
+                if (connected.isOk())
+                {
+                    // 1: the first track names another artist. 2: both agree. 3: one track. 4: the first track has
+                    // no album title. 5: one track, in the last folder read, which the check after the loop decides.
+                    // Filenames in index order (idx_tracks_parent_filename decides the row order).
+                    bool seeded = false;
+                    {
+                        SqliteDatabase seed;
+                        seeded = seed.open(pathToString(firstRowDb)) &&
+                                 seed.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES "
+                                              "(1, NULL, 'f1', 'c:\\f1'), (2, NULL, 'f2', 'c:\\f2'), (3, NULL, 'f3', 'c:\\f3'), "
+                                              "(4, NULL, 'f4', 'c:\\f4'), (5, NULL, 'f5', 'c:\\f5');") &&
+                                 seed.execute("INSERT INTO Tracks (track_id, folder_id, filename, artist_name, album_title) VALUES "
+                                              "(1, 1, 'a1.mp3', 'Other Artist', 'Album One'), (2, 1, 'a2.mp3', 'Artist One', 'Album One'), "
+                                              "(3, 2, 'b1.mp3', 'Artist Two', 'Album Two'), (4, 2, 'b2.mp3', 'Artist Two', 'Album Two'), "
+                                              "(5, 3, 'c1.mp3', 'Artist Three', 'Album Three'), "
+                                              "(6, 4, 'd1.mp3', 'Artist Four', ''), (7, 4, 'd2.mp3', 'Artist Four', 'Album Four'), "
+                                              "(8, 5, 'e1.mp3', 'Artist Five', 'Album Five');");
+                    }
+                    const bool passed = seeded && scratch.getFolderDatabase().discoverAlbums();
+                    std::string albumFolders;
+                    {
+                        SqliteDatabase reader;
+                        if (reader.open(pathToString(firstRowDb)))
+                        {
+                            SqliteStatement stmt{reader, "SELECT folder_id FROM Albums ORDER BY folder_id;"};
+                            while (stmt.isValid() && stmt.getNextResult())
+                            {
+                                albumFolders += std::format("{}{}", albumFolders.empty() ? "" : ",", stmt.getInt64(0));
+                            }
+                        }
+                    }
+                    report.check(passed && albumFolders == "2",
+                        std::format("#215: the album pass checks a folder's first track too: only the folder whose two tracks agree "
+                                    "gets an album, not one whose first track disagrees, has no album title, or is its only track, the last folder included "
+                                    "(seeded: {}, pass: {}, albums in folder(s): '{}', expected '2')",
+                            seeded,
+                            passed,
+                            albumFolders));
+                }
+            }
+
             // --- A cache build that could not read the tracks invents no album ---
             //
             // The album pass decides a folder's album from the tracks it has seen so far, and it only
@@ -19636,8 +19693,7 @@ namespace jucyaudio
                     // nothing: what it decided describes a library that is no longer there. The gap is reached
                     // through a test hook rather than timing. In the gap, folder 102's second track loses its
                     // album title, so the albums decided before the gap include one that the library no longer
-                    // supports. The title and not the artist, because the pass does not compare a folder's first
-                    // track (#215).
+                    // supports.
                     {
                         SqliteDatabase seed;
                         const bool seeded = seed.open(pathToString(discoveryDb)) &&

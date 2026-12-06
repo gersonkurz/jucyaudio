@@ -371,6 +371,9 @@ namespace jucyaudio
             std::string lastKnownAlbumName;
             bool useThisFolder = true;
             bool folderAlreadyHasAlbum = false;
+            // A folder of one track gets no album (the owner's rule). Counted, because every track of a folder,
+            // its first one included, is checked against the others (#215).
+            int64_t tracksInFolder = 0;
 
             std::vector<NewAlbumInfo> albums;
             std::unordered_set<FolderId> albumFolders;
@@ -394,7 +397,7 @@ namespace jucyaudio
                 {
                     if (useThisFolder)
                     {
-                        if (!folderAlreadyHasAlbum && (lastKnownFolderId > 0))
+                        if (!folderAlreadyHasAlbum && (lastKnownFolderId > 0) && tracksInFolder >= 2)
                         {
                             if (albumFolders.contains(lastKnownFolderId))
                             {
@@ -416,9 +419,13 @@ namespace jucyaudio
                     lastKnownAlbumName.clear();
                     useThisFolder = true;
                     folderAlreadyHasAlbum = false;
+                    tracksInFolder = 0;
                     lastKnownFolderId = folderId;
                 }
-                else if (useThisFolder)
+                // The row that starts a folder is checked like every other: it used to only reset the state above,
+                // so a folder's album was decided without its first track (#215).
+                ++tracksInFolder;
+                if (useThisFolder)
                 {
                     if (artistName.empty())
                     {
@@ -483,7 +490,7 @@ namespace jucyaudio
                 return false;
             }
 
-            if (useThisFolder && !folderAlreadyHasAlbum && lastKnownFolderId > 0)
+            if (useThisFolder && !folderAlreadyHasAlbum && lastKnownFolderId > 0 && tracksInFolder >= 2)
             {
                 if (!albumFolders.contains(lastKnownFolderId) &&
                     !lastKnownArtistName.empty() && !lastKnownAlbumName.empty())
