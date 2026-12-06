@@ -140,14 +140,15 @@ namespace jucyaudio
             // --- 1. Basic Setup & Background ---
             auto &lf = getLookAndFeel();
             auto bounds = getLocalBounds();
+            // Asked once: it looks up the parent timeline (#150).
+            const bool selected = isSelected();
 
-            g.setColour(
-                isSelected() ? lf.findColour(juce::TextEditor::backgroundColourId).brighter(0.2f) : lf.findColour(juce::TextEditor::backgroundColourId));
+            g.setColour(selected ? lf.findColour(juce::TextEditor::backgroundColourId).brighter(0.2f) : lf.findColour(juce::TextEditor::backgroundColourId));
             g.fillRoundedRectangle(bounds.toFloat(), 4.0f);
 
             auto waveformArea = bounds.removeFromBottom(WAVEFORM_SECTION_HEIGHT);
 
-            if (isSelected())
+            if (selected)
             {
                 g.setColour(juce::Colours::orange);
                 g.drawRoundedRectangle(bounds.toFloat().reduced(1), 4.0f, 2.0f);
@@ -183,9 +184,8 @@ namespace jucyaudio
             // --- 5. Drawing ---
             if (waveformDrawRect.getWidth() > 0)
             {
-                auto waveformColour = isSelected()
-                                          ? lf.findColour(juce::TreeView::selectedItemBackgroundColourId).withAlpha(0.5f)
-                                          : lf.findColour(jucyaudio::ui::waveformColourId).withAlpha(0.7f);
+                auto waveformColour = selected ? lf.findColour(juce::TreeView::selectedItemBackgroundColourId).withAlpha(0.5f)
+                                               : lf.findColour(jucyaudio::ui::waveformColourId).withAlpha(0.7f);
                 g.setColour(waveformColour);
 
                 // Log zoom-related info for debugging (debug level to avoid impacting paint performance)

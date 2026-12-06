@@ -17783,6 +17783,86 @@ namespace jucyaudio
                         std::format("#73: the splash screen's logo decodes and sets its size to 1024 x 800 ({} x {})", splash.getWidth(), splash.getHeight()));
                 }
 
+                // #150: a reorder drag step repaints what its feedback covers, before and after the move, not the whole
+                // timeline. The area has to hold everything paint draws for it: the lifted original, the floating
+                // rectangle, the target track and the insertion line across the timeline's width above it.
+                {
+                    using jucyaudio::ui::TimelineComponent;
+                    const juce::Rectangle<int> original{10, 40, 200, 60};
+                    const juce::Rectangle<int> floating{60, 140, 200, 60};
+                    const juce::Rectangle<int> target{300, 240, 150, 60};
+                    const auto area = TimelineComponent::reorderFeedbackArea(original, floating, target, 2000);
+                    const auto band = TimelineComponent::insertionLineBounds(target, 2000);
+                    const bool coversAll =
+                        area.containsRectangle(original) && area.containsRectangle(floating) && area.containsRectangle(target) && area.containsRectangle(band);
+                    const bool notEverything = !area.containsPoint({1500, 400}) && !area.containsPoint({1000, 100});
+                    const auto withoutTarget = TimelineComponent::reorderFeedbackArea(original, floating, std::nullopt, 2000);
+                    report.check(coversAll && notEverything && band == juce::Rectangle<int>{0, 238, 2000, 4} && !withoutTarget.intersectsRectangle(band),
+                        std::format("#150: a reorder drag repaints the original, the floating rectangle, the target and its insertion line, and "
+                                    "not the rest of the timeline (covers all {}, leaves the rest {}, band {} {} {} {})",
+                            coversAll,
+                            notEverything,
+                            band.getX(),
+                            band.getY(),
+                            band.getWidth(),
+                            band.getHeight()));
+
+                    // The cue drag's dashed line at x = 100.7 is drawn antialiased across pixels 100 and 101.
+                    const auto strip = TimelineComponent::cuePreviewStrip(std::chrono::milliseconds{1007}, 100.0, 300);
+                    const bool stripCovers = strip.contains(juce::Rectangle<int>{100, 0, 2, 300});
+                    const bool noTimeNoStrip = TimelineComponent::cuePreviewStrip(std::nullopt, 100.0, 300).isEmpty();
+                    const bool hugeNoStrip = TimelineComponent::cuePreviewStrip(std::chrono::hours{100000}, 1.0e6, 300).isEmpty();
+                    report.check(stripCovers && strip.getWidth() <= 8 && noTimeNoStrip && hugeNoStrip,
+                        std::format("#150: a cue drag repaints a narrow strip around its preview line (x {} w {} h {}; none without a time {}, "
+                                    "none for an x past an int {})",
+                            strip.getX(),
+                            strip.getWidth(),
+                            strip.getHeight(),
+                            noTimeNoStrip,
+                            hugeNoStrip));
+                }
+
+                // #150: a narrow repaint through a grid label and not its line draws the label again. At the default
+                // 2.5 px/s the 30 s line is at x 75 and its label at 79 to 179; the strip 95 to 115 crosses the text only.
+                // Painted once whole, then the strip cleared and painted alone: the strip must come out as it did.
+                {
+                    juce::AudioFormatManager stripFormats;
+                    juce::AudioThumbnailCache stripThumbnails{1};
+                    jucyaudio::ui::TimelineComponent stripTimeline{stripFormats, stripThumbnails};
+                    stripTimeline.setSize(1000, 200);
+                    juce::Component &stripPainter = stripTimeline; // paint() is private in TimelineComponent, public in Component
+                    const juce::Rectangle<int> strip{95, 0, 20, 200};
+                    juce::Image whole{juce::Image::ARGB, 1000, 200, true};
+                    {
+                        juce::Graphics g{whole};
+                        stripPainter.paint(g);
+                    }
+                    // Cleared to transparent, as the whole paint started: the timeline's background is not opaque.
+                    juce::Image repainted = whole.createCopy();
+                    repainted.clear(strip);
+                    {
+                        juce::Graphics g{repainted};
+                        g.reduceClipRegion(strip);
+                        stripPainter.paint(g);
+                    }
+                    int differing = 0;
+                    int textPixels = 0;
+                    const auto background = whole.getPixelAt(140, 150); // between the grid lines at 75 and 150
+                    for (int y = strip.getY(); y < strip.getBottom(); ++y)
+                    {
+                        for (int x = strip.getX(); x < strip.getRight(); ++x)
+                        {
+                            differing += whole.getPixelAt(x, y) != repainted.getPixelAt(x, y) ? 1 : 0;
+                            textPixels += (y < 30 && whole.getPixelAt(x, y) != background) ? 1 : 0;
+                        }
+                    }
+                    report.check(differing == 0 && textPixels > 0,
+                        std::format("#150: a repaint of a strip through a grid label and not its line draws the label again ({} of the strip's "
+                                    "pixels differ from a whole paint; {} label pixels in the strip)",
+                            differing,
+                            textPixels));
+                }
+
                 Toolbar::filter(toolbar).setText("bpm:>120", false);
                 Toolbar::clear(toolbar).triggerClick();
                 juce::MessageManager::getInstance()->runDispatchLoopUntil(50);

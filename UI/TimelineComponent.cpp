@@ -882,18 +882,21 @@ namespace jucyaudio
             // Draw the time grid - but only for the visible area
             const auto gridLineColour = getLookAndFeel().findColour(juce::TextEditor::outlineColourId);
             const auto textColour = getLookAndFeel().findColour(juce::Label::textColourId);
-            
-            // Calculate the first and last visible grid lines
+
+            // Calculate the first and last visible grid lines. A line's label reaches kGridLabelReach px to its right,
+            // so a line left of the clip still draws when its label crosses it: a drag repaints narrow strips, and a
+            // strip through a label and not its line would otherwise clear the text and not draw it again (#150).
+            constexpr float kGridLabelReach = 104.0f;            // drawText below: x + 4, 100 wide
             const float gridSpacing = 30.0f * m_pixelsPerSecond; // 30-second intervals
-            const int firstGridLine = std::max(0, static_cast<int>(clipLeft / gridSpacing));
+            const int firstGridLine = std::max(0, static_cast<int>((clipLeft - kGridLabelReach) / gridSpacing));
             const int lastGridLine = static_cast<int>(clipRight / gridSpacing) + 1;
-            
+
             for (int i = firstGridLine; i <= lastGridLine; ++i)
             {
                 const float x = i * gridSpacing;
-                
-                // Only draw if actually in the clip region
-                if (x >= clipLeft - 1 && x <= clipRight + 1)
+
+                // Only draw if the line or its label is in the clip region
+                if (x >= clipLeft - kGridLabelReach - 1 && x <= clipRight + 1)
                 {
                     g.setColour(gridLineColour);
                     g.drawVerticalLine(juce::roundToInt(x), 0.0f, static_cast<float>(getHeight()));
@@ -942,19 +945,8 @@ namespace jucyaudio
             if (m_isDraggingTrackForReorder && m_draggedTrackForReorder)
             {
                 // 1. Draw floating rectangle that follows the mouse cursor (both X and Y)
-                auto originalBounds = m_draggedTrackForReorder->getBounds();
-
-                // Calculate offset from drag start to current position
-                int xOffset = m_currentDragPosition.x - m_trackDragStartPosition.x;
-                int yOffset = m_currentDragPosition.y - m_trackDragStartPosition.y;
-
-                // Create floating rectangle at new position (moves both X and Y with mouse)
-                juce::Rectangle<int> floatingRect(
-                    originalBounds.getX() + xOffset,
-                    originalBounds.getY() + yOffset,
-                    originalBounds.getWidth(),
-                    originalBounds.getHeight()
-                );
+                const auto originalBounds = m_draggedTrackForReorder->getBounds();
+                const auto floatingRect = reorderFloatingRect();
 
                 // Draw semi-transparent floating track
                 g.setColour(juce::Colours::orange.withAlpha(0.5f));
@@ -967,31 +959,88 @@ namespace jucyaudio
                 g.fillRect(originalBounds);
 
                 // 2. Draw drop indicator - highlight target track and show insertion line
-                if (m_dropTargetOrderInMix >= 0)
+                if (const auto target = reorderTargetBounds())
                 {
-                    // Find and highlight the target track
-                    for (const auto &view : m_trackViews)
-                    {
-                        if (view.mixTrackData.orderInMix == m_dropTargetOrderInMix)
-                        {
-                            auto targetBounds = view.component->getBounds();
+                    const auto targetBounds = *target;
 
-                            // Draw semi-transparent highlight over target track
-                            g.setColour(juce::Colours::cyan.withAlpha(0.3f));
-                            g.fillRect(targetBounds);
+                    // Draw semi-transparent highlight over target track
+                    g.setColour(juce::Colours::cyan.withAlpha(0.3f));
+                    g.fillRect(targetBounds);
 
-                            // Draw border around target track
-                            g.setColour(juce::Colours::cyan.withAlpha(0.8f));
-                            g.drawRect(targetBounds, 2);
+                    // Draw border around target track
+                    g.setColour(juce::Colours::cyan.withAlpha(0.8f));
+                    g.drawRect(targetBounds, 2);
 
-                            // Draw horizontal insertion line at top of target track
-                            g.setColour(juce::Colours::orange.withAlpha(0.9f));
-                            g.fillRect(0, targetBounds.getY() - 2, getWidth(), 4);
-                            break;
-                        }
-                    }
+                    // Draw horizontal insertion line at top of target track
+                    g.setColour(juce::Colours::orange.withAlpha(0.9f));
+                    g.fillRect(insertionLineBounds(targetBounds, getWidth()));
                 }
             }
+        }
+
+        juce::Rectangle<int> TimelineComponent::insertionLineBounds(juce::Rectangle<int> target, int width)
+        {
+            return {0, target.getY() - 2, width, 4};
+        }
+
+        juce::RectangleList<int> TimelineComponent::reorderFeedbackArea(
+            juce::Rectangle<int> original, juce::Rectangle<int> floating, std::optional<juce::Rectangle<int>> target, int width)
+        {
+            juce::RectangleList<int> area;
+            area.add(original);
+            area.add(floating);
+            if (target)
+            {
+                area.add(*target);
+                area.add(insertionLineBounds(*target, width));
+            }
+            return area;
+        }
+
+        juce::Rectangle<int> TimelineComponent::cuePreviewStrip(std::optional<Duration_t> time, double pixelsPerSecond, int height)
+        {
+            if (!time)
+            {
+                return {};
+            }
+            // paint draws the dashed line at this x, one pixel wide and antialiased; two pixels either side cover it.
+            const auto x = std::chrono::duration<double>(*time).count() * pixelsPerSecond;
+            if (!std::isfinite(x) || std::abs(x) > 1.0e9)
+            {
+                return {};
+            }
+            return {static_cast<int>(std::floor(x)) - 2, 0, 5, height};
+        }
+
+        juce::Rectangle<int> TimelineComponent::reorderFloatingRect() const
+        {
+            const auto original = m_draggedTrackForReorder->getBounds();
+            return original + (m_currentDragPosition - m_trackDragStartPosition);
+        }
+
+        std::optional<juce::Rectangle<int>> TimelineComponent::reorderTargetBounds() const
+        {
+            if (m_dropTargetOrderInMix < 0)
+            {
+                return std::nullopt;
+            }
+            for (const auto &view : m_trackViews)
+            {
+                if (view.mixTrackData.orderInMix == m_dropTargetOrderInMix)
+                {
+                    return view.component->getBounds();
+                }
+            }
+            return std::nullopt;
+        }
+
+        juce::RectangleList<int> TimelineComponent::currentReorderFeedbackArea() const
+        {
+            if (!m_isDraggingTrackForReorder || m_draggedTrackForReorder == nullptr)
+            {
+                return {};
+            }
+            return reorderFeedbackArea(m_draggedTrackForReorder->getBounds(), reorderFloatingRect(), reorderTargetBounds(), getWidth());
         }
 
         void TimelineComponent::refreshLayout()
@@ -1313,6 +1362,9 @@ namespace jucyaudio
         {
             if (m_isDraggingTrackForReorder && m_draggedTrackForReorder)
             {
+                // What the feedback covers before this move; repainted below together with what it covers after.
+                const auto areaBefore = currentReorderFeedbackArea();
+
                 // Update current drag position for floating rectangle
                 m_currentDragPosition = event.position.toInt();
 
@@ -1347,7 +1399,16 @@ namespace jucyaudio
                 // If targetTrack == m_draggedTrackForReorder, don't change m_dropTargetOrderInMix
                 // (keep previous target if we had one, or -1 if we didn't)
 
-                repaint(); // Repaint to update both floating rectangle and drop indicator
+                // Only where the floating rectangle, the lifted original, the target and its insertion line were and
+                // are now. Repainting the whole timeline redrew every visible track's waveform on every pixel the
+                // mouse moved (#150).
+                for (const auto &area : {areaBefore, currentReorderFeedbackArea()})
+                {
+                    for (const auto &rect : area)
+                    {
+                        repaint(rect);
+                    }
+                }
             }
         }
 
@@ -1950,6 +2011,7 @@ namespace jucyaudio
                     };
                     view.component->onCueDragInProgress = [this](int orderInMix, bool isAttachPoint, std::optional<Duration_t> previewTime)
                     {
+                        const auto stripBefore = cuePreviewStrip(m_cueDragPreviewTime, m_pixelsPerSecond, getHeight());
                         if (previewTime.has_value())
                         {
                             // Find the track view for this orderInMix
@@ -1961,18 +2023,6 @@ namespace jucyaudio
                                     // componentStartTime is where the component starts on the timeline
                                     // So absolute position = componentStartTime + offset_within_component
                                     
-                                    // Debug for track 22650
-                                    if (tv.mixTrackData.trackId == 22650)
-                                    {
-                                        spdlog::info("[Track 22650 Timeline Debug] Preview line calculation:");
-                                        spdlog::info("  - componentStartTime: {} ms", tv.componentStartTime.count());
-                                        spdlog::info("  - previewTime: {} ms", previewTime->count());
-                                        spdlog::info("  - cueStart: {} ms", tv.mixTrackData.cueStart.count());
-                                        spdlog::info("  - offset: {} ms", (*previewTime - tv.mixTrackData.cueStart).count());
-                                        spdlog::info("  - final preview position: {} ms", 
-                                            (tv.componentStartTime + (*previewTime - tv.mixTrackData.cueStart)).count());
-                                    }
-                                    
                                     m_cueDragPreviewTime = tv.componentStartTime + (*previewTime - tv.mixTrackData.cueStart);
                                     break;
                                 }
@@ -1982,7 +2032,9 @@ namespace jucyaudio
                         {
                             m_cueDragPreviewTime = std::nullopt;
                         }
-                        repaint();
+                        // The dashed line where it was and where it is, not the whole timeline on every drag step (#150).
+                        repaint(stripBefore);
+                        repaint(cuePreviewStrip(m_cueDragPreviewTime, m_pixelsPerSecond, getHeight()));
                     };
 
                     addAndMakeVisible(*view.component);
@@ -2038,9 +2090,10 @@ namespace jucyaudio
                 const double attachToTime = currentAudioStart + std::chrono::duration<double>(currentTrack.attachTo).count();
 
                 const float attachX = static_cast<float>(attachToTime * m_pixelsPerSecond);
-                
-                // Only draw if the line is visible
-                if (attachX >= clipLeft - 1 && attachX <= clipRight + 1)
+
+                // Only draw if the line or its label is visible. The label is 40 px wide, centred on the line, so it
+                // reaches 20 px either side; see the grid labels in paint() for why that counts (#150).
+                if (attachX >= clipLeft - 21 && attachX <= clipRight + 21)
                 {
                     g.setColour(juce::Colours::orange.withAlpha(0.7f));
                     g.drawVerticalLine(juce::roundToInt(attachX), 0.0f, static_cast<float>(getHeight()));

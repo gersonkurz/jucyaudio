@@ -119,6 +119,19 @@ namespace jucyaudio
             /// dereferences it, and the drop indicator stays on screen besides.
             void cancelReorderDrag();
 
+            /// @brief The insertion line drawn above a reorder drag's target track: the timeline's full width, 4 px high.
+            static juce::Rectangle<int> insertionLineBounds(juce::Rectangle<int> target, int width);
+
+            /// @brief What a reorder drag's feedback covers: the lifted original, the floating rectangle and, with a
+            ///        target, the target track and its insertion line. A drag step repaints this before and after
+            ///        the move, not the whole timeline (#150).
+            static juce::RectangleList<int> reorderFeedbackArea(
+                juce::Rectangle<int> original, juce::Rectangle<int> floating, std::optional<juce::Rectangle<int>> target, int width);
+
+            /// @brief The strip a cue drag's dashed preview line at @p time is drawn in, 5 px wide and @p height
+            ///        high; empty without a time or for an x that does not fit an int (#150).
+            static juce::Rectangle<int> cuePreviewStrip(std::optional<Duration_t> time, double pixelsPerSecond, int height);
+
             /// @brief Locks the timeline if its loader no longer describes the database.
             ///
             /// Call after every reload attempt. A failed reload leaves the previous tracks in place -
@@ -582,6 +595,12 @@ namespace jucyaudio
 
             /** @brief The current mouse position during drag (for floating rectangle visualization) */
             juce::Point<int> m_currentDragPosition;
+
+            /// The reorder drag's floating rectangle, its target's bounds and both with the original: the geometry
+            /// paint draws and a drag step repaints. Call only while a reorder drag is under way.
+            juce::Rectangle<int> reorderFloatingRect() const;
+            std::optional<juce::Rectangle<int>> reorderTargetBounds() const;
+            juce::RectangleList<int> currentReorderFeedbackArea() const;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(TimelineComponent)
         };
