@@ -16242,6 +16242,37 @@ namespace jucyaudio
                         }
                         const auto warmFolder = mp3sWritten ? db.getFolderDatabase().findOrCreateFolderByPath(warmDir) : FolderId{-1};
                         report.check(warmFolder > 0, "#151: the MP3 fixtures are written and their folder resolves");
+
+                        // A warm-up stopped before its last read leaves the reader not warmed, so a rebuild does not
+                        // reuse it as fully indexed (#216). A file shorter than one 10 s step reaches the last read
+                        // without a step, so a stop that is already set is a stop between the steps and the tail.
+                        {
+                            // In a folder of its own: the scenario below loads its rows from warmDir.
+                            const auto shortMp3 = workRoot / "Warm216" / "short.mp3";
+                            std::filesystem::create_directories(shortMp3.parent_path(), ec);
+                            const bool shortWritten = !ec && writeTwoToneMp3(shortMp3, 44100, 5 * 44100);
+                            const auto warmedAfter = [&shortMp3](bool stop) -> std::optional<bool>
+                            {
+                                juce::MP3AudioFormat format;
+                                audio::PlaybackTrackSource source{TrackId{1}, 0, nullptr, MixTrack{}};
+                                source.reader.reset(format.createReaderFor(new juce::FileInputStream{juce::File{ui::jucePathFromFs(shortMp3)}}, true));
+                                if (!source.reader)
+                                {
+                                    return std::nullopt;
+                                }
+                                source.warmed.store(false);
+                                const std::atomic<bool> stopFlag{stop};
+                                source.warmSeekIndex(stopFlag);
+                                return source.warmed.load();
+                            };
+                            const auto stopped = shortWritten ? warmedAfter(true) : std::nullopt;
+                            const auto run = shortWritten ? warmedAfter(false) : std::nullopt;
+                            report.check(stopped.has_value() && !*stopped && run.has_value() && *run,
+                                std::format("#216: a warm-up stopped before its last read leaves the reader not warmed, and one that runs "
+                                            "to the end warms it (stopped: {}, run: {})",
+                                    stopped ? (*stopped ? "warmed" : "not warmed") : "no reader",
+                                    run ? (*run ? "warmed" : "not warmed") : "no reader"));
+                        }
                         if (warmFolder > 0)
                         {
                             // Declared before the engine: its warm-up threads run the hook until the state is freed.

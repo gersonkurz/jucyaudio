@@ -398,8 +398,11 @@ namespace jucyaudio
                     return;  // aborted; leave warmed=false, this reader won't be reused
                 reader->read(&scratch, 0, 1152, pos, true, true);
             }
-            if (!stopFlag.load(std::memory_order_acquire))
-                reader->read(&scratch, 0, 1152, len - 1152, true, true);
+            // A stop that comes after the last step skips the tail as well, and the index is not complete: a rebuild
+            // must not reuse this reader as warmed, or a seek into the tail scans forward on the read-ahead thread (#216).
+            if (stopFlag.load(std::memory_order_acquire))
+                return;
+            reader->read(&scratch, 0, 1152, len - 1152, true, true);
 
             warmed.store(true, std::memory_order_release);
             spdlog::info("[MP3-WARM] Built seek index for track {} ({} samples) in {:.1f} ms",
