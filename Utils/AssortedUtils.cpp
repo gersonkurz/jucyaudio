@@ -351,10 +351,9 @@ namespace jucyaudio
 
             // Get environment variable value
             std::string varName = match[1].str();
-            const char* envValue = std::getenv(varName.c_str());
-            if (envValue)
+            if (const auto envValue = environmentVariable(varName))
             {
-                expanded += envValue;
+                expanded += *envValue;
             }
             else
             {
@@ -375,7 +374,36 @@ namespace jucyaudio
         std::replace(result.begin(), result.end(), '/', '\\');
 #endif
 
-        return std::filesystem::path{result};
+        // UTF-8, as the environment values and the configured paths are, whatever the process locale is yet.
+        return pathFromString(result);
+    }
+
+    std::optional<std::string> environmentVariable(const std::string &name)
+    {
+#if defined(_WIN32) || defined(_WIN64)
+        const auto *value = _wgetenv(pathFromString(name).c_str());
+        if (value == nullptr)
+        {
+            return std::nullopt;
+        }
+        return pathToString(std::filesystem::path{value});
+#else
+        const auto *value = std::getenv(name.c_str());
+        if (value == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string{value};
+#endif
+    }
+
+    void setEnvironmentVariable(const std::string &name, const std::string &value)
+    {
+#if defined(_WIN32) || defined(_WIN64)
+        _wputenv_s(pathFromString(name).c_str(), pathFromString(value).c_str());
+#else
+        setenv(name.c_str(), value.c_str(), 1);
+#endif
     }
 
     std::string getDefaultConfigRootTemplate()
@@ -406,11 +434,10 @@ namespace jucyaudio
     std::filesystem::path getConfigRoot()
     {
         // Check for JUCYAUDIO_CONFIG environment variable override
-        const char* configOverride = std::getenv("JUCYAUDIO_CONFIG");
-        if (configOverride && configOverride[0] != '\0')
+        if (const auto configOverride = environmentVariable("JUCYAUDIO_CONFIG"); configOverride && !configOverride->empty())
         {
-            spdlog::info("Using JUCYAUDIO_CONFIG override: {}", configOverride);
-            return expandPath(configOverride);
+            spdlog::info("Using JUCYAUDIO_CONFIG override: {}", *configOverride);
+            return expandPath(*configOverride);
         }
 
         // Use platform-specific default

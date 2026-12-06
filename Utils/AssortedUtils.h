@@ -306,6 +306,18 @@ namespace jucyaudio
     std::filesystem::path expandPath(const std::string& path);
 
     /**
+     * @brief The value of an environment variable, in UTF-8, or nothing if it is not set.
+     *
+     * On Windows the runtime's narrow environment is in the ANSI code page, whatever the locale is later set to, so
+     * the wide one is read and converted. A path in the user's profile ("C:\Users\José") would otherwise come back
+     * in bytes that are not the UTF-8 the rest of the app reads its strings in (#213).
+     */
+    std::optional<std::string> environmentVariable(const std::string &name);
+
+    /// @brief Sets an environment variable of this process to a UTF-8 value, for environmentVariable() to read.
+    void setEnvironmentVariable(const std::string &name, const std::string &value);
+
+    /**
      * @brief Gets the default configuration root directory for the current platform.
      *
      * If JUCYAUDIO_CONFIG environment variable is set, returns that path.

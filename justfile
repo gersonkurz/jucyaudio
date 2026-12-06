@@ -187,13 +187,16 @@ release-check:
     if ("{{arch}}" -ne "x64" -and "{{arch}}" -ne "arm64") { Write-Host "release-check: FAILED at 'target architecture' with exit code 2 - releases are built for x64 and arm64, and this shell targets {{arch}}"; exit 2 };     $steps = @(@("fresh configure", { cmake --preset {{arch}}-release --fresh }), @("self test", { just selftest Release }));     if ("{{arch}}" -eq "x64") { $steps += ,@("AddressSanitizer fresh configure", { cmake --preset x64-asan --fresh }); $steps += ,@("AddressSanitizer self test", { just selftest-asan }) };     $steps += ,@("installer", { just _package-windows {{arch}} build-{{arch}}-release/release-check });     foreach ($step in $steps) { Write-Host "release-check: $($step[0])"; & $step[1]; if ($LASTEXITCODE -ne 0) { Write-Host "release-check: FAILED at '$($step[0])' with exit code $LASTEXITCODE"; exit $LASTEXITCODE } };     $sanitizer = if ("{{arch}}" -eq "x64") { "AddressSanitizer self test passed" } else { "AddressSanitizer self test skipped (x64 only)" };     Write-Host "release-check: PASSED for {{arch}} - self test passed, $sanitizer, installer built: build-{{arch}}-release/release-check/jucyaudio-{{version}}-{{arch}}.msi"
 
 # Runs the built self test of one build tree against throwaway config and library roots under it.
+# The config root's name ends in an e with an acute accent, made with [char]0xE9 rather than written
+# here, so every suite starts from a directory whose name is not ASCII but is in the ANSI code page
+# (#213). Each line runs in a shell of its own, so each line that needs the name makes it.
 [windows]
 _selftest-run-windows tree config:
-    if (Test-Path "{{tree}}/selftest-config") { Remove-Item -Recurse -Force "{{tree}}/selftest-config" }
-    New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-config" | Out-Null
+    $conf = "{{tree}}/selftest-config-" + [char]0xE9; if (Test-Path $conf) { Remove-Item -Recurse -Force $conf }
+    $conf = "{{tree}}/selftest-config-" + [char]0xE9; New-Item -ItemType Directory -Force -Path $conf | Out-Null
     if (Test-Path "{{tree}}/selftest-root") { Remove-Item -Recurse -Force "{{tree}}/selftest-root" }
     New-Item -ItemType Directory -Force -Path "{{tree}}/selftest-root" | Out-Null
-    $env:JUCYAUDIO_CONFIG = (Resolve-Path "{{tree}}/selftest-config").Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "{{tree}}/selftest-root").Path; $p = Start-Process -FilePath "{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "{{tree}}/selftest-root/*-results.txt"; Get-ChildItem "{{tree}}/selftest-root" -Filter "asan.*" | ForEach-Object { Write-Host "AddressSanitizer report: $($_.FullName)"; Get-Content $_.FullName }; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
+    $env:JUCYAUDIO_CONFIG = (Resolve-Path ("{{tree}}/selftest-config-" + [char]0xE9)).Path; $env:JUCYAUDIO_SELFTEST_ROOT = (Resolve-Path "{{tree}}/selftest-root").Path; $p = Start-Process -FilePath "{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.exe" -ArgumentList "--selftest-scan" -Wait -PassThru; Get-Content "{{tree}}/selftest-root/*-results.txt"; Get-ChildItem "{{tree}}/selftest-root" -Filter "asan.*" | ForEach-Object { Write-Host "AddressSanitizer report: $($_.FullName)"; Get-Content $_.FullName }; if ($p.ExitCode -ne 0) { Write-Host "SELF TEST FAILED"; exit $p.ExitCode }; Write-Host "Self test passed."
 
 # Record recovery data for every mix that has none, and write each a playlist (Windows).
 # One-off: recomputes every mix's stored total_length. Mixes that are already correct are left
@@ -272,7 +275,8 @@ selftest config=default_build_type $JUCYAUDIO_SELFTEST_SUITES="":
     #!/usr/bin/env bash
     set -euo pipefail
     just build {{config}}
-    conf="$PWD/build-{{arch}}/selftest-config"
+    # A config root whose name is not ASCII, as on Windows (#213).
+    conf="$PWD/build-{{arch}}/selftest-config-é"
     root="$PWD/build-{{arch}}/selftest-root"
     rm -rf "$conf" "$root" && mkdir -p "$conf" "$root"
     code=0

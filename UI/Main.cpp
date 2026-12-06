@@ -187,11 +187,15 @@ namespace jucyaudio
             //==============================================================================
             void initialise([[maybe_unused]] const juce::String &commandLine) override
             {
+                // First: from here on every narrow string is UTF-8. The config root and file name below are made into
+                // strings and read back later, and on Windows a string made before the switch is in the ANSI code page
+                // and does not read back as the same path after it (#213). Logged once logging is set up.
+                const auto localeError = setGlobalLocale("en_US.UTF-8");
                 initializeConfigRoot();
                 setupLogging();
 
                 const auto arguments = juce::StringArray::fromTokens(commandLine, true);
-                if (!setUtf8Locale())
+                if (!utf8LocaleUsable(localeError))
                 {
                     // Before anything reads the library. quit() needs a running message loop, so it is called from
                     // the message box's callback, or for a headless run, which shows nothing, from a posted call.
@@ -672,14 +676,10 @@ namespace jucyaudio
 
                 // Set JUCYAUDIO_CONFIG environment variable so ${JUCYAUDIO_CONFIG} expands in config files
                 // This ensures expandPath() can resolve ${JUCYAUDIO_CONFIG} references
-#if defined(_WIN32) || defined(_WIN64)
-                _putenv_s("JUCYAUDIO_CONFIG", m_configRoot.string().c_str());
-#else
-                setenv("JUCYAUDIO_CONFIG", m_configRoot.string().c_str(), 1);
-#endif
+                setEnvironmentVariable("JUCYAUDIO_CONFIG", pathToString(m_configRoot));
 
                 // Set the config filename
-                g_strConfigFilename = (m_configRoot / "jucyaudio.toml").string();
+                g_strConfigFilename = pathToString(m_configRoot / "jucyaudio.toml");
             }
 
             void generateSampleConfigIfNeeded()
@@ -759,11 +759,12 @@ namespace jucyaudio
             /// Windows 10 1803, the minimum supported version; on an older system the stored paths would be read in
             /// the ANSI code page, and a library written on one side of that line would not match itself on the other
             /// (#192). On macOS a path is its bytes, so a failure there is logged and the app goes on, as before.
-            bool setUtf8Locale()
+            // Whether the UTF-8 locale initialise() set first is in place; logs the outcome.
+            bool utf8LocaleUsable(const std::optional<std::string> &localeError)
             {
-                if (const auto error = setGlobalLocale("en_US.UTF-8"))
+                if (localeError)
                 {
-                    spdlog::error("Locale error: {}", *error);
+                    spdlog::error("Locale error: {}", *localeError);
 #if JUCE_WINDOWS
                     spdlog::error("The UTF-8 locale is not available: JucyAudio needs Windows 10 version 1803 or later.");
                     return false;

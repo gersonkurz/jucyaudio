@@ -3280,7 +3280,8 @@ namespace jucyaudio
 
         std::string prepareSelfTestEnvironment(std::filesystem::path &rootOut, std::filesystem::path &databasePathOut)
         {
-            const char *const configured = std::getenv(kRootEnvVar);
+            const auto configuredValue = environmentVariable(kRootEnvVar);
+            const char *const configured = configuredValue ? configuredValue->c_str() : nullptr;
             if (configured == nullptr || configured[0] == 0)
             {
                 return std::format("{} is not set. This mode deletes and rewrites whatever it is pointed at, so it only runs"
