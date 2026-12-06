@@ -163,6 +163,7 @@ namespace jucyaudio
         void MarkerRulerComponent::mouseMove(const juce::MouseEvent &event)
         {
             const auto marker = findMarkerAtPosition(event.x);
+            const auto hoveredBefore = m_hoveredMarkerId;
 
             if (marker.has_value())
             {
@@ -182,7 +183,11 @@ namespace jucyaudio
                 m_currentTooltip = "Alt+Click to add marker";
             }
 
-            repaint();
+            // Only the highlight depends on the hovered marker; the tooltip is asked for, not painted (#146).
+            if (m_hoveredMarkerId != hoveredBefore)
+            {
+                repaint();
+            }
         }
 
         void MarkerRulerComponent::mouseExit(const juce::MouseEvent &)

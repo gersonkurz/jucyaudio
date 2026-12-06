@@ -130,8 +130,22 @@ namespace jucyaudio
             update(newLevel, elapsedSeconds);
         }
 
-        void VUMeterComponent::update(float newLevel, double elapsedSeconds)
+        std::pair<float, int> VUMeterComponent::shownState() const
         {
+            const float safeLevel = std::isfinite(m_level) ? std::clamp(m_level, 0.0f, 1.0f) : 0.0f;
+            if (!m_ledStyle)
+            {
+                // paint() fills the unlit part from the top; the bar style draws no peak.
+                const float totalHeight = getLocalBounds().toFloat().reduced(3, 3).getHeight();
+                return {totalHeight * (1.0f - safeLevel), -1};
+            }
+            const int peakLed = (m_peak > 0.0f && m_peakHoldTime > 0.0f) ? static_cast<int>(m_peak * kNumLeds) - 1 : -1;
+            return {static_cast<float>(static_cast<int>(safeLevel * kNumLeds)), peakLed};
+        }
+
+        bool VUMeterComponent::update(float newLevel, double elapsedSeconds)
+        {
+            const auto shownBefore = shownState();
             updateDecay(elapsedSeconds);
 
             // The bar rises to a louder reading at once and falls from a quieter one by time. A NaN or infinite
@@ -140,7 +154,6 @@ namespace jucyaudio
             if (reading > m_level)
             {
                 m_level = reading;
-                repaint();
             }
 
             // The peak is armed by the reading alone, never by the falling bar: the marker shows a level the input
@@ -149,14 +162,19 @@ namespace jucyaudio
             {
                 m_peak = reading;
                 m_peakHoldTime = kPeakHoldSeconds;
-                repaint();
             }
+
+            // A meter is ticked at 30 Hz, and most ticks of a steady or quiet signal change no LED (#146).
+            if (shownState() == shownBefore)
+            {
+                return false;
+            }
+            repaint();
+            return true;
         }
 
         void VUMeterComponent::updateDecay(double elapsedSeconds)
         {
-            bool needsRepaint = false;
-            
             // Decay the main level
             if (m_level > 0)
             {
@@ -165,7 +183,6 @@ namespace jucyaudio
                 {
                     m_level = 0.0f;
                 }
-                needsRepaint = true;
             }
             
             // Decay the peak hold time
@@ -179,12 +196,6 @@ namespace jucyaudio
                     m_peak = 0.0f;
                     m_peakHoldTime = 0.0f;
                 }
-                needsRepaint = true;
-            }
-            
-            if (needsRepaint)
-            {
-                repaint();
             }
         }
         

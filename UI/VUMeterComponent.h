@@ -20,10 +20,10 @@ namespace jucyaudio
             /// second frame of 60 Hz, not at the 25 Hz they ask for or the 20 Hz the decay was tuned for, and a timer
             /// is not exact either (#145).
             void update(float newLevel);
-            /// The same for a given time since the last tick; update(float) measures it.
-            void update(float newLevel, double elapsedSeconds);
-            /// The level falls and the peak hold runs down by the given time.
-            void updateDecay(double elapsedSeconds);
+            /// The same for a given time since the last tick; update(float) measures it. Repaints only when what the
+            /// meter shows changed - the lit LEDs, the peak LED, or in bar style the bar's pixel height - and returns
+            /// whether it did (#146).
+            bool update(float newLevel, double elapsedSeconds);
 
             // LED style configuration
             void setLedStyle(bool enabled) { m_ledStyle = enabled; repaint(); }
@@ -37,6 +37,12 @@ namespace jucyaudio
             static constexpr float kDecayPerStep = 0.7f;      // The level keeps 70% ...
             static constexpr double kDecayStepSeconds = 0.05; // ... per 50 ms.
             static constexpr float kPeakHoldSeconds = 2.0f;
+
+            /// The level falls and the peak hold runs down by the given time. Does not repaint; update() decides.
+            void updateDecay(double elapsedSeconds);
+            /// What paint() draws from the level and the peak: the lit LEDs, or the bar's unlit height as paint()
+            /// fills it, fractional, since its anti-aliased edge shows a part of a pixel; and the peak LED (-1 for none).
+            std::pair<float, int> shownState() const;
             friend struct VUMeterTestAccess;
 
             // LED style settings

@@ -102,6 +102,10 @@ namespace jucyaudio
                 /// playhead's pixel. It is set at 20 Hz, and a repaint draws the whole thumbnail twice (#146).
                 /// Returns whether it repainted.
                 bool setPlaybackPosition(double position);
+
+                /// The part of the display a move of the playhead from @p before to @p after changes: the columns
+                /// between the two positions and the playhead line at each, over the full @p height (#146).
+                static juce::Rectangle<int> playbackRepaintArea(juce::Rectangle<int> waveformBounds, double before, double after, int height);
                 void setMarkers(const std::vector<database::TrackMarker> &markers);
                 const std::vector<database::TrackMarker> &getMarkers() const
                 {
@@ -124,6 +128,8 @@ namespace jucyaudio
                 int markerPositionToScreenX(const database::TrackMarker &marker) const;
                 std::optional<size_t> hitTestMarker(juce::Point<int> pos) const;
                 juce::String formatMarkerPosition(std::chrono::milliseconds position) const;
+
+                friend struct EnhancedPlayerTestAccess;
             };
 
             // Top row components (transport buttons)

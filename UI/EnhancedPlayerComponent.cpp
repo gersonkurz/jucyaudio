@@ -754,13 +754,29 @@ namespace jucyaudio
             };
             const auto clamped = juce::jlimit(0.0, 1.0, position);
             const auto before = drawnFrom(m_playbackPosition);
+            const auto previous = m_playbackPosition;
             m_playbackPosition = clamped;
             if (drawnFrom(clamped) == before)
             {
                 return false;
             }
-            repaint();
+            // Only the columns between the old and the new playhead change colour; the rest of the waveform, drawn
+            // twice per paint, stays as it is (#146).
+            repaint(playbackRepaintArea(getLocalBounds().reduced(2), previous, clamped, getHeight()));
             return true;
+        }
+
+        juce::Rectangle<int> EnhancedPlayerComponent::WaveformDisplay::playbackRepaintArea(
+            juce::Rectangle<int> waveformBounds, double before, double after, int height)
+        {
+            // paint() ends the played part at x + width * fraction and draws the playhead one pixel wide there.
+            const auto xFor = [&](double fraction)
+            {
+                return waveformBounds.getX() + static_cast<int>(waveformBounds.getWidth() * juce::jlimit(0.0, 1.0, fraction));
+            };
+            const auto left = std::min(xFor(before), xFor(after));
+            const auto right = std::max(xFor(before), xFor(after));
+            return juce::Rectangle<int>::leftTopRightBottom(left - 1, 0, right + 2, height);
         }
 
         void EnhancedPlayerComponent::WaveformDisplay::changeListenerCallback(juce::ChangeBroadcaster *source)

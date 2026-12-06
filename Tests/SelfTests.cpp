@@ -752,6 +752,20 @@ namespace jucyaudio
         struct EnhancedPlayerTestAccess
         {
             using Waveform = EnhancedPlayerComponent::WaveformDisplay;
+
+            /// Fills the thumbnail with one second of a signal whose level varies, as a loaded file would, without a file.
+            static void loadSignal(Waveform &waveform)
+            {
+                constexpr int samples = 44100;
+                juce::AudioBuffer<float> buffer{1, samples};
+                for (int i = 0; i < samples; ++i)
+                {
+                    buffer.setSample(0, i, std::sin(i * 0.05f) * (0.2f + 0.8f * std::abs(std::sin(i * 0.0007f))));
+                }
+                waveform.m_thumbnail.reset(1, samples, samples);
+                waveform.m_thumbnail.addBlock(0, buffer, 0, samples);
+                waveform.m_fileLoaded = true;
+            }
         };
 
         /// @brief Where the marker ruler draws its playback line, for the #205 checks.
@@ -17658,6 +17672,115 @@ namespace jucyaudio
                         overlayText,
                         rulerText,
                         waveformText));
+
+                // A playhead step repaints the columns between the old and the new position and the line at each, in
+                // either direction, over the full height. 100 px of waveform from x 2: 10% is x 12, 12% is x 14; 99% is x 101,
+                // and a position past the end is clamped to x 102.
+                using Waveform = ui::EnhancedPlayerTestAccess::Waveform;
+                const juce::Rectangle<int> waveformBounds{2, 2, 100, 36};
+                const auto forward = Waveform::playbackRepaintArea(waveformBounds, 0.10, 0.12, 40);
+                const auto backward = Waveform::playbackRepaintArea(waveformBounds, 0.12, 0.10, 40);
+                const auto toEnd = Waveform::playbackRepaintArea(waveformBounds, 0.99, 1.5, 40);
+                report.check(forward == juce::Rectangle<int>{11, 0, 5, 40} && backward == forward && toEnd == juce::Rectangle<int>{100, 0, 4, 40},
+                    std::format("#146: a player playhead step repaints only the strip between its old and new line (forward {}, backward {}, "
+                                "expected 11 0 5 40; to the end {}, expected 100 0 4 40)",
+                        forward.toString().toStdString(),
+                        backward.toString().toStdString(),
+                        toEnd.toString().toStdString()));
+
+                // A VU meter at the 30 Hz tick repaints only when a LED it shows changes: a steady reading lights the
+                // same LEDs tick after tick, and a held peak sits on the same LED.
+                ui::VUMeterComponent steady;
+                steady.setSize(20, 200);
+                std::string steadyText;
+                for (int i = 0; i < 6; ++i)
+                {
+                    steadyText += steady.update(0.53f, 1.0 / 30.0) ? '1' : '0';
+                }
+                steadyText += steady.update(0.81f, 1.0 / 30.0) ? '1' : '0';
+                steadyText += steady.update(0.81f, 1.0 / 30.0) ? '1' : '0';
+                // Bar style: the bar's pixel height decides.
+                ui::VUMeterComponent bar;
+                bar.setSize(20, 200);
+                bar.setLedStyle(false);
+                std::string barText;
+                barText += bar.update(0.5f, 1.0 / 30.0) ? '1' : '0';
+                barText += bar.update(0.5f, 1.0 / 30.0) ? '1' : '0';
+                barText += bar.update(0.0f, 1.0 / 30.0) ? '1' : '0';
+                // Two readings within one pixel of bar: 0.501 and 0.504 leave 96.8 and 96.2 px of 194 unlit, which
+                // the anti-aliased edge shows.
+                ui::VUMeterComponent fineBar;
+                fineBar.setSize(20, 200);
+                fineBar.setLedStyle(false);
+                barText += fineBar.update(0.501f, 1.0 / 30.0) ? '1' : '0';
+                barText += fineBar.update(0.504f, 1.0 / 30.0) ? '1' : '0';
+                report.check(steadyText == "10000010" && barText == "10111",
+                    std::format("#146: a VU meter repaints only when its lit LEDs, its peak LED or its bar change (steady 0.53 then 0.81: {}, "
+                                "expected 10000010; bar 0.5, 0.5, silence, then 0.501, 0.504: {}, expected 10111)",
+                        steadyText,
+                        barText));
+
+                // The strip, painted over the display as it was, gives the same pixels as a whole paint at the new
+                // position: forward, backward, onto the end and from the start, with a loaded waveform.
+                ui::EnhancedPlayerTestAccess::Waveform loaded{formats, thumbnails};
+                loaded.setSize(304, 60);
+                ui::EnhancedPlayerTestAccess::loadSignal(loaded);
+                const auto paintAt = [&loaded](double position, juce::Image &image, std::optional<juce::Rectangle<int>> clip)
+                {
+                    loaded.setPlaybackPosition(position);
+                    // Cleared before the context is made on the image: cleared after it, the corners were drawn twice here.
+                    if (clip)
+                    {
+                        image.clear(*clip);
+                    }
+                    juce::Graphics g{image};
+                    if (clip)
+                    {
+                        g.reduceClipRegion(*clip);
+                    }
+                    loaded.paint(g);
+                };
+                std::string firstDiffering;
+                const auto countDiffering = [&firstDiffering](const juce::Image &a, const juce::Image &b)
+                {
+                    int differing = 0;
+                    firstDiffering.clear();
+                    for (int y = 0; y < a.getHeight(); ++y)
+                    {
+                        for (int x = 0; x < a.getWidth(); ++x)
+                        {
+                            if (a.getPixelAt(x, y) != b.getPixelAt(x, y))
+                            {
+                                if (++differing <= 4)
+                                {
+                                    firstDiffering += std::format(" ({},{} {} vs {})",
+                                        x,
+                                        y,
+                                        a.getPixelAt(x, y).toDisplayString(true).toStdString(),
+                                        b.getPixelAt(x, y).toDisplayString(true).toStdString());
+                                }
+                            }
+                        }
+                    }
+                    return differing;
+                };
+                std::string stripText;
+                bool stripsMatch = true;
+                for (const auto [from, to] : {std::pair{0.30, 0.37}, std::pair{0.37, 0.30}, std::pair{0.99, 1.0}, std::pair{0.0, 0.05}})
+                {
+                    juce::Image whole{juce::Image::ARGB, 304, 60, true};
+                    paintAt(to, whole, std::nullopt);
+                    juce::Image stepped{juce::Image::ARGB, 304, 60, true};
+                    paintAt(from, stepped, std::nullopt);
+                    const auto changed = countDiffering(whole, stepped);
+                    const auto strip = Waveform::playbackRepaintArea(loaded.getLocalBounds().reduced(2), from, to, loaded.getHeight());
+                    paintAt(to, stepped, strip);
+                    const auto left = countDiffering(whole, stepped);
+                    stripsMatch = stripsMatch && changed > 0 && left == 0;
+                    stripText += std::format("{:.2f}->{:.2f}: {} px changed, {} differ{}; ", from, to, changed, left, firstDiffering);
+                }
+                report.check(stripsMatch,
+                    std::format("#146: repainting only the playhead strip of a loaded waveform gives the pixels of a whole paint ({})", stripText));
             }
 
             // --- 12. The filter box takes the toolbar's free width, and clears with one click (#71) ---
