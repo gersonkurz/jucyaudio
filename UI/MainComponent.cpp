@@ -3105,6 +3105,9 @@ namespace jucyaudio
                         [this](bool /*success*/)
                         {
                             m_navigationTree.onMixExportStatusChanged();
+                            // An open mix that was just exported is read-only now; the editor read the state when it
+                            // loaded the mix (#222).
+                            m_mixEditorComponent.forceRefresh();
                         });
                 }};
 
@@ -3260,6 +3263,9 @@ namespace jucyaudio
                 {
                     // Refresh navigation tree after export completes
                     m_navigationTree.onMixExportStatusChanged();
+                    // The open mix, if it is the one exported, is read-only now; the editor read the state when it
+                    // loaded the mix (#222).
+                    m_mixEditorComponent.forceRefresh();
                 });
             task->release(REFCOUNT_DEBUG_ARGS);
             // Note: tags will be deleted by FinalizeAndExportTask destructor

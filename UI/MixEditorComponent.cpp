@@ -1529,7 +1529,12 @@ namespace jucyaudio
                 spdlog::error("Failed to save mix marker: {}", result.errorMessage);
             }
         }
-        
+
+        bool MixEditorComponent::markersAreReadOnly() const
+        {
+            return m_isReadOnly || (m_node != nullptr && database::theTrackLibrary.getMixManager().isExported(m_node->getMixInfo().mixId));
+        }
+
         void MixEditorComponent::handleMarkerClick(MarkerId markerId)
         {
             const auto& mixMarkerManager = database::theTrackLibrary.getTrackDatabase().getMixMarkerManager();
@@ -1540,49 +1545,72 @@ namespace jucyaudio
                 spdlog::error("Marker {} not found", markerId);
                 return;
             }
-            
-            // Show dialog to edit or delete marker
-            auto* dialog = new juce::AlertWindow{"Edit Marker", 
-                                                 "Edit or delete this marker", 
-                                                 juce::AlertWindow::NoIcon};
-            
+
+            // A read-only mix shows its marker and offers no Save or Delete: an exported mix is a record of what was
+            // rendered, and one that could not be read is held as it is (#222).
+            const bool writable = !markersAreReadOnly();
+            auto *dialog = new juce::AlertWindow{writable ? "Edit Marker" : "Marker",
+                writable ? "Edit or delete this marker" : "This mix is read-only; its markers cannot be changed.",
+                juce::AlertWindow::NoIcon};
+
             dialog->addTextEditor("comment", marker->comment, "Comment:");
-            dialog->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
-            dialog->addButton("Delete", 2);
-            dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+            if (writable)
+            {
+                dialog->addButton("Save", 1, juce::KeyPress(juce::KeyPress::returnKey));
+                dialog->addButton("Delete", 2);
+                dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+            }
+            else
+            {
+                dialog->getTextEditor("comment")->setReadOnly(true);
+                dialog->addButton("Close", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+            }
             focusTextEditorOnOpen(*dialog, "comment");
-            
-            dialog->enterModalState(true, juce::ModalCallbackFunction::create(
-                [this, dialog, markerId](int result)
-                {
-                    if (result == 1) // Save
+
+            dialog->enterModalState(true,
+                juce::ModalCallbackFunction::create(
+                    [this, dialog, markerId](int result)
                     {
-                        const auto& mixMarkerManager = database::theTrackLibrary.getTrackDatabase().getMixMarkerManager();
-                        auto marker = mixMarkerManager.getMarker(markerId);
-                        if (marker.has_value())
+                        // The mix can turn read-only while the dialog is open: a reload fails, or an export completes.
+                        if (result != 0 && markersAreReadOnly())
                         {
-                            marker->comment = dialog->getTextEditorContents("comment").toStdString();
-                            saveMixMarker(marker.value());
+                            spdlog::info("[MixEditor] The mix turned read-only while marker {} was open; not changing it.", markerId);
                         }
-                    }
-                    else if (result == 2) // Delete
-                    {
-                        auto& mixMarkerManager = database::theTrackLibrary.getTrackDatabase().getMixMarkerManager();
-                        const auto deleteResult = mixMarkerManager.deleteMarker(markerId);
-                        if (deleteResult.isOk())
+                        else if (result == 1) // Save
                         {
-                            loadMixMarkers(); // Reload to refresh display
+                            const auto &mixMarkerManager = database::theTrackLibrary.getTrackDatabase().getMixMarkerManager();
+                            auto marker = mixMarkerManager.getMarker(markerId);
+                            if (marker.has_value())
+                            {
+                                marker->comment = dialog->getTextEditorContents("comment").toStdString();
+                                saveMixMarker(marker.value());
+                            }
                         }
-                    }
-                    delete dialog;
-                }));
+                        else if (result == 2) // Delete
+                        {
+                            auto &mixMarkerManager = database::theTrackLibrary.getTrackDatabase().getMixMarkerManager();
+                            const auto deleteResult = mixMarkerManager.deleteMarker(markerId);
+                            if (deleteResult.isOk())
+                            {
+                                loadMixMarkers(); // Reload to refresh display
+                            }
+                        }
+                        delete dialog;
+                    }));
         }
         
         void MixEditorComponent::handleMarkerAdd(std::chrono::milliseconds position)
         {
             if (!m_node)
                 return;
-                
+
+            // An exported or unreadable mix takes no new marker (#222).
+            if (markersAreReadOnly())
+            {
+                spdlog::info("[MixEditor] Mix {} is read-only; not adding a marker.", m_node->getMixInfo().mixId);
+                return;
+            }
+
             // Show dialog to get marker comment
             auto *dialog = new juce::AlertWindow{"Add Marker", "Add marker at " + MarkerRulerComponent::formatMarkerTime(position), juce::AlertWindow::NoIcon};
 
@@ -1590,25 +1618,30 @@ namespace jucyaudio
             dialog->addButton("Add", 1, juce::KeyPress(juce::KeyPress::returnKey));
             dialog->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
             focusTextEditorOnOpen(*dialog, "comment");
-            
-            dialog->enterModalState(true, juce::ModalCallbackFunction::create(
-                [this, dialog, position](int result)
-                {
-                    if (result == 1) // Add
+
+            dialog->enterModalState(true,
+                juce::ModalCallbackFunction::create(
+                    [this, dialog, position](int result)
                     {
-                        const auto comment = dialog->getTextEditorContents("comment").toStdString();
-                        if (!comment.empty())
+                        if (result == 1 && markersAreReadOnly())
                         {
-                            database::MixMarker marker;
-                            assert(marker.marker_id == 0); // New marker
-                            marker.mix_id = m_node->getMixProjectLoader().getMixId();
-                            marker.position = position;
-                            marker.comment = comment;
-                            saveMixMarker(marker);
+                            spdlog::info("[MixEditor] The mix turned read-only while a marker was being added; not adding it.");
                         }
-                    }
-                    delete dialog;
-                }));
+                        else if (result == 1) // Add
+                        {
+                            const auto comment = dialog->getTextEditorContents("comment").toStdString();
+                            if (!comment.empty())
+                            {
+                                database::MixMarker marker;
+                                assert(marker.marker_id == 0); // New marker
+                                marker.mix_id = m_node->getMixProjectLoader().getMixId();
+                                marker.position = position;
+                                marker.comment = comment;
+                                saveMixMarker(marker);
+                            }
+                        }
+                        delete dialog;
+                    }));
         }
 
         void MixEditorComponent::showMoveBackDialog()

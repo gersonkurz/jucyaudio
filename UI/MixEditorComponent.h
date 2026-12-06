@@ -220,6 +220,11 @@ namespace jucyaudio
                 return m_node != nullptr && !m_node->isCacheLoaded();
             }
 
+            /// @brief Whether the open mix's markers may not be written (#222): read-only here, or exported in the
+            ///        database. m_isReadOnly follows an export only when the export's completion refreshes this editor,
+            ///        and a batch export window closed early drops that completion after a mix was exported.
+            bool markersAreReadOnly() const;
+
             // Playback controller reference
             PlaybackController* m_playbackController{nullptr};
 

@@ -737,6 +737,14 @@ namespace jucyaudio
             {
                 return editor.m_timeline;
             }
+            static void addMarker(MixEditorComponent &editor, std::chrono::milliseconds position)
+            {
+                editor.handleMarkerAdd(position);
+            }
+            static void clickMarker(MixEditorComponent &editor, MarkerId markerId)
+            {
+                editor.handleMarkerClick(markerId);
+            }
         };
 
         /// @brief The append step of the Create Mix dialog, which otherwise follows a choice made in its combo box.
@@ -18947,6 +18955,141 @@ namespace jucyaudio
                         }
                     }
                     theTrackLibrary.getMixManager().removeMix(trimMixId);
+                }
+            }
+
+            // --- 14e. An exported mix takes no marker edits (#222) ---
+            //
+            // Its timeline was read-only, but Alt+Click on the ruler added a marker, and clicking one offered Save and
+            // Delete. Through the editor's handlers, as the ruler calls them.
+            {
+                MixId markedMixId{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo markedMix{};
+                    markedMix.name = "SelfTest Read-Only Markers";
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(markedMix, rows))
+                        {
+                            markedMixId = markedMix.mixId;
+                        }
+                    }
+                }
+                auto &markers = theTrackLibrary.getTrackDatabase().getMixMarkerManager();
+                MixMarker kept{};
+                kept.mix_id = markedMixId;
+                kept.position = std::chrono::milliseconds{1000};
+                kept.comment = "kept";
+                const bool setUp = markedMixId > 0 && markers.addMarker(kept).isOk() &&
+                                   theTrackLibrary.getMixManager().setMixExported(markedMixId, "SelfTest Read-Only Export");
+                const auto storedBefore = setUp ? markers.getMarkersForMix(markedMixId) : std::vector<MixMarker>{};
+                report.check(setUp && storedBefore.size() == 1, "#222: an exported mix with one marker was created");
+                if (setUp && storedBefore.size() == 1)
+                {
+                    using Editor = ui::MixEditorTestAccess;
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(markedMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(node);
+                        auto &modals = *juce::ModalComponentManager::getInstance();
+                        const int modalBefore = modals.getNumModalComponents();
+                        Editor::addMarker(editor, std::chrono::milliseconds{2000});
+                        const int addDialogs = modals.getNumModalComponents() - modalBefore;
+                        Editor::clickMarker(editor, storedBefore.front().marker_id);
+                        const int clickDialogs = modals.getNumModalComponents() - modalBefore - addDialogs;
+                        std::string clickButtons;
+                        if (auto *dialog = dynamic_cast<juce::AlertWindow *>(modals.getModalComponent(0)); dialog != nullptr && clickDialogs == 1)
+                        {
+                            for (int i = 0; i < dialog->getNumButtons(); ++i)
+                            {
+                                clickButtons += (clickButtons.empty() ? "" : ",") + dialog->getButton(i)->getButtonText().toStdString();
+                            }
+                        }
+                        // Every dialog closed as cancelled, and its callback run, before the editor goes.
+                        for (int i = 0; i < 4 && modals.getNumModalComponents() > modalBefore; ++i)
+                        {
+                            modals.getModalComponent(0)->exitModalState(0);
+                        }
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
+                        const auto storedAfter = markers.getMarkersForMix(markedMixId);
+                        const bool unchanged = storedAfter.size() == 1 && storedAfter.front().comment == "kept";
+                        report.check(addDialogs == 0 && clickDialogs == 1 && clickButtons == "Close" && unchanged,
+                            std::format("#222: on an exported mix Alt+Click adds no marker and a marker opens without Save or Delete (add dialogs "
+                                        "{}, expected 0; marker dialog buttons '{}', expected 'Close'; markers unchanged: {})",
+                                addDialogs,
+                                clickButtons,
+                                unchanged));
+                    }
+
+                    // Exported while open: dialogs opened on the writable mix, then the mix is exported and each is
+                    // submitted with its write. None may write. The editor is not refreshed: a batch export window closed
+                    // early drops the completion that would refresh it, so what the database says has to be enough.
+                    const bool movedBack = theTrackLibrary.getMixManager().moveBackToMixes(markedMixId);
+                    auto *openNode = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(markedMixId)};
+                    EnsureNodeIsReleased releaseOpenNode{openNode};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        editor.loadMix(openNode);
+                        auto &modals = *juce::ModalComponentManager::getInstance();
+                        const int modalBefore = modals.getNumModalComponents();
+                        const auto markerId = storedBefore.front().marker_id;
+                        Editor::clickMarker(editor, markerId); // submitted with Save
+                        Editor::clickMarker(editor, markerId); // submitted with Delete
+                        Editor::addMarker(editor, std::chrono::milliseconds{2000});
+                        const int opened = modals.getNumModalComponents() - modalBefore;
+                        // Topmost first: Add, then Delete, then Save.
+                        auto *addDialog = dynamic_cast<juce::AlertWindow *>(modals.getModalComponent(0));
+                        auto *deleteDialog = dynamic_cast<juce::AlertWindow *>(modals.getModalComponent(1));
+                        auto *saveDialog = dynamic_cast<juce::AlertWindow *>(modals.getModalComponent(2));
+                        const bool allOpen = opened == 3 && addDialog != nullptr && deleteDialog != nullptr && saveDialog != nullptr;
+                        const bool exported = theTrackLibrary.getMixManager().setMixExported(markedMixId, "SelfTest Read-Only Export");
+                        if (allOpen)
+                        {
+                            addDialog->getTextEditor("comment")->setText("added after export");
+                            saveDialog->getTextEditor("comment")->setText("changed after export");
+                            addDialog->exitModalState(1);
+                            deleteDialog->exitModalState(2);
+                            saveDialog->exitModalState(1);
+                        }
+                        for (int i = 0; i < 4 && modals.getNumModalComponents() > modalBefore; ++i)
+                        {
+                            modals.getModalComponent(0)->exitModalState(0);
+                        }
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
+                        // And a new Alt+Click on the same, unrefreshed editor opens nothing.
+                        const int modalBeforeLateAdd = modals.getNumModalComponents();
+                        Editor::addMarker(editor, std::chrono::milliseconds{3000});
+                        const int lateAddDialogs = modals.getNumModalComponents() - modalBeforeLateAdd;
+                        for (int i = 0; i < 4 && modals.getNumModalComponents() > modalBeforeLateAdd; ++i)
+                        {
+                            modals.getModalComponent(0)->exitModalState(0);
+                        }
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(100);
+                        const auto storedAfter = markers.getMarkersForMix(markedMixId);
+                        const bool unchanged = storedAfter.size() == 1 && storedAfter.front().comment == "kept";
+                        report.check(movedBack && allOpen && exported && unchanged && lateAddDialogs == 0,
+                            std::format("#222: a mix exported while its marker dialogs are open, without the editor being told, takes none of their "
+                                        "Add, Save or Delete, nor a later Alt+Click (moved back: {}, dialogs open: {}, exported: {}; later add dialogs {}, "
+                                        "expected 0; {} marker(s) after, first '{}', expected one 'kept')",
+                                movedBack,
+                                opened,
+                                exported,
+                                lateAddDialogs,
+                                storedAfter.size(),
+                                storedAfter.empty() ? std::string{} : storedAfter.front().comment));
+                    }
+                }
+                if (markedMixId > 0)
+                {
+                    markers.deleteMarkersForMix(markedMixId);
+                    theTrackLibrary.getMixManager().removeMix(markedMixId);
                 }
             }
 
