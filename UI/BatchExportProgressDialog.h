@@ -16,9 +16,12 @@ namespace jucyaudio
                                           public juce::Button::Listener
         {
         public:
+            /// @p onMixExported is called on the worker thread each time a mix is recorded as exported. Unlike
+            /// @p onCompletion it does not go through this dialog, which closing its window destroys (#223).
             BatchExportProgressDialog(std::vector<database::IMixManager::ScheduledExport> mixes,
-                                      const audio::IMixExporter& exporter,
-                                      std::function<void(bool success)> onCompletion = nullptr);
+                const audio::IMixExporter &exporter,
+                std::function<void(bool success)> onCompletion = nullptr,
+                std::function<void()> onMixExported = nullptr);
             ~BatchExportProgressDialog() override;
 
             void paint(juce::Graphics& g) override;
@@ -26,9 +29,10 @@ namespace jucyaudio
             void buttonClicked(juce::Button* button) override;
 
             static void launch(std::vector<database::IMixManager::ScheduledExport> mixes,
-                               const audio::IMixExporter& exporter,
-                               juce::Component* parentToCenterOn = nullptr,
-                               std::function<void(bool success)> onCompletion = nullptr);
+                const audio::IMixExporter &exporter,
+                juce::Component *parentToCenterOn = nullptr,
+                std::function<void(bool success)> onCompletion = nullptr,
+                std::function<void()> onMixExported = nullptr);
 
         private:
             void startTask();
@@ -42,6 +46,7 @@ namespace jucyaudio
             std::vector<database::IMixManager::ScheduledExport> m_mixes;
             const audio::IMixExporter& m_exporter;
             std::function<void(bool success)> m_onCompletion;
+            std::function<void()> m_onMixExported;
 
             juce::LookAndFeel_V4 m_lookAndFeel;
 

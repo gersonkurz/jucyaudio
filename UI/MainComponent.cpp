@@ -3101,14 +3101,15 @@ namespace jucyaudio
 
                     stopMixPlayback();
 
-                    BatchExportProgressDialog::launch(std::move(mixesToExport), m_audioLibrary.getMixExporter(), this,
+                    BatchExportProgressDialog::launch(
+                        std::move(mixesToExport),
+                        m_audioLibrary.getMixExporter(),
+                        this,
                         [this](bool /*success*/)
                         {
                             m_navigationTree.onMixExportStatusChanged();
-                            // An open mix that was just exported is read-only now; the editor read the state when it
-                            // loaded the mix (#222).
-                            m_mixEditorComponent.forceRefresh();
-                        });
+                        },
+                        makeExportedNotifier());
                 }};
 
             juce::DialogWindow::LaunchOptions launchOptions;
@@ -3123,11 +3124,14 @@ namespace jucyaudio
         class FinalizeAndExportTask : public ILongRunningTask
         {
         public:
-            FinalizeAndExportTask(const MixInfo &mixInfo, const audio::IMixExporter &exporter, const audio::ActiveExportSettings &settings)
+            /// @p onExported is called on the task's thread once the exporter has recorded the mix as exported (#223).
+            FinalizeAndExportTask(
+                const MixInfo &mixInfo, const audio::IMixExporter &exporter, const audio::ActiveExportSettings &settings, std::function<void()> onExported)
                 : ILongRunningTask{"Finalizing and Exporting Mix", true},
                   m_mixInfo{mixInfo},
                   m_exporter{exporter},
-                  m_settings{settings}
+                  m_settings{settings},
+                  m_onExported{std::move(onExported)}
             {
             }
 
@@ -3168,6 +3172,14 @@ namespace jucyaudio
 
                 if (exportResult.success)
                 {
+                    // exportMixToFile records the mix as exported, for an audio file; the editor and the tree follow
+                    // it whether or not this task's window is still open to report the completion. Asked, not assumed:
+                    // a playlist export records nothing, and the record can fail.
+                    if (m_onExported && theTrackLibrary.getMixManager().isExported(m_mixInfo.mixId))
+                    {
+                        m_onExported();
+                    }
+
                     // Step 3: Post-export cleanup if configured
                     if (config::theSettings.mixEditingSettings.clearWorkingSetAfterExport.get())
                     {
@@ -3248,6 +3260,7 @@ namespace jucyaudio
             MixInfo m_mixInfo;
             const audio::IMixExporter &m_exporter;
             const audio::ActiveExportSettings m_settings;
+            const std::function<void()> m_onExported;
         };
 
         void MainComponent::onExportMixSettingsReceived(const MixInfo &mixInfo, const audio::ActiveExportSettings &settings)
@@ -3257,18 +3270,33 @@ namespace jucyaudio
 
             spdlog::info("Finalizing and exporting mix ID: {} (Name: '{}') to: {}", mixInfo.mixId, mixInfo.name, pathToString(settings.outputPath));
 
-            auto *task = new FinalizeAndExportTask{mixInfo, m_audioLibrary.getMixExporter(), settings};
+            auto *task = new FinalizeAndExportTask{mixInfo, m_audioLibrary.getMixExporter(), settings, makeExportedNotifier()};
             TaskDialog::launch("Finalize & Export", task, TaskDialog::AutoCloseMode::NoAutoClose, 500, this,
                 [this](bool /*success*/)
                 {
                     // Refresh navigation tree after export completes
                     m_navigationTree.onMixExportStatusChanged();
-                    // The open mix, if it is the one exported, is read-only now; the editor read the state when it
-                    // loaded the mix (#222).
-                    m_mixEditorComponent.forceRefresh();
                 });
             task->release(REFCOUNT_DEBUG_ARGS);
             // Note: tags will be deleted by FinalizeAndExportTask destructor
+        }
+
+        std::function<void()> MainComponent::makeExportedNotifier()
+        {
+            // The SafePointer is made here, on the message thread; the worker only copies it and posts.
+            return [safeThis = juce::Component::SafePointer<MainComponent>{this}]
+            {
+                juce::MessageManager::callAsync(
+                    [safeThis]
+                    {
+                        if (safeThis != nullptr)
+                        {
+                            safeThis->m_navigationTree.onMixExportStatusChanged();
+                            // The open mix, if it is the one exported, is read-only now (#222, #223).
+                            safeThis->m_mixEditorComponent.forceRefresh();
+                        }
+                    });
+            };
         }
 
         void MainComponent::onEditWorkingSetMetadata(INavigationNode *node)

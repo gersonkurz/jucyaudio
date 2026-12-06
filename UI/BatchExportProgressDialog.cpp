@@ -22,11 +22,13 @@ namespace jucyaudio
         } // namespace
 
         BatchExportProgressDialog::BatchExportProgressDialog(std::vector<database::IMixManager::ScheduledExport> mixes,
-                                                             const audio::IMixExporter& exporter,
-                                                             std::function<void(bool success)> onCompletion)
+            const audio::IMixExporter &exporter,
+            std::function<void(bool success)> onCompletion,
+            std::function<void()> onMixExported)
             : m_mixes{std::move(mixes)},
               m_exporter{exporter},
               m_onCompletion{std::move(onCompletion)},
+              m_onMixExported{std::move(onMixExported)},
               m_titleLabel{"title", "Batch Export"},
               m_overallStatusLabel{"overallStatus", "Preparing batch export..."},
               m_currentStatusLabel{"currentStatus", "Waiting to start..."},
@@ -144,7 +146,7 @@ namespace jucyaudio
             juce::Component::SafePointer<BatchExportProgressDialog> safeThis = this;
 
             m_taskThread = std::thread(
-                [safeThis, mixes = m_mixes, &exporter = m_exporter, shouldCancel = &m_shouldCancel]()
+                [safeThis, mixes = m_mixes, &exporter = m_exporter, shouldCancel = &m_shouldCancel, onMixExported = m_onMixExported]()
                 {
                     int successCount = 0;
                     int failCount = 0;
@@ -255,29 +257,42 @@ namespace jucyaudio
                                 return !shouldCancel->load();
                             });
 
-                        if (shouldCancel->load())
+                        // Read once: a cancel that arrives after this is seen at the next mix.
+                        const bool cancelled = shouldCancel->load();
+                        if (exportResult.success)
+                        {
+                            if (!cancelled)
+                            {
+                                database::theTrackLibrary.getMixManager().setMixExported(mixInfo.mixId, settings.exportFolder);
+                                database::theTrackLibrary.getMixManager().clearPendingExportSettings(mixInfo.mixId);
+                                ++successCount;
+                                spdlog::info("Batch export: successfully exported mix '{}'", mixInfo.name);
+
+                                // The audio exists, so this is not a failed export. It does mean the mix is
+                                // not written down anywhere, which is worth counting and saying at the end
+                                // rather than leaving in the log for nobody to read.
+                                if (!exportResult.recoveryWarning.empty())
+                                {
+                                    ++recoveryWarningCount;
+                                    spdlog::warn("Batch export: mix '{}' - {}", mixInfo.name, exportResult.recoveryWarning);
+                                }
+                            }
+
+                            // Recorded above, or by the exporter itself before it returned, which a cancel that
+                            // arrived meanwhile does not undo: the tree and an open editor hear of it either way (#223).
+                            if (onMixExported && database::theTrackLibrary.getMixManager().isExported(mixInfo.mixId))
+                            {
+                                onMixExported();
+                            }
+                        }
+
+                        if (cancelled)
                         {
                             postCompletion(false, std::format("Cancelled after {}/{} mixes.", successCount, totalMixes));
                             return;
                         }
 
-                        if (exportResult.success)
-                        {
-                            database::theTrackLibrary.getMixManager().setMixExported(mixInfo.mixId, settings.exportFolder);
-                            database::theTrackLibrary.getMixManager().clearPendingExportSettings(mixInfo.mixId);
-                            ++successCount;
-                            spdlog::info("Batch export: successfully exported mix '{}'", mixInfo.name);
-
-                            // The audio exists, so this is not a failed export. It does mean the mix is
-                            // not written down anywhere, which is worth counting and saying at the end
-                            // rather than leaving in the log for nobody to read.
-                            if (!exportResult.recoveryWarning.empty())
-                            {
-                                ++recoveryWarningCount;
-                                spdlog::warn("Batch export: mix '{}' - {}", mixInfo.name, exportResult.recoveryWarning);
-                            }
-                        }
-                        else
+                        if (!exportResult.success)
                         {
                             ++failCount;
                             spdlog::error("Batch export: failed to export mix '{}': {}", mixInfo.name, exportResult.message);
@@ -352,11 +367,12 @@ namespace jucyaudio
         }
 
         void BatchExportProgressDialog::launch(std::vector<database::IMixManager::ScheduledExport> mixes,
-                                               const audio::IMixExporter& exporter,
-                                               juce::Component* parentToCenterOn,
-                                               std::function<void(bool success)> onCompletion)
+            const audio::IMixExporter &exporter,
+            juce::Component *parentToCenterOn,
+            std::function<void(bool success)> onCompletion,
+            std::function<void()> onMixExported)
         {
-            auto* dialogComp = new BatchExportProgressDialog(std::move(mixes), exporter, std::move(onCompletion));
+            auto *dialogComp = new BatchExportProgressDialog(std::move(mixes), exporter, std::move(onCompletion), std::move(onMixExported));
 
             juce::DialogWindow::LaunchOptions launchOptions;
             launchOptions.content.setOwned(dialogComp);

@@ -148,6 +148,10 @@ namespace jucyaudio
             void onRemoveDuplicates(INavigationNode *selectedNode);
             void onShuffleSelection(RowIndex_t clickedRow);
             void onExportMixSettingsReceived(const MixInfo &mixInfo, const audio::ActiveExportSettings &settings);
+            /// @brief For an export's worker thread: posts the navigation and mix editor refresh once a mix is recorded
+            ///        as exported. Made on the message thread. It does not depend on the export's progress window,
+            ///        which can be closed, and its completion dropped, after a mix was exported (#223).
+            std::function<void()> makeExportedNotifier();
             std::unique_ptr<juce::FileChooser> m_activeFileChooser;
 
             void requestPlayOrPlaySelection();

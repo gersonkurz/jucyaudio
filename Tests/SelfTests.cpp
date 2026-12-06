@@ -74,6 +74,7 @@
 #include <UI/EnhancedPlayerComponent.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
+#include <UI/BatchExportProgressDialog.h>
 #include <UI/MainComponent.h>
 #include <UI/MarkerEditDialog.h>
 #include <UI/MarkerRulerComponent.h>
@@ -19090,6 +19091,146 @@ namespace jucyaudio
                 {
                     markers.deleteMarkersForMix(markedMixId);
                     theTrackLibrary.getMixManager().removeMix(markedMixId);
+                }
+            }
+
+            // --- 14f. A batch export whose window is closed early still reports the mixes it exported (#223) ---
+            //
+            // Closing the progress window destroys the dialog, which cancels and joins its worker, and drops the
+            // completion the worker queued for it. The mix the batch had already exported was then never refreshed
+            // in the tree or an open editor. The per-mix notification does not go through the dialog. An exporter that
+            // succeeds for the first mix and holds the second until it is cancelled.
+            {
+                struct GatedExporter final : audio::IMixExporter
+                {
+                    mutable std::atomic<int> calls{0};
+                    mutable std::atomic<bool> secondRunning{false};
+                    audio::ExportResult exportMixToFile(MixId, const audio::ActiveExportSettings &, audio::MixExporterProgressCallback progress) const override
+                    {
+                        if (calls.fetch_add(1) == 0)
+                        {
+                            return audio::ExportResult::Success();
+                        }
+                        secondRunning.store(true);
+                        while (progress && progress(0.5f, "held"))
+                        {
+                            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                        }
+                        return audio::ExportResult::Failure("cancelled");
+                    }
+                };
+
+                const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                std::vector<MixId> batchMixIds;
+                for (const auto *name : {"SelfTest Batch Closed First", "SelfTest Batch Closed Second"})
+                {
+                    MixInfo mix{};
+                    mix.name = name;
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(mix, rows))
+                        {
+                            batchMixIds.push_back(mix.mixId);
+                        }
+                    }
+                }
+                report.check(batchMixIds.size() == 2, "#223: two mixes for a batch were created");
+                if (batchMixIds.size() == 2)
+                {
+                    audio::ActiveExportSettings settings{};
+                    settings.exportFolder = "SelfTest Batch Closed";
+                    std::vector<IMixManager::ScheduledExport> batch;
+                    for (const auto mixId : batchMixIds)
+                    {
+                        batch.push_back({theTrackLibrary.getMixManager().getMix(mixId), settings});
+                    }
+                    GatedExporter exporter;
+                    std::atomic<int> notified{0};
+                    std::atomic<int> completed{0};
+                    bool secondSeen = false;
+                    {
+                        auto dialog = std::make_unique<ui::BatchExportProgressDialog>(
+                            batch,
+                            exporter,
+                            [&completed](bool)
+                            {
+                                ++completed;
+                            },
+                            [&notified]
+                            {
+                                ++notified;
+                            });
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+                        while (!exporter.secondRunning.load() && std::chrono::steady_clock::now() < deadline)
+                        {
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+                        }
+                        secondSeen = exporter.secondRunning.load();
+                        // What closing the window does to it.
+                        dialog.reset();
+                    }
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+                    const bool firstExported = theTrackLibrary.getMixManager().isExported(batchMixIds[0]);
+                    const bool secondExported = theTrackLibrary.getMixManager().isExported(batchMixIds[1]);
+                    report.check(secondSeen && firstExported && !secondExported && notified.load() == 1,
+                        std::format("#223: a batch closed while its second mix renders still reports the first as exported (second rendering: {}; "
+                                    "exported: first {}, second {}; notified {} time(s), expected 1; completion ran {} time(s))",
+                            secondSeen,
+                            firstExported,
+                            secondExported,
+                            notified.load(),
+                            completed.load()));
+
+                    // The production exporter records the mix as exported itself, before it returns. A window closed
+                    // in between cancels the batch while the mix is already recorded; the batch saw the cancel first
+                    // and returned without a word. The second mix, unexported so far, through an exporter that records it
+                    // and then holds until the cancel, and reports success.
+                    struct RecordingExporter final : audio::IMixExporter
+                    {
+                        mutable std::atomic<bool> recorded{false};
+                        audio::ExportResult exportMixToFile(
+                            MixId mixId, const audio::ActiveExportSettings &settings, audio::MixExporterProgressCallback progress) const override
+                        {
+                            recorded.store(theTrackLibrary.getMixManager().setMixExported(mixId, settings.exportFolder));
+                            while (progress && progress(1.0f, "recorded"))
+                            {
+                                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                            }
+                            return audio::ExportResult::Success();
+                        }
+                    };
+                    RecordingExporter recordingExporter;
+                    std::atomic<int> notifiedRecorded{0};
+                    bool recordedSeen = false;
+                    {
+                        auto dialog = std::make_unique<ui::BatchExportProgressDialog>(std::vector<IMixManager::ScheduledExport>{batch[1]},
+                            recordingExporter,
+                            nullptr,
+                            [&notifiedRecorded]
+                            {
+                                ++notifiedRecorded;
+                            });
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+                        while (!recordingExporter.recorded.load() && std::chrono::steady_clock::now() < deadline)
+                        {
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+                        }
+                        recordedSeen = recordingExporter.recorded.load();
+                        dialog.reset();
+                    }
+                    juce::MessageManager::getInstance()->runDispatchLoopUntil(200);
+                    report.check(recordedSeen && theTrackLibrary.getMixManager().isExported(batchMixIds[1]) && notifiedRecorded.load() == 1,
+                        std::format("#223: a batch closed after the exporter recorded its mix, before it returned, still reports it (recorded: {}; "
+                                    "notified {} time(s), expected 1)",
+                            recordedSeen,
+                            notifiedRecorded.load()));
+                }
+                for (const auto mixId : batchMixIds)
+                {
+                    theTrackLibrary.getMixManager().removeMix(mixId);
                 }
             }
 
