@@ -68,7 +68,6 @@ namespace jucyaudio
             m_folderInfoFromId.clear();
             m_idFromFolderPath.clear();
             m_childrenFromParents.clear();
-            m_parentsFromChildren.clear();
 
             // One count for every map sized by the number of folders. It used to be read four times.
             size_t folderCount = 0;
@@ -82,7 +81,6 @@ namespace jucyaudio
             m_folderInfoFromId.reserve(folderCount);
             m_idFromFolderPath.reserve(folderCount);
             m_childrenFromParents.reserve(folderCount);
-            m_parentsFromChildren.reserve(folderCount);
 
             SqliteStatement stmt{m_db,
                                  "SELECT folder_id, COALESCE(parent_id, -1), name, "
@@ -109,7 +107,6 @@ namespace jucyaudio
                 info.actualPath = actualPathRaw ? actualPathRaw : "";
                 info.trackCount = 0;
 
-                m_folderInfoFromId[info.folderId] = info;
                 if (info.parentId > 0)
                 {
                     registerAsParent(info.parentId, info.folderId);
@@ -118,6 +115,10 @@ namespace jucyaudio
                 {
                     roots.push_back(info.folderId);
                 }
+                // Moved, not copied: three strings per folder, 371,000 folders in the owner's library (#73). Every
+                // field is assigned again at the top of the loop.
+                const auto folderId = info.folderId;
+                m_folderInfoFromId.insert_or_assign(folderId, std::move(info));
             }
 
             // The loop above ends the same way on "no more rows" and on "the step failed", and a read
@@ -137,11 +138,6 @@ namespace jucyaudio
 
             std::vector<FolderId> currentLevel = std::move(roots);
             std::vector<FolderId> nextLevel;
-
-            for (const auto rootId : currentLevel)
-            {
-                m_parentsFromChildren[rootId] = {rootId};
-            }
 
             size_t visitedCount = 0;
             while (!currentLevel.empty())
@@ -188,21 +184,6 @@ namespace jucyaudio
                     }
                     m_idFromFolderPath[folderInfo.path] = folderInfo.folderId;
 
-                    if (folderInfo.parentId > 0 && !m_parentsFromChildren.contains(folderId))
-                    {
-                        auto parentChainIt = m_parentsFromChildren.find(folderInfo.parentId);
-                        if (parentChainIt == m_parentsFromChildren.end())
-                        {
-                            spdlog::error("buildCacheIfNeeded: Missing parent chain for {} (parent {})", folderId, folderInfo.parentId);
-                            return false;
-                        }
-                        std::vector<FolderId> chain;
-                        chain.reserve(parentChainIt->second.size() + 1);
-                        chain.push_back(folderId);
-                        chain.insert(chain.end(), parentChainIt->second.begin(), parentChainIt->second.end());
-                        m_parentsFromChildren[folderId] = std::move(chain);
-                    }
-
                     auto childrenIt = m_childrenFromParents.find(folderId);
                     if (childrenIt != m_childrenFromParents.end())
                     {
@@ -244,18 +225,14 @@ namespace jucyaudio
                 const FolderId folderId = countStmt.getInt64(0);
                 const int64_t tracks = countStmt.getInt64(1);
 
-                // Recursive: a folder counts the tracks of every folder below it.
-                const auto chain = m_parentsFromChildren.find(folderId);
-                if (chain != m_parentsFromChildren.end())
+                // Recursive: a folder counts the tracks of every folder below it. Walked by parent id, one lookup
+                // per ancestor as with the per-folder chains this used to keep, without allocating one for each of
+                // the 371,000 folders (#73). The walk ends: the walk from the roots above reached every folder, so
+                // following parents from any of them leads to a root.
+                for (auto it = m_folderInfoFromId.find(folderId); it != m_folderInfoFromId.end();
+                    it = it->second.parentId > 0 ? m_folderInfoFromId.find(it->second.parentId) : m_folderInfoFromId.end())
                 {
-                    for (const auto ancestorId : chain->second)
-                    {
-                        const auto it = m_folderInfoFromId.find(ancestorId);
-                        if (it != m_folderInfoFromId.end())
-                        {
-                            it->second.trackCount += tracks;
-                        }
-                    }
+                    it->second.trackCount += tracks;
                 }
             }
 

@@ -9,9 +9,10 @@ namespace jucyaudio
         JucyAudioSplashScreen::JucyAudioSplashScreen()
             : SplashScreen{"JucyAudio", 400, 300, true /* use drop shadow */}
         {
-            // Load the logo image
-            m_logo = juce::ImageCache::getFromMemory(BinaryData::orangejucyaudiologo_png, BinaryData::orangejucyaudiologo_pngSize);
-            
+            // A JPEG made from Assets/orange-jucyaudio-logo.png at quality 0.95: it decodes in about 5 ms, the PNG
+            // in 110-140 ms, all of it before the splash can show (#73). The logo has no transparency to lose.
+            m_logo = juce::ImageCache::getFromMemory(BinaryData::orangejucyaudiologo_jpg, BinaryData::orangejucyaudiologo_jpgSize);
+
             spdlog::info("JucyAudioSplashScreen constructor - logo size: {}x{}, valid: {}", 
                 m_logo.getWidth(), m_logo.getHeight(), m_logo.isValid());
             

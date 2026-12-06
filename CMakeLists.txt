@@ -770,7 +770,7 @@ juce_add_binary_data(jucyaudio_assets
         Assets/stop.svg
         Assets/prev.svg
         Assets/next.svg
-        Assets/orange-jucyaudio-logo.png
+        Assets/orange-jucyaudio-logo.jpg
         Assets/orange-jucyaudio-small.png
         Assets/mute.svg
         Assets/high-audio.svg

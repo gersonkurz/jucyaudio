@@ -378,6 +378,26 @@ namespace jucyaudio
                 }
 #endif
 
+                // The main component's first paint opens the audio device (#73). This is for a window that cannot
+                // paint, because it is not showing or is minimised; a window that shows is left to its first paint,
+                // however late it comes. A second call does nothing.
+                if (auto *mainComp = mainWindow->getMainComponent())
+                {
+                    juce::Timer::callAfterDelay(1000,
+                        [safe = juce::Component::SafePointer<jucyaudio::ui::MainComponent>{mainComp}]()
+                        {
+                            if (safe == nullptr)
+                            {
+                                return;
+                            }
+                            const auto *peer = safe->getPeer();
+                            if (!safe->isShowing() || peer == nullptr || peer->isMinimised())
+                            {
+                                safe->openAudioDevice();
+                            }
+                        });
+                }
+
                 splashScreen = nullptr;
                 spdlog::info("Initialization complete");
                 if (const auto sinceStart = millisecondsSinceProcessStart())

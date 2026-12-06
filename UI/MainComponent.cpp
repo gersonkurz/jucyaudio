@@ -42,6 +42,7 @@
 #include <UI/ThemeBrowserDialog.h>
 #include <UI/TrackDetailsDialog.h>
 #include <Utils/AssortedUtils.h>
+#include <Utils/LoggingUtils.h>
 #include <Utils/UiUtils.h>
 #include <algorithm>
 #include <format>
@@ -733,20 +734,58 @@ namespace jucyaudio
             // Initial size
             setSize(1200, 800);
 
+            // The audio device is opened by openAudioDevice(), once the window has painted (#73).
+        }
+
+        void MainComponent::openAudioDevice()
+        {
+            // Opening the device took about 400 ms on the owner's system (RME ADI-2 DAC), and the main window
+            // waited for it while this ran in the constructor (#73). The first paint posts this call, and the
+            // application calls it a second after the window shows, for a window that does not paint. It is still
+            // message-thread work, so the window does not respond in that time, but it is up.
+            if (m_audioDeviceOpened)
+            {
+                return;
+            }
+            m_audioDeviceOpened = true;
+            const auto openStarted = millisecondsSinceProcessStart();
+            if (openStarted)
+            {
+                spdlog::info("[Startup] Opening the audio device {} ms after the process started (first paint seen: {}).",
+                    *openStarted,
+                    m_audioDeviceOpenPosted);
+            }
+
             // Required for AudioAppComponent
             setAudioChannels(0, 2); // Output only
-            
+
             // Enable automatic device switching when the default device changes
             // deviceManager is inherited from AudioAppComponent
             deviceManager.addChangeListener(this);
-            
+
             // On Windows, explicitly enable following the default device
-            #if JUCE_WINDOWS
+#if JUCE_WINDOWS
             auto setup = deviceManager.getAudioDeviceSetup();
-            setup.useDefaultInputChannels = false;  // We don't use input
-            setup.useDefaultOutputChannels = true;  // Follow default output device
-            deviceManager.setAudioDeviceSetup(setup, true);
-            #endif
+            setup.useDefaultInputChannels = false; // We don't use input
+            setup.useDefaultOutputChannels = true; // Follow default output device
+            if (const auto error = deviceManager.setAudioDeviceSetup(setup, true); error.isNotEmpty())
+            {
+                spdlog::error("Could not set the audio device to follow the default output: {}", error.toStdString());
+            }
+#endif
+            // What the attempt left, not that it succeeded: setAudioChannels reports a failure only with a jassert.
+            auto *device = deviceManager.getCurrentAudioDevice();
+            const bool deviceOpen = device != nullptr && device->isOpen();
+            if (const auto openEnded = millisecondsSinceProcessStart(); openStarted && openEnded)
+            {
+                spdlog::info("[Startup] Opening the audio device took {} ms; {}.",
+                    *openEnded - *openStarted,
+                    deviceOpen ? "open: " + device->getName().toStdString() : std::string{"no device is open"});
+            }
+            if (!deviceOpen)
+            {
+                spdlog::error("No audio device is open after startup; playback will be silent until one is chosen.");
+            }
         }
 
         MainComponent::~MainComponent()
@@ -1264,6 +1303,25 @@ namespace jucyaudio
             const auto backgroundColour = getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId);
             // spdlog::info("MainComponent::paint - juce::ResizableWindow::backgroundColourId colour: '#{}'", backgroundColour.toString().toStdString());
             g.fillAll(backgroundColour);
+
+            // The first paint posts the audio device's opening, so that it runs once a frame of the window has been
+            // drawn rather than before (#73).
+            if (!m_audioDeviceOpenPosted)
+            {
+                m_audioDeviceOpenPosted = true;
+                if (const auto sinceStart = millisecondsSinceProcessStart())
+                {
+                    spdlog::info("[Startup] The main window paints for the first time {} ms after the process started.", *sinceStart);
+                }
+                juce::MessageManager::callAsync(
+                    [safe = juce::Component::SafePointer<MainComponent>{this}]()
+                    {
+                        if (safe != nullptr)
+                        {
+                            safe->openAudioDevice();
+                        }
+                    });
+            }
         }
 
         // Method called by DividerComponent's mouseDrag

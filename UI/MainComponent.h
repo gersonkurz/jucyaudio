@@ -62,6 +62,10 @@ namespace jucyaudio
             ///        version that had no limit, is grown where it stood when it is restored (#180).
             static void applyMinimumWindowSize(juce::ResizableWindow &window);
 
+            /// Opens the audio device. Posted by the first paint, not run from the constructor, so that the window
+            /// does not wait for the device (#73). A second call does nothing.
+            void openAudioDevice();
+
             void paint(juce::Graphics &g) override;
             void resized() override;
 
@@ -247,6 +251,8 @@ namespace jucyaudio
             audio::AudioVisualizerFIFO m_visualizerFIFO;
             ProjectMComponent m_visualizer;
             bool m_visualizerVisible{false};
+            bool m_audioDeviceOpened{false};     // Set by openAudioDevice(), which runs once
+            bool m_audioDeviceOpenPosted{false}; // Set by the first paint, which posts openAudioDevice()
             config::VisualizerPlacement m_visualizerPlacement{config::VisualizerPlacement::Bottom};
 
             // Unified timer system

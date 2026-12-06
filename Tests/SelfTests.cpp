@@ -82,6 +82,7 @@
 #include <UI/PlaybackController.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
+#include <UI/SplashScreenComponent.h>
 #include <UI/TaskDialog.h>
 #include <UI/TimelineComponent.h>
 #include <UI/VUMeterComponent.h>
@@ -17774,6 +17775,14 @@ namespace jucyaudio
                         std::format("#176: the main window's resize limit is its minimum size ({} x {})", limitWidth, limitHeight));
                 }
 
+                // #73: the splash decodes its logo from the embedded JPEG and takes the logo's size, 1024 x 800 as before
+                // it was a PNG. A logo that does not decode leaves the base class's 400 x 300.
+                {
+                    const jucyaudio::ui::JucyAudioSplashScreen splash;
+                    report.check(splash.getWidth() == 1024 && splash.getHeight() == 800,
+                        std::format("#73: the splash screen's logo decodes and sets its size to 1024 x 800 ({} x {})", splash.getWidth(), splash.getHeight()));
+                }
+
                 Toolbar::filter(toolbar).setText("bpm:>120", false);
                 Toolbar::clear(toolbar).triggerClick();
                 juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
@@ -19328,6 +19337,48 @@ namespace jucyaudio
                 result.failed = stmt.hasError();
                 return result;
             };
+
+            // --- A folder's track count includes every folder below it, at every depth (#73) ---
+            //
+            // The cache build adds each folder's tracks to the folder and to every ancestor, walking parent ids. Three
+            // levels, with a track directly in a middle folder as well as in its children.
+            {
+                const auto depthRoot = selfTestRoot / "foldercache-depth";
+                std::error_code depthEc;
+                std::filesystem::remove_all(depthRoot, depthEc);
+                std::filesystem::create_directories(depthRoot, depthEc);
+
+                SqliteTrackDatabase scratch;
+                const auto connected = scratch.connect(depthRoot / "jucyaudio.db");
+                std::string counts;
+                if (connected.isOk())
+                {
+                    bool seeded = false;
+                    {
+                        SqliteDatabase seed;
+                        seeded = seed.open(pathToString(depthRoot / "jucyaudio.db")) &&
+                                 seed.execute("INSERT INTO Folders (folder_id, parent_id, name, root_path) VALUES "
+                                              "(1, NULL, 'r', 'c:\\r'), (2, 1, 'a', 'c:\\r\\a'), (3, 1, 'b', 'c:\\r\\b'), "
+                                              "(4, 2, 'a1', 'c:\\r\\a\\a1'), (5, 2, 'a2', 'c:\\r\\a\\a2'), (6, 3, 'b1', 'c:\\r\\b\\b1');") &&
+                                 seed.execute("INSERT INTO Tracks (folder_id, filename) VALUES "
+                                              "(4, 'x1.mp3'), (4, 'x2.mp3'), (5, 'y1.mp3'), (5, 'y2.mp3'), (5, 'y3.mp3'), "
+                                              "(6, 'z1.mp3'), (2, 'w1.mp3');");
+                    }
+                    auto &depthFolders = scratch.getFolderDatabase();
+                    depthFolders.invalidateCache();
+                    for (FolderId id = 1; seeded && id <= 6; ++id)
+                    {
+                        const auto info = depthFolders.getFolderById(id);
+                        counts += std::format("{}{}:{}", counts.empty() ? "" : " ", id, info ? info->trackCount : -99);
+                    }
+                }
+                scratch.close();
+                report.check(counts == "1:7 2:6 3:1 4:2 5:3 6:1",
+                    std::format("#73: a folder's track count includes the tracks of every folder below it, at every depth (folder:count "
+                                "'{}', expected '1:7 2:6 3:1 4:2 5:3 6:1'; said '{}')",
+                        counts,
+                        connected.errorMessage));
+            }
 
             // --- A folder's first track counts when the album pass decides whether it qualifies (#215) ---
             //
