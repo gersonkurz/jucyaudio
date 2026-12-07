@@ -13420,6 +13420,7 @@ namespace jucyaudio
                 {
                     std::vector<int64_t> onsets;
                     int64_t totalSamples{-1};
+                    int64_t lastLoud{-1};
                 };
 
                 const auto renderedAudioOf = [&report](const std::filesystem::path &file)
@@ -13447,6 +13448,10 @@ namespace jucyaudio
                         if (loud && !inRun)
                         {
                             rendered.onsets.push_back(i);
+                        }
+                        if (loud)
+                        {
+                            rendered.lastLoud = i;
                         }
                         inRun = loud;
                     }
@@ -13485,6 +13490,40 @@ namespace jucyaudio
                             rendered.onsets[0],
                             rendered.onsets[1],
                             rendered.onsets[2]));
+                }
+
+                // A row cued 500 ms into its one-second tone, with an envelope that silences the file from 700 ms on.
+                // Envelope times count from the start of the file (#229), so the export is loud for the first 200 ms of
+                // the row and quiet after; read from the row's start instead, the step would fall after the row's end.
+                {
+                    MixTrack cued{};
+                    cued.trackId = toneMix[0].trackId;
+                    cued.orderInMix = 0;
+                    cued.cueStart = Duration_t{500};
+                    cued.envelopePoints = {
+                        {Duration_t{0}, VOLUME_NORMALIZATION}, {Duration_t{699}, VOLUME_NORMALIZATION}, {Duration_t{700}, 0}, {Duration_t{1000}, 0}};
+                    std::vector<MixTrack> cuedRows{cued};
+                    MixInfo cuedMixInfo{};
+                    cuedMixInfo.name = "SelfTest Export Cued Envelope";
+                    const bool created = mixManager.createOrUpdateMix(cuedMixInfo, cuedRows) && cuedMixInfo.mixId > 0;
+                    audio::ActiveExportSettings cuedSettings{};
+                    cuedSettings.outputPath = exportRoot / "cued.wav";
+                    const auto cuedExport = created ? toneExporter.exportMixToFile(cuedMixInfo.mixId, cuedSettings, nullptr) : audio::ExportResult{};
+                    const auto cuedAudio = cuedExport.success ? renderedAudioOf(cuedSettings.outputPath) : RenderedAudio{};
+                    constexpr int64_t kStepAt = 8820; // 200 ms at 44.1 kHz
+                    report.check(created && cuedExport.success && !cuedAudio.onsets.empty() && cuedAudio.onsets.front() < 441 &&
+                                     std::llabs(cuedAudio.lastLoud - kStepAt) < 441,
+                        std::format("#229: an exported row applies its envelope at file times: loud from its start until 200 ms in (exported: {}; first "
+                                    "loud sample {}, last {}, expected about 0 and {} of {})",
+                            cuedExport.success,
+                            cuedAudio.onsets.empty() ? -1 : cuedAudio.onsets.front(),
+                            cuedAudio.lastLoud,
+                            kStepAt,
+                            cuedAudio.totalSamples));
+                    if (created)
+                    {
+                        mixManager.removeMix(cuedMixInfo.mixId);
+                    }
                 }
 
                 // Now the middle one goes, the same way as above: over its own connection with foreign
@@ -16332,10 +16371,12 @@ namespace jucyaudio
                     // 1.0 to 0.1 over the row's 900 ms, the gain moves by about 1% within a block, so a gain held for
                     // the block, or stepped wrongly, is off by far more than the two counts allowed. What the engine
                     // must play is worked out as it does: the gain at the block's first and last sample, in whole
-                    // milliseconds from the row's start, stepped linearly in float across the block. The row starts
-                    // the mix, so its time is the mix clock.
+                    // milliseconds, stepped linearly in float across the block. Envelope times count from the start
+                    // of the file, where the row starts at its cue point (#229): the row starts the mix, so a sample's
+                    // file time is kCueMs plus the mix clock, and the fade spans the row exactly.
                     {
-                        const std::vector<EnvelopePoint> fade{{Duration_t{0}, VOLUME_NORMALIZATION}, {Duration_t{kSegmentMs}, VOLUME_NORMALIZATION / 10}};
+                        const std::vector<EnvelopePoint> fade{
+                            {Duration_t{kCueMs}, VOLUME_NORMALIZATION}, {Duration_t{kCueMs + kSegmentMs}, VOLUME_NORMALIZATION / 10}};
                         RampPlayer faded{rampFolder, {{kCueMs, kCueMs + kSegmentMs}}, {}, fade};
                         report.check(faded.loaded, "#217: the faded fixture loads into a playback engine");
                         if (faded.loaded)
@@ -16358,7 +16399,7 @@ namespace jucyaudio
                                 const auto count = static_cast<int>(std::min<juce::int64>(kBlock, faded.mixEnd - from));
                                 const auto msAt = [](juce::int64 sample)
                                 {
-                                    return Duration_t{static_cast<int64_t>((sample * 1000.0) / 44100.0)};
+                                    return Duration_t{kCueMs} + Duration_t{static_cast<int64_t>((sample * 1000.0) / 44100.0)};
                                 };
                                 const float startGain = audio::interpolateVolumeFromEnvelope(fade, msAt(from));
                                 const float endGain = audio::interpolateVolumeFromEnvelope(fade, msAt(from + count - 1));

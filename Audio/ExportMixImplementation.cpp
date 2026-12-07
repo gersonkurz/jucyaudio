@@ -348,8 +348,10 @@ namespace jucyaudio
                 const juce::int64 currentSampleInThisMixTrack =
                     currentSampleInOutputTimeline - context.trackMixStartSamples; // 0 to trackFileEffectiveDurationSamples
 
-                // Convert sample position back to time within the track
-                Duration_t timeInTrack{static_cast<int64_t>((currentSampleInThisMixTrack * 1000.0) / outputSampleRate())};
+                // Back to a time in the file, which is what envelope times count from: the row starts at its
+                // cueStart in it (#229).
+                const Duration_t timeInTrack{
+                    mixTrackDef.cueStart + Duration_t{static_cast<int64_t>((currentSampleInThisMixTrack * 1000.0) / outputSampleRate())}};
 
                 // Get volume from envelope interpolation
                 float envelopeGain = interpolateVolumeFromEnvelope(mixTrackDef.envelopePoints, timeInTrack);

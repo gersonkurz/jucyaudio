@@ -1261,8 +1261,9 @@ namespace jucyaudio
                 const float *srcRight = (numChannels > 1) ? m_scratchBuffer.getReadPointer(1) : nullptr;
 
                 // Calculate envelope gain at block boundaries (avoids per-sample envelope calls)
-                Duration_t startTimeInTrack{static_cast<int64_t>((trackReadStart * 1000.0) / m_sampleRate)};
-                Duration_t endTimeInTrack{static_cast<int64_t>(((trackReadStart + samplesToRead - 1) * 1000.0) / m_sampleRate)};
+                // Envelope times count from the start of the file, and the row starts at its cueStart in it (#229).
+                Duration_t startTimeInTrack{mixTrack.cueStart + Duration_t{static_cast<int64_t>((trackReadStart * 1000.0) / m_sampleRate)}};
+                Duration_t endTimeInTrack{mixTrack.cueStart + Duration_t{static_cast<int64_t>(((trackReadStart + samplesToRead - 1) * 1000.0) / m_sampleRate)}};
                 const float startEnvGain = getEnvelopeGainForTrack(mixTrack, startTimeInTrack);
                 const float endEnvGain = getEnvelopeGainForTrack(mixTrack, endTimeInTrack);
 
