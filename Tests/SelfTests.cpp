@@ -19327,6 +19327,7 @@ namespace jucyaudio
                     std::optional<std::string> exportFolder;
                     bool stillScheduled{false};
                     std::string status;
+                    std::string resultText;
                     std::string describe() const
                     {
                         return std::format("queued: {}, completed: {}, succeeded: {}, file written: {}, export folder {}, still scheduled: {}, status '{}'",
@@ -19379,6 +19380,14 @@ namespace jucyaudio
                         {
                             juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
                         }
+                        // The summary the dialog shows when it is done: the one label that speaks of "mixes".
+                        for (auto *child : dialog->getChildren())
+                        {
+                            if (const auto *label = dynamic_cast<juce::Label *>(child); label != nullptr && label->getText().contains("mixes"))
+                            {
+                                outcome.resultText = label->getText().toStdString();
+                            }
+                        }
                     }
                     const auto after = theTrackLibrary.getMixManager().getMix(mixId);
                     outcome.completed = completed.load() == 1;
@@ -19398,7 +19407,8 @@ namespace jucyaudio
                 };
                 const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
                 std::vector<MixId> mixIds;
-                for (const auto *name : {"SelfTest Batch Playlist", "SelfTest Batch Folderless", "SelfTest Batch Folder", "SelfTest Batch Unsaved"})
+                for (const auto *name :
+                    {"SelfTest Batch Playlist", "SelfTest Batch Folderless", "SelfTest Batch Folder", "SelfTest Batch Unsaved", "SelfTest Batch Unscheduled"})
                 {
                     MixInfo mix{};
                     mix.name = name;
@@ -19414,8 +19424,8 @@ namespace jucyaudio
                     }
                 }
                 SqliteDatabase direct;
-                const bool ready = mixIds.size() == 4 && !batchEc && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
-                report.check(ready, "#224: four mixes, a folder and a second connection for batch exports were set up");
+                const bool ready = mixIds.size() == 5 && !batchEc && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                report.check(ready, "#224: five mixes, a folder and a second connection for batch exports were set up");
                 if (ready)
                 {
                     const bool playlistScheduled = schedule(mixIds[0], "batch-playlist.m3u", "SelfTest Batch Folder");
@@ -19467,6 +19477,34 @@ namespace jucyaudio
                             armed,
                             disarmed,
                             unsaved.describe()));
+
+                    // Exported and recorded, but the database refuses to take it off the queue: the next batch would
+                    // render it again and replace the file, so this one does not count as done (#227). Its recovery
+                    // record is refused too, and the summary still says so.
+                    const bool unscheduleScheduled = schedule(mixIds[4], "batch-unscheduled.wav", "SelfTest Batch Folder");
+                    const bool recoveryArmed = direct.execute(std::format("CREATE TRIGGER selftest_refuse_recovery BEFORE INSERT ON MixRecovery "
+                                                                          "WHEN NEW.mix_id = {} BEGIN SELECT RAISE(ABORT, 'selftest refuses the "
+                                                                          "recovery record'); END;",
+                        mixIds[4]));
+                    const bool unscheduleArmed =
+                        direct.execute(std::format("CREATE TRIGGER selftest_refuse_unschedule BEFORE UPDATE OF pending_export_settings ON Mixes "
+                                                   "WHEN OLD.mix_id = {} AND NEW.pending_export_settings IS NULL BEGIN SELECT RAISE(ABORT, 'selftest "
+                                                   "refuses the unscheduling'); END;",
+                            mixIds[4]));
+                    const auto unscheduled = runQueued(mixIds[4]);
+                    const bool unscheduleDisarmed = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_unschedule;") &&
+                                                    direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_recovery;");
+                    const bool recoveryReported = unscheduled.resultText.find("1 mix(es) exported without a recovery record") != std::string::npos;
+                    report.check(unscheduleScheduled && unscheduleArmed && recoveryArmed && unscheduleDisarmed && recoveryReported && unscheduled.queued &&
+                                     unscheduled.completed && !unscheduled.succeeded && unscheduled.fileWritten &&
+                                     unscheduled.exportFolder == std::optional<std::string>{"SelfTest Batch Folder"} && unscheduled.stillScheduled,
+                        std::format("#227: an export the database refuses to unschedule counts as failed, and its missing recovery record is "
+                                    "still reported (triggers armed: {} {}, dropped: {}, {}; summary '{}')",
+                            unscheduleArmed,
+                            recoveryArmed,
+                            unscheduleDisarmed,
+                            unscheduled.describe(),
+                            unscheduled.resultText));
                 }
                 for (const auto mixId : mixIds)
                 {

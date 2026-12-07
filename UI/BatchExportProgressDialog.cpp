@@ -272,13 +272,23 @@ namespace jucyaudio
                         {
                             if (!cancelled)
                             {
-                                database::theTrackLibrary.getMixManager().clearPendingExportSettings(mixInfo.mixId);
-                                ++successCount;
-                                spdlog::info("Batch export: successfully exported mix '{}'", mixInfo.name);
+                                if (database::theTrackLibrary.getMixManager().clearPendingExportSettings(mixInfo.mixId))
+                                {
+                                    ++successCount;
+                                    spdlog::info("Batch export: successfully exported mix '{}'", mixInfo.name);
+                                }
+                                else
+                                {
+                                    // Still scheduled, so the next batch renders it again and replaces the file (#227).
+                                    ++failCount;
+                                    spdlog::error(
+                                        "Batch export: mix '{}' was exported, but could not be unscheduled; the next batch exports it again", mixInfo.name);
+                                }
 
                                 // The audio exists, so this is not a failed export. It does mean the mix is
                                 // not written down anywhere, which is worth counting and saying at the end
-                                // rather than leaving in the log for nobody to read.
+                                // rather than leaving in the log for nobody to read - whether or not it could
+                                // be unscheduled.
                                 if (!exportResult.recoveryWarning.empty())
                                 {
                                     ++recoveryWarningCount;
