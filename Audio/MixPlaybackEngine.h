@@ -416,6 +416,9 @@ namespace jucyaudio
             std::function<void(size_t row)> m_inWarmForTest;
             // Self test only (#151): how many sources the audio thread visited for the last block it mixed.
             std::atomic<int> m_sourcesVisitedForTest{0};
+            // Self test only (#221): how often waitForWindow gave up and playback started without the window. A check
+            // that expects sound at once can tell a busy machine, which this logs, from a wrong result.
+            std::atomic<int> m_windowWaitsTimedOutForTest{0};
 
             // Helper methods
             std::shared_ptr<PlaybackState> buildPlaybackState(MixProjectLoader* mixLoader);

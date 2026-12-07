@@ -663,6 +663,12 @@ namespace jucyaudio
                 return engine.m_garbage.size();
             }
 
+            /// @brief How often a wait for the window gave up (#221).
+            static int windowWaitsTimedOut(const MixPlaybackEngine &engine)
+            {
+                return engine.m_windowWaitsTimedOutForTest.load();
+            }
+
             /// @brief Runs `hook` in the keeper's turn, under m_windowMutex, before it chooses the window; empty to clear.
             static void setInTurn(MixPlaybackEngine &engine, std::function<void()> hook)
             {
@@ -16127,17 +16133,84 @@ namespace jucyaudio
                                 std::format("#151: and then plays from the seek target ({} silent blocks first, {})", silentFirst, resumed.describe()));
                         }
 
-                        // Paused, moved, and started again: the fill happens at the target, so nothing is silent.
-                        engine.setPaused(true);
-                        engine.setPosition(Duration_t{kSegmentMs + 450});
-                        engine.setPaused(false);
-                        Tally resumed;
-                        for (int i = 0; i < 5; ++i)
+                        // Paused, moved, and started again: the fill happens at the target, so nothing is silent - when the
+                        // keeper has the window ready within kWindowWaitMs. On a machine too busy for that, the resume gives
+                        // up, logs it, and starts without the window (#221): then what follows the silence must still be the
+                        // target's samples. Once as it comes, and once with the keeper held past the wait, so the second
+                        // case runs every time.
+                        const auto resumeAfterPausedSeek = [&](Duration_t target, bool holdKeeper)
                         {
-                            renderAndCompare(player, resumed);
-                        }
-                        report.check(resumed.clean(),
-                            std::format("#151: starting playback after a seek while paused plays from the target at once ({})", resumed.describe()));
+                            engine.setPaused(true);
+                            engine.setPosition(target);
+                            bool waitedOut = false;
+                            {
+                                // Held in its turn until the resume has returned, so the wait gives up whatever the
+                                // timing. Released, and the hook cleared, when this scope ends - also by an exception -
+                                // so the keeper never calls into a gate that is gone.
+                                Gate keeperHeld;
+                                struct ReleaseKeeper
+                                {
+                                    Gate &gate;
+                                    audio::MixPlaybackEngine &engine;
+                                    bool installed;
+                                    ~ReleaseKeeper()
+                                    {
+                                        gate.open.store(true);
+                                        if (installed)
+                                        {
+                                            // Takes the lock a held turn holds, so it returns once the keeper has left the hook.
+                                            Engine::setInTurn(engine, {});
+                                        }
+                                    }
+                                } releaseKeeper{keeperHeld, engine, holdKeeper};
+                                if (holdKeeper)
+                                {
+                                    Engine::setInTurn(engine, keeperHeld.hook());
+                                }
+                                const auto timedOutBefore = Engine::windowWaitsTimedOut(engine);
+                                engine.setPaused(false);
+                                waitedOut = Engine::windowWaitsTimedOut(engine) != timedOutBefore;
+                            }
+                            // The engine's own conversion, at the ramp mix's 44.1 kHz. The first block starts at the
+                            // target, silent or not: samples that follow the clock would also match a seek ignored.
+                            const auto targetClock = static_cast<juce::int64>((target.count() / 1000.0) * 44100.0);
+                            juce::int64 firstFrom{-1};
+                            Tally tally;
+                            int silentFirst = 0;
+                            for (int i = 0; i < (waitedOut ? 40 : 5); ++i)
+                            {
+                                if (waitedOut)
+                                {
+                                    pace();
+                                }
+                                const auto silentBefore = tally.silentBlocks;
+                                renderAndCompare(player, tally);
+                                if (i == 0)
+                                {
+                                    firstFrom = Engine::clock(engine) - kBlock;
+                                }
+                                silentFirst += (tally.silentBlocks > silentBefore && silentFirst == i) ? 1 : 0;
+                            }
+                            const bool fromTarget = firstFrom == targetClock;
+                            const bool passed =
+                                fromTarget && (waitedOut ? tally.wrongSamples == 0 && tally.silentBlocks == silentFirst && silentFirst < 40 : tally.clean());
+                            return std::tuple{
+                                passed, waitedOut, silentFirst, std::format("first block at {}, target {}; {}", firstFrom, targetClock, tally.describe())};
+                        };
+                        const auto [resumedOk, resumedWaitedOut, resumedSilent, resumedText] = resumeAfterPausedSeek(Duration_t{kSegmentMs + 450}, false);
+                        report.check(resumedOk,
+                            std::format("#151: starting playback after a seek while paused plays from the target at once, or after the fill if the "
+                                        "window wait gave up (gave up: {}, {} silent blocks first, {})",
+                                resumedWaitedOut,
+                                resumedSilent,
+                                resumedText));
+                        const auto [heldOk, heldWaitedOut, heldSilent, heldText] = resumeAfterPausedSeek(Duration_t{kSegmentMs + 150}, true);
+                        report.check(heldOk && heldWaitedOut,
+                            std::format("#221: with the keeper held past the wait, the resume gives up, says so, and plays the target's samples once "
+                                        "they are filled (gave up: {}, {} silent blocks first, {})",
+                                heldWaitedOut,
+                                heldSilent,
+                                heldText));
 
                         // Played on, paused, and moved back within the same source. Its buffer holds what follows the
                         // position it had read to, not the target: the keeper places it at the target and fills it

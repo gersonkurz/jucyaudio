@@ -814,6 +814,7 @@ namespace jucyaudio
                 if (std::chrono::steady_clock::now() >= deadline)
                 {
                     spdlog::warn("[PlaybackEngine] The read-ahead window was not ready within {} ms; playback starts without it", kWindowWaitMs);
+                    m_windowWaitsTimedOutForTest.fetch_add(1);
                     return false;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds{1});
