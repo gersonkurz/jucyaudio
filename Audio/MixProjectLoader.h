@@ -80,6 +80,10 @@ namespace jucyaudio
             {
                 return m_mixTracks;
             }
+            const auto &getMixTracks() const
+            {
+                return m_mixTracks;
+            }
             
             auto& getMixInfo()
             {

@@ -115,6 +115,10 @@ namespace jucyaudio
             
             // Load and play a mix
             bool loadMix(audio::MixProjectLoader* mixLoader);
+            // After a gain or envelope edit: hands the loaded mix its rows' new gains and envelopes without reloading
+            // it, so playback has no gap (#217). False when mixLoader is not the loaded mix or more than gains
+            // changed; the caller then loads it.
+            bool updateMixGains(const audio::MixProjectLoader &mixLoader);
             void playMixFrom(double absoluteTimelineSeconds);
             
             // State query
@@ -200,6 +204,7 @@ namespace jucyaudio
             void setVisualizerFIFO(audio::AudioVisualizerFIFO* fifo);
 
         private:
+            friend struct PlaybackControllerTestAccess;
             void changeState(PlayerState newState);
             void loadFileInternal(const juce::File &audioFile);
             void unloadAudioSource();

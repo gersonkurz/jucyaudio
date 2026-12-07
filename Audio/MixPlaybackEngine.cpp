@@ -29,6 +29,17 @@ namespace jucyaudio
             // How much the keeper reads per source per turn, in samples, so one turn does not keep a request
             // waiting for long.
             constexpr int kFillChunk{8192};
+
+            std::shared_ptr<const PlaybackState::RowGains> makeRowGains(const std::vector<MixTrack> &mixTracks)
+            {
+                auto gains = std::make_shared<PlaybackState::RowGains>();
+                gains->reserve(mixTracks.size());
+                for (const auto &mixTrack : mixTracks)
+                {
+                    gains->push_back({mixTrack.gainAdjustment, mixTrack.envelopePoints});
+                }
+                return gains;
+            }
         } // namespace
 
         std::shared_ptr<PlaybackState> MixPlaybackEngine::buildPlaybackState(MixProjectLoader* mixLoader)
@@ -67,6 +78,7 @@ namespace jucyaudio
             // MixInfo.h, so this agrees with the timeline, the exporters and the stored length by
             // there being one implementation rather than by five of them being written alike.
             state->trackStartTimes = database::calculateMixTrackStarts(mixTracks);
+            state->rowGains.store(makeRowGains(mixTracks));
 
             // Calculate total duration using O(1) map lookups
             // Use effective duration from cue points
@@ -872,6 +884,44 @@ namespace jucyaudio
             return true;
         }
 
+        bool MixPlaybackEngine::updateRowGains(const MixProjectLoader &mixLoader)
+        {
+            const auto state = m_currentPlaybackState.load();
+            const auto &mixTracks = mixLoader.getMixTracks();
+            // Every row has its source: a row whose file could not be opened when the state was built gets another
+            // try only from a rebuild, and a row without a source has nothing here to compare its cues with.
+            if (!state || &mixLoader != m_mixLoader || mixTracks.size() != state->trackStartTimes.size() || state->trackSources.size() != mixTracks.size() ||
+                database::calculateMixTrackStarts(mixTracks) != state->trackStartTimes)
+            {
+                return false;
+            }
+            // Every source still plays what it was built to play. A row without a source is silent whatever its gain.
+            for (const auto &source : state->trackSources)
+            {
+                const auto &row = mixTracks[source->mixTrackIndex];
+                const auto *trackInfo = mixLoader.getTrackInfoForId(row.trackId);
+                if (row.trackId != source->trackId || row.cueStart != source->mixTrack.cueStart || row.cueEnd != source->mixTrack.cueEnd || !trackInfo ||
+                    trackInfo->duration != source->trackInfo->duration)
+                {
+                    return false;
+                }
+            }
+
+            // A callback may still hold a table this replaced; it is freed here once none does.
+            std::erase_if(state->retiredRowGains,
+                [](const auto &gains)
+                {
+                    return gains.use_count() == 1;
+                });
+            // Everything that can throw comes before the exchange, so the replaced table always reaches the list and
+            // is never left to a callback to free.
+            auto gains = makeRowGains(mixTracks);
+            state->retiredRowGains.reserve(state->retiredRowGains.size() + 1);
+            state->retiredRowGains.push_back(state->rowGains.exchange(std::move(gains)));
+            spdlog::debug("[PlaybackEngine] updateRowGains -> new gains for {} rows", mixTracks.size());
+            return true;
+        }
+
         void MixPlaybackEngine::unloadMix()
         {
             const juce::ScopedLock lock(m_critSec);
@@ -1164,6 +1214,8 @@ namespace jucyaudio
             // row order, so where three or more overlap the float sum can round differently in its last bit.
             const auto sources = state->sourcesAround(startSample, startSample + numSamples);
             m_sourcesVisitedForTest.store(static_cast<int>(sources.size()), std::memory_order_relaxed);
+            // Once a block: an edit may publish a new table meanwhile (#217), and this callback keeps the one it took.
+            const auto rowGains = state->rowGains.load();
             for (auto *source : sources)
             {
                 if (!source->trackInfo || !source->reader)
@@ -1181,7 +1233,12 @@ namespace jucyaudio
                     placeSource(*source, startSample);
                 }
 
-                const MixTrack &mixTrack = source->mixTrack;
+                if (!rowGains || source->mixTrackIndex >= rowGains->size())
+                {
+                    continue;
+                }
+                const auto &rowGain = (*rowGains)[source->mixTrackIndex];
+                const Duration_t cueStart{source->mixTrack.cueStart};
 
                 // Use pre-calculated sample positions (avoids per-block ms-to-samples math)
                 const auto trackStartSamples = source->startSampleAtTargetRate;
@@ -1254,7 +1311,7 @@ namespace jucyaudio
                 // before reads at most numSamples from offset 0), so no sample needs a bounds check (#217).
                 jassert(outputOffset >= 0 && outputOffset + samplesToRead <= numSamples);
                 const float masterGain = m_masterGain.load();
-                const float trackGain = masterGain * mixTrack.gainAdjustment;
+                const float trackGain = masterGain * rowGain.gainAdjustment;
                 float *outLeft = buffer.getWritePointer(0) + outputOffset;
                 float *outRight = (numChannels > 1) ? buffer.getWritePointer(1) + outputOffset : nullptr;
                 const float *srcLeft = m_scratchBuffer.getReadPointer(0);
@@ -1262,10 +1319,10 @@ namespace jucyaudio
 
                 // Calculate envelope gain at block boundaries (avoids per-sample envelope calls)
                 // Envelope times count from the start of the file, and the row starts at its cueStart in it (#229).
-                Duration_t startTimeInTrack{mixTrack.cueStart + Duration_t{static_cast<int64_t>((trackReadStart * 1000.0) / m_sampleRate)}};
-                Duration_t endTimeInTrack{mixTrack.cueStart + Duration_t{static_cast<int64_t>(((trackReadStart + samplesToRead - 1) * 1000.0) / m_sampleRate)}};
-                const float startEnvGain = getEnvelopeGainForTrack(mixTrack, startTimeInTrack);
-                const float endEnvGain = getEnvelopeGainForTrack(mixTrack, endTimeInTrack);
+                Duration_t startTimeInTrack{cueStart + Duration_t{static_cast<int64_t>((trackReadStart * 1000.0) / m_sampleRate)}};
+                Duration_t endTimeInTrack{cueStart + Duration_t{static_cast<int64_t>(((trackReadStart + samplesToRead - 1) * 1000.0) / m_sampleRate)}};
+                const float startEnvGain = interpolateVolumeFromEnvelope(rowGain.envelopePoints, startTimeInTrack);
+                const float endEnvGain = interpolateVolumeFromEnvelope(rowGain.envelopePoints, endTimeInTrack);
 
                 // Check if gain is constant across the block (within tolerance)
                 const bool constantGain = std::abs(startEnvGain - endEnvGain) < 0.0001f;
@@ -1297,11 +1354,6 @@ namespace jucyaudio
                     }
                 }
             }
-        }
-
-        float MixPlaybackEngine::getEnvelopeGainForTrack(const MixTrack &mixTrack, Duration_t timeInTrack)
-        {
-            return interpolateVolumeFromEnvelope(mixTrack.envelopePoints, timeInTrack);
         }
 
         void MixPlaybackEngine::audioDeviceIOCallbackWithContext(const float *const *inputChannelData,

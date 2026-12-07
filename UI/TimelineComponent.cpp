@@ -1981,14 +1981,14 @@ namespace jucyaudio
                                     // This is crucial to keep the UI and internal model in sync
                                     targetMixTrack->gainAdjustment = newGain;
 
-                                    // Reload mix in playback controller so the audio thread picks up the new gain
-                                    if (onMixPlaybackReloadRequested)
+                                    // Hand the audio thread the new gain
+                                    if (onMixGainsChanged)
                                     {
-                                        onMixPlaybackReloadRequested();
+                                        onMixGainsChanged();
                                     }
                                     else
                                     {
-                                        spdlog::error("TimelineComponent: onMixPlaybackReloadRequested is null; gain change won't reach the audio engine");
+                                        spdlog::error("TimelineComponent: onMixGainsChanged is null; gain change won't reach the audio engine");
                                     }
                                 }
                             }

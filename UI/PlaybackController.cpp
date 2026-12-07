@@ -294,6 +294,11 @@ namespace jucyaudio
             }
         }
 
+        bool PlaybackController::updateMixGains(const audio::MixProjectLoader &mixLoader)
+        {
+            return isMixLoaded(&mixLoader) && m_mixPlaybackEngine->updateRowGains(mixLoader);
+        }
+
         void PlaybackController::playMixFrom(double absoluteTimelineSeconds)
         {
             spdlog::debug("JUCYAUDIO: PlaybackController::playMixFrom -> Entry, position: {}", absoluteTimelineSeconds);

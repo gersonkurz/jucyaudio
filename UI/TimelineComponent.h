@@ -87,6 +87,7 @@ namespace jucyaudio
             std::function<void(double)> onMixPlaybackRequested;
             std::function<void(double)> onMixPlaybackAlwaysRequested; // For double-clicks
             std::function<void()> onMixPlaybackReloadRequested; // For hot-reloading mix data during playback
+            std::function<void()> onMixGainsChanged;            // A row's gain changed and nothing else (#217)
             std::function<void(int orderInMix, const database::MixTrack&)> onCueAttachChanged;
             std::function<void(int orderInMix, const std::vector<database::EnvelopePoint>&)> onEnvelopeChanged;
             std::function<void(int orderInMix, float newGain)> onGainAdjustmentChanged;

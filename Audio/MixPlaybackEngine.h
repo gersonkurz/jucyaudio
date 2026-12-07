@@ -48,6 +48,20 @@ namespace jucyaudio
             std::vector<Duration_t> trackStartTimes;
             Duration_t totalDuration{0};
 
+            // The gain and envelope of every row, by row index: the one part of a state that an edit replaces
+            // without a rebuild (#217). updateRowGains publishes a new table; the audio thread loads it once a
+            // block and reads gain and envelope only from it, never from a source's mixTrack.
+            struct RowGain
+            {
+                float gainAdjustment{1.0f};
+                std::vector<EnvelopePoint> envelopePoints;
+            };
+            using RowGains = std::vector<RowGain>;
+            util::AtomicSharedPtr<const RowGains> rowGains{nullptr};
+            // Tables updateRowGains replaced, held until no callback holds them, so the audio thread never frees
+            // one. Message thread only; freed with the state.
+            std::vector<std::shared_ptr<const RowGains>> retiredRowGains;
+
             // The sources ordered by where they start in the mix, and for each of them the latest end of it and of
             // every source before it in that order. Built with the sources, and not changed after (#151).
             std::vector<PlaybackTrackSource *> sourcesByStart;
@@ -177,7 +191,7 @@ namespace jucyaudio
             TrackId trackId;
             size_t mixTrackIndex;        // Original index into mixTracks/trackStartTimes (for correct timing lookup)
             const TrackInfo *trackInfo;  // SAFE: Points into PlaybackState->trackInfos (owned by PlaybackState)
-            MixTrack mixTrack;           // OWNED copy (MixTrack is POD, cheap to copy)
+            MixTrack mixTrack;           // OWNED copy. Its gain and envelope are not read: see PlaybackState::rowGains
 
             // shared_ptr so a rebuilt PlaybackState can inherit an already-warmed reader
             // from the previous state (see buildPlaybackState). buffered/resampler wrap
@@ -274,6 +288,11 @@ namespace jucyaudio
 
             // Unload the current mix
             void unloadMix();
+
+            // Gives the loaded mix the gains and envelopes of mixLoader's rows without rebuilding it, so playback
+            // goes on without a gap (#217). Returns false, and changes nothing, unless the rows are otherwise the
+            // ones the mix was loaded from: same tracks, durations, cues and start times. The caller then loads it.
+            bool updateRowGains(const MixProjectLoader &mixLoader);
 
             // Seek to a specific position in the mix (in milliseconds)
             void setPosition(Duration_t positionMs);
@@ -427,7 +446,6 @@ namespace jucyaudio
             // Moves a state swapped out of m_currentPlaybackState to m_garbage and sweeps.
             void retire(std::shared_ptr<PlaybackState> state);
             void mixActiveTracksForBlock(const std::shared_ptr<PlaybackState>& state, juce::AudioBuffer<float> &buffer, juce::int64 startSample, int numSamples);
-            float getEnvelopeGainForTrack(const MixTrack &mixTrack, Duration_t timeInTrack);
             void unloadMixInternal(); // Internal version that doesn't lock
 
             // Moves the playback clock and every source of `state` to positionSamples. Audio thread only, on the

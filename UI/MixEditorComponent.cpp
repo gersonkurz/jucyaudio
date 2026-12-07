@@ -185,6 +185,15 @@ namespace jucyaudio
                 }
             };
 
+            // Only gains changed: playback takes them without a reload, and so without the gap a reload leaves (#217).
+            m_timeline.onMixGainsChanged = [this]()
+            {
+                if (m_playbackController && m_node && !m_playbackController->updateMixGains(m_node->getMixProjectLoader()))
+                {
+                    m_timeline.onMixPlaybackReloadRequested();
+                }
+            };
+
             // Set up mix playback callbacks
             m_timeline.onMixPlaybackRequested = [this](double startTime)
             {
@@ -1087,11 +1096,14 @@ namespace jucyaudio
                 }
             }
 
-            // Reload mix to update playback state (atomic swap handles thread safety)
+            // Only the envelope changed, so playback takes it without a reload where it can (#217).
             if (m_playbackController)
             {
                 auto& mixLoader = m_node->getMixProjectLoader();
-                m_playbackController->loadMix(&mixLoader);
+                if (!m_playbackController->updateMixGains(mixLoader))
+                {
+                    m_playbackController->loadMix(&mixLoader);
+                }
             }
             else
             {

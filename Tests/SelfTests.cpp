@@ -665,6 +665,27 @@ namespace jucyaudio
                 return engine.m_garbage.size();
             }
 
+            /// @brief The state the engine plays, to tell an update in place from a rebuild (#217). Message thread.
+            static const PlaybackState *currentState(const MixPlaybackEngine &engine)
+            {
+                return engine.m_currentPlaybackState.load().get();
+            }
+
+            /// @brief How many replaced gain tables the current state still holds (#217). Message thread.
+            static size_t retiredRowGains(const MixPlaybackEngine &engine)
+            {
+                const auto state = engine.m_currentPlaybackState.load();
+                return state ? state->retiredRowGains.size() : 0;
+            }
+
+            /// @brief A copy of row `row`'s entry in the current gain table, a default one if there is none (#217).
+            static PlaybackState::RowGain rowGain(const MixPlaybackEngine &engine, size_t row)
+            {
+                const auto state = engine.m_currentPlaybackState.load();
+                const auto gains = state ? state->rowGains.load() : nullptr;
+                return gains && row < gains->size() ? (*gains)[row] : PlaybackState::RowGain{};
+            }
+
             /// @brief How often a wait for the window gave up (#221).
             static int windowWaitsTimedOut(const MixPlaybackEngine &engine)
             {
@@ -728,6 +749,15 @@ namespace jucyaudio
             static std::function<void(const juce::String &)> &reportScanNotStarted(LibraryRootsComponent &roots)
             {
                 return roots.m_reportScanNotStarted;
+            }
+        };
+
+        /// @brief The engine a playback controller plays a mix through (#217).
+        struct PlaybackControllerTestAccess
+        {
+            static audio::MixPlaybackEngine &engine(PlaybackController &controller)
+            {
+                return *controller.m_mixPlaybackEngine;
             }
         };
 
@@ -16438,6 +16468,118 @@ namespace jucyaudio
                         }
                     }
 
+                    // A gain or envelope edit during playback is handed to the playing mix without rebuilding it,
+                    // so it is heard from the next block and leaves no gap (#217). A rebuild publishes another state
+                    // and, during playback, waits for its window first; the edit here keeps the state it played. Row 0
+                    // gets half its gain and row 1 an envelope holding it at a quarter; every sample after the edit
+                    // must be the ramp at that row's new gain, and none may be silent. An edit that changes more than
+                    // gains, a cue here, is refused and changes nothing.
+                    {
+                        RampPlayer edited{rampFolder, sequential};
+                        report.check(edited.loaded, "#217: the edited fixture loads into a playback engine");
+                        if (edited.loaded)
+                        {
+                            auto &engine = edited.engine;
+                            engine.setPaused(false);
+                            std::ignore = playUntil(edited, edited.segment / 2);
+                            const auto *played = Engine::currentState(engine);
+                            auto &rows = edited.loader.getMixTracks();
+
+                            rows[2].cueEnd = Duration_t{-100};
+                            const bool cueTaken = engine.updateRowGains(edited.loader);
+                            rows[2].cueEnd = Duration_t{0};
+
+                            std::vector<float> rowGain(rows.size(), 1.0f);
+                            rows[0].gainAdjustment = rowGain[0] = 0.5f;
+                            rows[1].envelopePoints = {{Duration_t{0}, VOLUME_NORMALIZATION / 4}};
+                            rowGain[1] = 0.25f;
+                            const bool gainsTaken = engine.updateRowGains(edited.loader);
+                            report.check(!cueTaken && gainsTaken && Engine::currentState(engine) == played,
+                                std::format("#217: a gain and envelope edit is taken by the playing mix, and a cue edit is not "
+                                            "(cue taken: {}, gains taken: {}, same state: {})",
+                                    cueTaken,
+                                    gainsTaken,
+                                    Engine::currentState(engine) == played));
+
+                            int blocks = 0;
+                            int silentBlocks = 0;
+                            int wrong = 0;
+                            std::string firstWrong;
+                            while (Engine::clock(engine) < edited.mixEnd)
+                            {
+                                pace();
+                                const juce::AudioSourceChannelInfo block{&edited.buffer, 0, kBlock};
+                                const auto before = Engine::clock(engine);
+                                engine.getNextAudioBlock(block);
+                                const auto after = Engine::clock(engine);
+                                const auto from = after == edited.mixEnd ? before : after - kBlock;
+                                bool silent = false;
+                                for (int i = 0; i < kBlock && from + i < edited.mixEnd; ++i)
+                                {
+                                    const auto clock = from + i;
+                                    float expected = 0.0f;
+                                    for (size_t k = 0; k < edited.starts.size(); ++k)
+                                    {
+                                        if (clock >= edited.starts[k] && clock < edited.starts[k] + edited.lengths[k])
+                                        {
+                                            expected +=
+                                                static_cast<float>(rampValue(static_cast<int>(k) + 1, clock - edited.starts[k] + edited.cue)) * rowGain[k];
+                                        }
+                                    }
+                                    const auto got = static_cast<int>(std::lround(edited.buffer.getSample(0, i) * 32768.0f));
+                                    if (got == 0)
+                                    {
+                                        silent = true;
+                                    }
+                                    else if (std::abs(got - static_cast<int>(std::lround(expected))) > 2)
+                                    {
+                                        ++wrong;
+                                        if (firstWrong.empty())
+                                        {
+                                            firstWrong = std::format(", clock {}: {} instead of {}", clock, got, std::lround(expected));
+                                        }
+                                    }
+                                }
+                                ++blocks;
+                                silentBlocks += silent ? 1 : 0;
+                            }
+                            report.check(wrong == 0 && silentBlocks == 0 && blocks > 200,
+                                std::format("#217: after the edit every sample plays at its row's new gain, with no gap ({} blocks, {} silent, {} wrong{})",
+                                    blocks,
+                                    silentBlocks,
+                                    wrong,
+                                    firstWrong));
+
+                            // No callback holds a table now, so each update frees the ones replaced before it.
+                            std::ignore = engine.updateRowGains(edited.loader);
+                            std::ignore = engine.updateRowGains(edited.loader);
+                            report.check(Engine::retiredRowGains(engine) == 1,
+                                std::format("#217: replaced gain tables are freed once no callback holds them ({} held)", Engine::retiredRowGains(engine)));
+                            engine.setPaused(true);
+                            engine.releaseResources();
+                        }
+                    }
+
+                    // A row whose file could not be opened when the mix was loaded has no source, and gets one only
+                    // from a rebuild. With the file back, an edit must not be taken as gains only: the update would
+                    // keep the row silent where a reload plays it (#217).
+                    {
+                        const auto present = rampDir / "ramp3.wav";
+                        const auto away = rampDir / "ramp3.wav.away";
+                        std::error_code movedAway;
+                        std::error_code movedBack;
+                        std::filesystem::rename(present, away, movedAway);
+                        RampPlayer missing{rampFolder, sequential};
+                        std::filesystem::rename(away, present, movedBack);
+                        missing.loader.getMixTracks()[0].gainAdjustment = 0.5f;
+                        const bool taken = missing.loaded && missing.engine.updateRowGains(missing.loader);
+                        report.check(!movedAway && !movedBack && missing.loaded && !taken,
+                            std::format("#217: a gain edit is not taken in place while a row's file could not be opened (loaded: {}, taken: {})",
+                                missing.loaded,
+                                taken));
+                        missing.engine.releaseResources();
+                    }
+
                     // Starting playback asks the warm-up threads to stop and does not wait for them (#151, change 3).
                     // Only MP3 readers are warmed, so these rows are MP3s, long enough (25 s) that warming reads
                     // them. The warm-up thread of row 0, the one that plays first, is held once it has claimed its
@@ -18416,6 +18558,49 @@ namespace jucyaudio
                                     controller.isPlaying(),
                                     resumeFrom,
                                     positionResumed));
+
+                            // #217: the timeline's gain commit and the editor's envelope edit reach the playing mix
+                            // without a rebuild. The real handlers: the one a gain slider's release calls, and the
+                            // editor's onEnvelopeChanged. The fixture files are silent, so what is checked is the
+                            // engine's state, which a reload replaces, and the gain table it plays from.
+                            using EngineAccess = audio::MixPlaybackEngineTestAccess;
+                            auto &engine = ui::PlaybackControllerTestAccess::engine(controller);
+                            const auto *stateBefore = EngineAccess::currentState(engine);
+                            ui::MixTrackComponent *firstRow = nullptr;
+                            for (int i = 0; firstRow == nullptr && i < timeline.getNumChildComponents(); ++i)
+                            {
+                                auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                                if (component != nullptr && component->getOrderInMix() == 0)
+                                {
+                                    firstRow = component;
+                                }
+                            }
+                            if (firstRow != nullptr && firstRow->onGainAdjustmentChanged)
+                            {
+                                firstRow->onGainAdjustmentChanged(0, 0.5f);
+                            }
+                            const auto afterGain = EngineAccess::rowGain(engine, 0);
+                            const bool gainInPlace = EngineAccess::currentState(engine) == stateBefore;
+                            const std::vector<EnvelopePoint> quarter{{Duration_t{0}, VOLUME_NORMALIZATION / 4}};
+                            if (timeline.onEnvelopeChanged)
+                            {
+                                timeline.onEnvelopeChanged(0, quarter);
+                            }
+                            runAudioBlock();
+                            const auto afterEnvelope = EngineAccess::rowGain(engine, 0);
+                            const bool envelopeInPlace = EngineAccess::currentState(engine) == stateBefore;
+                            report.check(firstRow != nullptr && gainInPlace && afterGain.gainAdjustment == 0.5f,
+                                std::format(
+                                    "#217: a gain commit during playback reaches the playing mix without a reload (row found: {}, same state: {}, gain {})",
+                                    firstRow != nullptr,
+                                    gainInPlace,
+                                    afterGain.gainAdjustment));
+                            report.check(
+                                envelopeInPlace && afterEnvelope.envelopePoints == quarter && afterEnvelope.gainAdjustment == 0.5f && controller.isPlaying(),
+                                std::format("#217: and so does an envelope edit (same state: {}, {} points, playing: {})",
+                                    envelopeInPlace,
+                                    afterEnvelope.envelopePoints.size(),
+                                    controller.isPlaying()));
                         }
                         controller.stop();
                         controller.releaseResources();
