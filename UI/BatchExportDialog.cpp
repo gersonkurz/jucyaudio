@@ -99,8 +99,16 @@ namespace jucyaudio
                 return;
 
             const auto& entry = m_scheduled[static_cast<size_t>(selectedRow)];
-            database::theTrackLibrary.getMixManager().clearPendingExportSettings(entry.mixInfo.mixId);
-            spdlog::info("Unscheduled mix '{}' from export", entry.mixInfo.name);
+            if (database::theTrackLibrary.getMixManager().clearPendingExportSettings(entry.mixInfo.mixId))
+            {
+                spdlog::info("Unscheduled mix '{}' from export", entry.mixInfo.name);
+            }
+            else
+            {
+                // Only that the clear failed: another instance may have removed it meanwhile, and the list refreshed
+                // below shows what the database holds now.
+                spdlog::error("Could not unschedule mix '{}' from export: the database did not take the change", entry.mixInfo.name);
+            }
             refreshList();
         }
 

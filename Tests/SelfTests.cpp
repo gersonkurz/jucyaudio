@@ -74,6 +74,7 @@
 #include <UI/EnhancedPlayerComponent.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/LibraryRootsComponent.h>
+#include <UI/BatchExportDialog.h>
 #include <UI/BatchExportProgressDialog.h>
 #include <UI/MainComponent.h>
 #include <UI/MarkerEditDialog.h>
@@ -19407,8 +19408,12 @@ namespace jucyaudio
                 };
                 const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
                 std::vector<MixId> mixIds;
-                for (const auto *name :
-                    {"SelfTest Batch Playlist", "SelfTest Batch Folderless", "SelfTest Batch Folder", "SelfTest Batch Unsaved", "SelfTest Batch Unscheduled"})
+                for (const auto *name : {"SelfTest Batch Playlist",
+                         "SelfTest Batch Folderless",
+                         "SelfTest Batch Folder",
+                         "SelfTest Batch Unsaved",
+                         "SelfTest Batch Unscheduled",
+                         "SelfTest Batch Removed"})
                 {
                     MixInfo mix{};
                     mix.name = name;
@@ -19424,8 +19429,8 @@ namespace jucyaudio
                     }
                 }
                 SqliteDatabase direct;
-                const bool ready = mixIds.size() == 5 && !batchEc && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
-                report.check(ready, "#224: five mixes, a folder and a second connection for batch exports were set up");
+                const bool ready = mixIds.size() == 6 && !batchEc && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                report.check(ready, "#224: six mixes, a folder and a second connection for batch exports were set up");
                 if (ready)
                 {
                     const bool playlistScheduled = schedule(mixIds[0], "batch-playlist.m3u", "SelfTest Batch Folder");
@@ -19505,6 +19510,77 @@ namespace jucyaudio
                             unscheduleDisarmed,
                             unscheduled.describe(),
                             unscheduled.resultText));
+
+                    // Removed from the queue by hand, through the scheduled-exports dialog, while the database refuses
+                    // the clear: the log says the clear failed, not that the mix was unscheduled (#228).
+                    const bool removeScheduled = schedule(mixIds[5], "batch-removed.wav", "SelfTest Batch Folder");
+                    const bool removeArmed = direct.execute(std::format("CREATE TRIGGER selftest_refuse_remove BEFORE UPDATE OF pending_export_settings ON "
+                                                                        "Mixes WHEN OLD.mix_id = {} AND NEW.pending_export_settings IS NULL BEGIN "
+                                                                        "SELECT RAISE(ABORT, 'selftest refuses the removal'); END;",
+                        mixIds[5]));
+                    int removeRow = -1;
+                    const auto queue = theTrackLibrary.getMixManager().getMixesScheduledForExport();
+                    for (size_t i = 0; i < queue.size(); ++i)
+                    {
+                        if (queue[i].mixInfo.mixId == mixIds[5])
+                        {
+                            removeRow = static_cast<int>(i);
+                        }
+                    }
+                    bool rowSelected = false;
+                    bool removeClicked = false;
+                    const auto previousLogger = spdlog::default_logger();
+                    auto ring = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(512);
+                    auto captureSinks = previousLogger->sinks();
+                    captureSinks.push_back(ring);
+                    auto capture = std::make_shared<spdlog::logger>("selftest-capture", captureSinks.begin(), captureSinks.end());
+                    capture->set_level(std::min(previousLogger->level(), spdlog::level::info));
+                    spdlog::set_default_logger(capture);
+                    {
+                        ui::BatchExportDialog removeDialog{nullptr};
+                        for (auto *child : removeDialog.getChildren())
+                        {
+                            if (auto *list = dynamic_cast<juce::ListBox *>(child); list != nullptr && removeRow >= 0)
+                            {
+                                list->selectRow(removeRow);
+                                rowSelected = list->getSelectedRow() == removeRow;
+                            }
+                        }
+                        for (auto *child : removeDialog.getChildren())
+                        {
+                            if (auto *button = dynamic_cast<juce::TextButton *>(child); button != nullptr && button->getButtonText() == "Remove" && rowSelected)
+                            {
+                                removeDialog.buttonClicked(button);
+                                removeClicked = true;
+                            }
+                        }
+                    }
+                    spdlog::set_default_logger(previousLogger);
+                    spdlog::drop("selftest-capture");
+                    const bool removeDisarmed = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_remove;");
+                    const auto removeLines = ring->last_formatted();
+                    const auto logged = [&removeLines](std::string_view text)
+                    {
+                        return std::ranges::any_of(removeLines,
+                            [text](const std::string &line)
+                            {
+                                return line.find(text) != std::string::npos && line.find("SelfTest Batch Removed") != std::string::npos;
+                            });
+                    };
+                    const bool saidStays = logged("Could not unschedule");
+                    const bool saidUnscheduled = logged("Unscheduled mix");
+                    const bool stillQueued = theTrackLibrary.getMixManager().getPendingExportSettings(mixIds[5]).has_value();
+                    report.check(
+                        removeScheduled && removeArmed && removeDisarmed && rowSelected && removeClicked && stillQueued && saidStays && !saidUnscheduled,
+                        std::format("#228: a Remove the database refuses logs that the clear failed, not that the mix was unscheduled (armed: {}, "
+                                    "row {} selected: {}, clicked: {}, still queued: {}; logged 'could not': {}, 'unscheduled': {})",
+                            removeArmed,
+                            removeRow,
+                            rowSelected,
+                            removeClicked,
+                            stillQueued,
+                            saidStays,
+                            saidUnscheduled));
                 }
                 for (const auto mixId : mixIds)
                 {
