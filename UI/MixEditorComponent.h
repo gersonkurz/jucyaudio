@@ -157,7 +157,8 @@ namespace jucyaudio
             void updateEnvelopeInData(int orderInMix, const std::vector<database::EnvelopePoint>& points);
             void updateGainAdjustmentInData(int orderInMix, float newGain, bool saveToDatabase);
             void updateCuePointsInData(int orderInMix, jucyaudio::Duration_t cueStart, jucyaudio::Duration_t cueEnd);
-            void saveMixChanges();
+            // Writes the loader's mix and rows to the database. False, and logged, when nothing was written.
+            bool saveMixChanges();
             void handleMixPlayback(double startTime, bool alwaysPlay = false);
             // Called by TimerMultiplexer for smooth playhead updates
             void loadMixMarkers();

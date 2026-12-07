@@ -435,6 +435,12 @@ namespace jucyaudio
                 return component.m_gainSlider;
             }
 
+            /// The envelope the view holds and draws, which an envelope drag edits before it reports (#231).
+            static std::vector<EnvelopePoint> &envelope(MixTrackComponent &component)
+            {
+                return component.m_mixTrack.envelopePoints;
+            }
+
             /// The marker a mouse-down took for dragging, by name ("none" if it took none), and a marker's x.
             static std::string draggedMarker(const MixTrackComponent &component)
             {
@@ -18689,6 +18695,35 @@ namespace jucyaudio
                                     envelopeInPlace,
                                     afterEnvelope.envelopePoints.size(),
                                     controller.isPlaying()));
+
+                            // #231: an envelope edit the database refuses is undone - in the loader, in the playing
+                            // mix and in the track's view - rather than kept in memory and lost when the mix is opened
+                            // again. As a drag does it: the view edits its own envelope, then reports it.
+                            const bool refusing =
+                                direct.execute(std::format("CREATE TRIGGER selftest_refuse_envelope BEFORE DELETE ON MixTracks "
+                                                           "WHEN OLD.mix_id = {} BEGIN SELECT RAISE(ABORT, 'selftest refuses the save'); END;",
+                                    playMixId));
+                            const std::vector<EnvelopePoint> refused{{Duration_t{0}, VOLUME_NORMALIZATION / 2}};
+                            if (firstRow != nullptr && firstRow->onEnvelopeChanged)
+                            {
+                                ui::MixTrackComponentTestAccess::envelope(*firstRow) = refused;
+                                firstRow->onEnvelopeChanged(0, refused);
+                            }
+                            runAudioBlock();
+                            std::ignore = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_envelope;");
+                            const auto storedRows = theTrackLibrary.getMixManager().getMixTracks(playMixId);
+                            const bool loaderKept = node->getMixProjectLoader().getMixTracks().front().envelopePoints == quarter;
+                            const bool playingKept = EngineAccess::rowGain(engine, 0).envelopePoints == quarter;
+                            const bool viewKept = firstRow != nullptr && ui::MixTrackComponentTestAccess::envelope(*firstRow) == quarter;
+                            const bool storedKept = !storedRows.empty() && storedRows.front().envelopePoints == quarter;
+                            report.check(refusing && loaderKept && playingKept && viewKept && storedKept,
+                                std::format("#231: an envelope edit the database refuses is undone (refusing: {}, loader: {}, playing mix: {}, view: {}, "
+                                            "stored: {})",
+                                    refusing,
+                                    loaderKept,
+                                    playingKept,
+                                    viewKept,
+                                    storedKept));
                         }
                         controller.stop();
                         controller.releaseResources();

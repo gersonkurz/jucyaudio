@@ -1087,11 +1087,19 @@ namespace jucyaudio
             {
                 if (track.orderInMix == orderInMix)
                 {
-                    track.envelopePoints = points;
+                    auto previous = std::exchange(track.envelopePoints, points);
                     spdlog::info("Updated envelope points for track {} at position {}", track.trackId, orderInMix);
 
-                    // Save changes
-                    saveMixChanges();
+                    // An envelope the database did not take is undone where it was made, in the loader and in the
+                    // track's view, so neither playback nor the screen has one that is gone when the mix is opened
+                    // again (#231).
+                    if (!saveMixChanges())
+                    {
+                        spdlog::error("The envelope of track {} at position {} could not be saved; it is back as it was", track.trackId, orderInMix);
+                        track.envelopePoints = std::move(previous);
+                        m_timeline.repositionTrack(track.trackId);
+                        return;
+                    }
                     break;
                 }
             }
@@ -1173,12 +1181,12 @@ namespace jucyaudio
             }
         }
 
-        void MixEditorComponent::saveMixChanges()
+        bool MixEditorComponent::saveMixChanges()
         {
             if (!m_node)
             {
                 spdlog::error("MixEditorComponent::saveMixChanges - No mix node loaded");
-                return;
+                return false;
             }
             spdlog::info("[SAVE-DB] saveMixChanges called");
 
@@ -1189,7 +1197,7 @@ namespace jucyaudio
             if (!m_node->isCacheLoaded())
             {
                 spdlog::error("[SAVE-DB] Refusing to save mix {}: its tracks were never loaded.", m_node->getMixInfo().mixId);
-                return;
+                return false;
             }
 
             // Get the current mix info and tracks
@@ -1215,11 +1223,10 @@ namespace jucyaudio
             if (database::theTrackLibrary.getMixManager().createOrUpdateMix(mixInfo, mixTracks))
             {
                 spdlog::info("[SAVE-DB] Successfully saved mix changes to database");
+                return true;
             }
-            else
-            {
-                spdlog::error("[SAVE-DB] FAILED to save mix changes to database");
-            }
+            spdlog::error("[SAVE-DB] FAILED to save mix changes to database");
+            return false;
         }
         
         void MixEditorComponent::handleMixPlayback(double startTime, bool alwaysPlay)
