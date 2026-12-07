@@ -16214,20 +16214,16 @@ namespace jucyaudio
 
                         // Played on, paused, and moved back within the same source. Its buffer holds what follows the
                         // position it had read to, not the target: the keeper places it at the target and fills it
-                        // there before playback starts.
+                        // there before playback starts - or, if the resume's wait gives up first (#226), after the fill.
                         std::ignore = playUntil(player, Engine::clock(engine) + 10 * kBlock);
-                        engine.setPaused(true);
-                        engine.setPosition(Duration_t{kSegmentMs + 150});
-                        engine.setPaused(false);
-                        Tally movedBack;
-                        for (int i = 0; i < 5; ++i)
-                        {
-                            renderAndCompare(player, movedBack);
-                        }
-                        report.check(movedBack.clean(),
+                        const auto [movedBackOk, movedBackWaitedOut, movedBackSilent, movedBackText] =
+                            resumeAfterPausedSeek(Duration_t{kSegmentMs + 150}, false);
+                        report.check(movedBackOk,
                             std::format("#151: starting playback after a seek back within the same source while paused plays from the target at "
-                                        "once ({})",
-                                movedBack.describe()));
+                                        "once, or after the fill if the window wait gave up (gave up: {}, {} silent blocks first, {})",
+                                movedBackWaitedOut,
+                                movedBackSilent,
+                                movedBackText));
 
                         // A state rebuilt during playback is filled before it is published, and the one it replaced
                         // is freed, with its buffers, once nothing holds it: at once, or by the keeper's next turn if
