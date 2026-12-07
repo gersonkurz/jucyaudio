@@ -259,11 +259,19 @@ namespace jucyaudio
 
                         // Read once: a cancel that arrives after this is seen at the next mix.
                         const bool cancelled = shouldCancel->load();
-                        if (exportResult.success)
+                        // The exporter records an audio export as exported and leaves a playlist export editable;
+                        // the batch writes no state of its own (#224). An export whose state this attempt could
+                        // not save is not done: it stays scheduled, and counts as failed (#225).
+                        const bool recorded = exportResult.success && exportResult.stateSaved;
+                        if (exportResult.success && !recorded)
+                        {
+                            ++failCount;
+                            spdlog::error("Batch export: mix '{}' was written, but its exported state could not be saved; it stays scheduled", mixInfo.name);
+                        }
+                        if (recorded)
                         {
                             if (!cancelled)
                             {
-                                database::theTrackLibrary.getMixManager().setMixExported(mixInfo.mixId, settings.exportFolder);
                                 database::theTrackLibrary.getMixManager().clearPendingExportSettings(mixInfo.mixId);
                                 ++successCount;
                                 spdlog::info("Batch export: successfully exported mix '{}'", mixInfo.name);
@@ -278,8 +286,8 @@ namespace jucyaudio
                                 }
                             }
 
-                            // Recorded above, or by the exporter itself before it returned, which a cancel that
-                            // arrived meanwhile does not undo: the tree and an open editor hear of it either way (#223).
+                            // Recorded by the exporter before it returned, which a cancel that arrived meanwhile does
+                            // not undo: the tree and an open editor hear of it either way (#223).
                             if (onMixExported && database::theTrackLibrary.getMixManager().isExported(mixInfo.mixId))
                             {
                                 onMixExported();

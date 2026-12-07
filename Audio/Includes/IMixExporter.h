@@ -47,6 +47,14 @@ namespace jucyaudio
              */
             std::string recoveryWarning;
 
+            /**
+             * @brief Set when this export saved what it means for the mix: an audio file recorded as exported,
+             * or a playlist, which records nothing. False when that write failed: the file exists, the mix
+             * does not say so, and a batch keeps it scheduled (#225). An earlier export does not count -
+             * whether the mix reads as exported says nothing about this attempt.
+             */
+            bool stateSaved{false};
+
             // Convenience constructors
             static ExportResult Success(int warnings = 0)
             {

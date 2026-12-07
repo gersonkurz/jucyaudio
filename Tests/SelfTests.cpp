@@ -19174,11 +19174,15 @@ namespace jucyaudio
                 {
                     mutable std::atomic<int> calls{0};
                     mutable std::atomic<bool> secondRunning{false};
-                    audio::ExportResult exportMixToFile(MixId, const audio::ActiveExportSettings &, audio::MixExporterProgressCallback progress) const override
+                    audio::ExportResult exportMixToFile(
+                        MixId mixId, const audio::ActiveExportSettings &settings, audio::MixExporterProgressCallback progress) const override
                     {
                         if (calls.fetch_add(1) == 0)
                         {
-                            return audio::ExportResult::Success();
+                            // As MixExporter does for an audio file: the exporter records the mix, not the batch (#224).
+                            auto result = audio::ExportResult::Success();
+                            result.stateSaved = theTrackLibrary.getMixManager().setMixExported(mixId, settings.exportFolder);
+                            return result;
                         }
                         secondRunning.store(true);
                         while (progress && progress(0.5f, "held"))
@@ -19268,7 +19272,9 @@ namespace jucyaudio
                             {
                                 std::this_thread::sleep_for(std::chrono::milliseconds{1});
                             }
-                            return audio::ExportResult::Success();
+                            auto result = audio::ExportResult::Success();
+                            result.stateSaved = recorded.load();
+                            return result;
                         }
                     };
                     RecordingExporter recordingExporter;
@@ -19301,6 +19307,172 @@ namespace jucyaudio
                 {
                     theTrackLibrary.getMixManager().removeMix(mixId);
                 }
+            }
+
+            // --- 14g. A batch export writes no state of its own; the exporter does, and says whether it could (#224, #225) ---
+            //
+            // The batch used to mark every mix it exported, so a scheduled playlist (.m3u) export, which MixExporter
+            // leaves editable on purpose, made the mix read-only (#224). And it cleared the scheduled entry and counted
+            // success even when the exported state was not saved (#225). The real exporter throughout, each entry read
+            // back from the queue as a batch gets it: a playlist; an audio file in an entry saved without a folder, as
+            // older settings were; one with a folder; and one whose state write the database refuses, for a mix an
+            // earlier export already marked.
+            {
+                struct Outcome
+                {
+                    bool queued{false};
+                    bool completed{false};
+                    bool succeeded{false};
+                    bool fileWritten{false};
+                    std::optional<std::string> exportFolder;
+                    bool stillScheduled{false};
+                    std::string status;
+                    std::string describe() const
+                    {
+                        return std::format("queued: {}, completed: {}, succeeded: {}, file written: {}, export folder {}, still scheduled: {}, status '{}'",
+                            queued,
+                            completed,
+                            succeeded,
+                            fileWritten,
+                            exportFolder.has_value() ? std::format("'{}'", *exportFolder) : std::string{"NULL"},
+                            stillScheduled,
+                            status);
+                    }
+                };
+                const auto batchRoot = selfTestRoot / "timeline-batch";
+                std::error_code batchEc;
+                std::filesystem::remove_all(batchRoot, batchEc);
+                std::filesystem::create_directories(batchRoot, batchEc);
+                const audio::MixExporter realExporter{};
+                // Runs whatever the queue holds for the mix through a real BatchExportProgressDialog.
+                const auto runQueued = [&realExporter](MixId mixId)
+                {
+                    Outcome outcome;
+                    std::vector<IMixManager::ScheduledExport> batch;
+                    for (auto &entry : theTrackLibrary.getMixManager().getMixesScheduledForExport())
+                    {
+                        if (entry.mixInfo.mixId == mixId)
+                        {
+                            batch.push_back(std::move(entry));
+                        }
+                    }
+                    outcome.queued = batch.size() == 1;
+                    if (!outcome.queued)
+                    {
+                        return outcome;
+                    }
+                    const auto outputPath = batch.front().settings.outputPath;
+                    std::atomic<int> completed{0};
+                    std::atomic<bool> succeeded{false};
+                    {
+                        auto dialog = std::make_unique<ui::BatchExportProgressDialog>(
+                            batch,
+                            realExporter,
+                            [&completed, &succeeded](bool success)
+                            {
+                                succeeded.store(success);
+                                ++completed;
+                            },
+                            nullptr);
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+                        while (completed.load() == 0 && std::chrono::steady_clock::now() < deadline)
+                        {
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(10);
+                        }
+                    }
+                    const auto after = theTrackLibrary.getMixManager().getMix(mixId);
+                    outcome.completed = completed.load() == 1;
+                    outcome.succeeded = succeeded.load();
+                    outcome.fileWritten = std::filesystem::exists(outputPath);
+                    outcome.exportFolder = after.exportFolder;
+                    outcome.stillScheduled = theTrackLibrary.getMixManager().getPendingExportSettings(mixId).has_value();
+                    outcome.status = after.status;
+                    return outcome;
+                };
+                const auto schedule = [&batchRoot](MixId mixId, const char *fileName, const char *exportFolder)
+                {
+                    audio::ActiveExportSettings settings{};
+                    settings.outputPath = batchRoot / fileName;
+                    settings.exportFolder = exportFolder;
+                    return theTrackLibrary.getMixManager().setPendingExportSettings(mixId, settings);
+                };
+                const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                std::vector<MixId> mixIds;
+                for (const auto *name : {"SelfTest Batch Playlist", "SelfTest Batch Folderless", "SelfTest Batch Folder", "SelfTest Batch Unsaved"})
+                {
+                    MixInfo mix{};
+                    mix.name = name;
+                    if (!tracks.empty())
+                    {
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(mix, rows))
+                        {
+                            mixIds.push_back(mix.mixId);
+                        }
+                    }
+                }
+                SqliteDatabase direct;
+                const bool ready = mixIds.size() == 4 && !batchEc && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                report.check(ready, "#224: four mixes, a folder and a second connection for batch exports were set up");
+                if (ready)
+                {
+                    const bool playlistScheduled = schedule(mixIds[0], "batch-playlist.m3u", "SelfTest Batch Folder");
+                    const auto playlist = runQueued(mixIds[0]);
+                    report.check(playlistScheduled && playlist.queued && playlist.completed && playlist.succeeded && playlist.fileWritten &&
+                                     !playlist.exportFolder.has_value() && playlist.status == "New" && !playlist.stillScheduled,
+                        std::format("#224: a scheduled playlist export writes the playlist, leaves the mix editable, unschedules it and succeeds ({})",
+                            playlist.describe()));
+
+                    // Settings stored without an exportFolder key, as older entries were, which the reader takes as
+                    // empty. Such an entry completes as a single export with the same settings does: the exporter sets
+                    // the status and leaves the folder NULL, so the mix stays editable.
+                    bool legacyScheduled = false;
+                    {
+                        SqliteStatement legacy{direct, "UPDATE Mixes SET pending_export_settings = json_object('outputPath', ?) WHERE mix_id = ?;"};
+                        legacy.addParam(pathToString(batchRoot / "batch-folderless.wav"));
+                        legacy.addParam(mixIds[1]);
+                        legacyScheduled = legacy.execute();
+                    }
+                    const auto folderless = runQueued(mixIds[1]);
+                    report.check(legacyScheduled && folderless.queued && folderless.completed && folderless.succeeded && folderless.fileWritten &&
+                                     !folderless.exportFolder.has_value() && folderless.status == "Exported" && !folderless.stillScheduled,
+                        std::format("#225: a queued audio export saved without a folder is marked Exported, stays editable, is unscheduled, and "
+                                    "succeeds ({})",
+                            folderless.describe()));
+
+                    const bool folderScheduled = schedule(mixIds[2], "batch-folder.wav", "SelfTest Batch Folder");
+                    const auto withFolder = runQueued(mixIds[2]);
+                    report.check(folderScheduled && withFolder.queued && withFolder.completed && withFolder.succeeded && withFolder.fileWritten &&
+                                     withFolder.exportFolder == std::optional<std::string>{"SelfTest Batch Folder"} && !withFolder.stillScheduled,
+                        std::format(
+                            "#225: a queued audio export with a folder is recorded by the exporter, unscheduled, and succeeds ({})", withFolder.describe()));
+
+                    // Marked by an earlier export, so the mix reads as exported whatever this attempt does; then the
+                    // database refuses this attempt's write of the exported state.
+                    const bool markedBefore = theTrackLibrary.getMixManager().setMixExported(mixIds[3], "SelfTest Batch Earlier");
+                    const bool unsavedScheduled = schedule(mixIds[3], "batch-unsaved.wav", "SelfTest Batch Folder");
+                    const bool armed = direct.execute(std::format("CREATE TRIGGER selftest_refuse_export_state BEFORE UPDATE OF export_folder ON Mixes "
+                                                                  "WHEN OLD.mix_id = {} BEGIN SELECT RAISE(ABORT, 'selftest refuses the export state'); END;",
+                        mixIds[3]));
+                    const auto unsaved = runQueued(mixIds[3]);
+                    const bool disarmed = direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_export_state;");
+                    report.check(markedBefore && unsavedScheduled && armed && disarmed && unsaved.queued && unsaved.completed && !unsaved.succeeded &&
+                                     unsaved.fileWritten && unsaved.exportFolder == std::optional<std::string>{"SelfTest Batch Earlier"} &&
+                                     unsaved.stillScheduled,
+                        std::format("#225: an export whose state write the database refuses stays scheduled and counts as failed, even for a mix an "
+                                    "earlier export marked (marked before: {}, trigger armed: {}, dropped: {}, {})",
+                            markedBefore,
+                            armed,
+                            disarmed,
+                            unsaved.describe()));
+                }
+                for (const auto mixId : mixIds)
+                {
+                    theTrackLibrary.getMixManager().removeMix(mixId);
+                }
+                std::filesystem::remove_all(batchRoot, batchEc);
             }
 
             // --- 15. The process start is measurable, for the startup log lines (#73) ---

@@ -40,8 +40,14 @@ namespace jucyaudio
             if (targetExtension == ".m3u")
             {
                 ExportMixToM3U m3uExporter{};
-                bool success = m3uExporter.exportMix(mixId, settings.outputPath, progressCallback);
-                return success ? ExportResult::Success() : ExportResult::Failure("M3U export failed");
+                if (!m3uExporter.exportMix(mixId, settings.outputPath, progressCallback))
+                {
+                    return ExportResult::Failure("M3U export failed");
+                }
+                // Nothing to record for a playlist, so nothing that could fail to be recorded.
+                auto result = ExportResult::Success();
+                result.stateSaved = true;
+                return result;
             }
 
             // Handle audio format exports
@@ -114,15 +120,29 @@ namespace jucyaudio
             if (result.success && !settings.exportFolder.empty())
             {
                 const auto& mixManager = database::theTrackLibrary.getMixManager();
-                mixManager.setMixExported(mixId, settings.exportFolder);
-                spdlog::info("Marked mix {} as Exported to folder '{}'", mixId, settings.exportFolder);
+                result.stateSaved = mixManager.setMixExported(mixId, settings.exportFolder);
+                if (result.stateSaved)
+                {
+                    spdlog::info("Marked mix {} as Exported to folder '{}'", mixId, settings.exportFolder);
+                }
+                else
+                {
+                    spdlog::error("The mix {} was exported, but could not be marked as Exported to folder '{}'", mixId, settings.exportFolder);
+                }
             }
             else if (result.success)
             {
                 // Legacy: If no folder specified, just mark as exported
                 const auto& mixManager = database::theTrackLibrary.getMixManager();
-                mixManager.setMixStatus(mixId, "Exported");
-                spdlog::info("Marked mix {} as Exported (no folder)", mixId);
+                result.stateSaved = mixManager.setMixStatus(mixId, "Exported");
+                if (result.stateSaved)
+                {
+                    spdlog::info("Marked mix {} as Exported (no folder)", mixId);
+                }
+                else
+                {
+                    spdlog::error("The mix {} was exported, but could not be marked as Exported (no folder)", mixId);
+                }
             }
 
             return result;
