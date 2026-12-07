@@ -248,6 +248,17 @@ namespace jucyaudio
                 {
                     spdlog::info("Also removed track {} from working set {}", trackIdToRemove, mixInfo.source_ws_id);
                 }
+                else
+                {
+                    // The mix is already saved without the track, so the removal goes on; only the second half of
+                    // "Remove from Both" failed, and the user is told so (#237).
+                    spdlog::error(
+                        "Removed track {} from mix {}, but could not remove it from working set {}", trackIdToRemove, currentMixId, mixInfo.source_ws_id);
+                    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                        "Working Set Update Failed",
+                        "The track was removed from the mix, but removing it from the working set the mix was made from "
+                        "failed. It may still be in that working set.");
+                }
             }
 
             // 6. Reload the updated mix data from the database so recalculated

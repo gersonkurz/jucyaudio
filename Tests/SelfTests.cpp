@@ -18760,6 +18760,36 @@ namespace jucyaudio
                         std::format(
                             "#236: \"Remove from Both\" removes it from the working set too ({}, still in the set {})", both.describe(), inSet(both.trackId)));
 
+                    // #237: the working set refuses the deletion. The mix is saved first, so the track leaves the mix,
+                    // stays in the set, and the user is told; the preset choice shows no Remove Track dialog.
+                    mixSettings.removeTrackOption.set(config::EnumConfigValue<config::RemoveTrackOption>{config::RemoveTrackOption::RemoveFromBoth});
+                    const bool armed = direct.execute(std::format("CREATE TRIGGER selftest_refuse_ws_removal BEFORE DELETE ON WorkingSetTracks "
+                                                                  "WHEN OLD.ws_id = {} BEGIN SELECT RAISE(ABORT, 'selftest refuses the removal'); END;",
+                        sourceSet.id));
+                    const auto rowsBefore = node->getMixProjectLoader().getMixTracks().size();
+                    ModalBoxAnswerer warning{"Working Set Update Failed",
+                        [](juce::AlertWindow &alert)
+                        {
+                            alert.exitModalState(0);
+                            return true;
+                        }};
+                    const auto refused = removeFirstWith("");
+                    for (int i = 0; i < 100 && !warning.acted; ++i)
+                    {
+                        juce::MessageManager::getInstance()->runDispatchLoopUntil(20);
+                    }
+                    const auto rowsAfter = node->getMixProjectLoader().getMixTracks().size();
+                    report.check(armed && refused.found && !refused.seen && refused.removed && rowsAfter + 1 == rowsBefore && inSet(refused.trackId) &&
+                                     warning.acted && !warning.closedByFallback,
+                        std::format("#237: when the working set refuses, the track still leaves the mix, stays in the set, and a warning says so "
+                                    "({}; mix rows {} -> {}; still in the set {}; warning shown {})",
+                            refused.describe(),
+                            rowsBefore,
+                            rowsAfter,
+                            inSet(refused.trackId),
+                            warning.acted));
+                    direct.execute("DROP TRIGGER IF EXISTS selftest_refuse_ws_removal;");
+
                     mixSettings.removeFromWorkingSetOnDelete.set(removeFromSetBefore);
                     mixSettings.removeTrackOption.set(optionBefore);
                 }
