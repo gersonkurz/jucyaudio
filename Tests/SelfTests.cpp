@@ -18602,6 +18602,150 @@ namespace jucyaudio
                 }
             }
 
+            // --- #236: the Remove Track dialog does what its buttons say ---
+            //
+            // A mix made from a working set, with removal set to ask. While deleteSelectedTrack waits in the real
+            // dialog's modal loop, a timer clicks one of its buttons; afterwards the working set still holds the
+            // removed track, or not. A second timer closes a box nobody clicked as Cancel, so a failure is reported
+            // rather than hanging the run.
+            {
+                std::vector<TrackInfo> setTracks;
+                for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
+                {
+                    setTracks.push_back(entry.second);
+                }
+                WorkingSetInfo sourceSet{};
+                MixId askMixId{0};
+                if (setTracks.size() >= 3 && theTrackLibrary.getWorkingSetManager().createWorkingSetFromTrackInfos(setTracks, "SelfTest #236 set", sourceSet) &&
+                    sourceSet.id > 0)
+                {
+                    std::vector<MixTrack> rows;
+                    for (const auto &info : setTracks)
+                    {
+                        MixTrack row{};
+                        row.trackId = info.trackId;
+                        row.orderInMix = static_cast<int>(rows.size());
+                        row.cueEnd = Duration_t{kFixtureDurationMs};
+                        rows.push_back(row);
+                    }
+                    MixInfo askMix{};
+                    askMix.name = "SelfTest #236 mix";
+                    askMix.source_ws_id = sourceSet.id;
+                    if (theTrackLibrary.getMixManager().createOrUpdateMix(askMix, rows))
+                    {
+                        askMixId = askMix.mixId;
+                    }
+                }
+                SqliteDatabase direct;
+                const bool ready = askMixId > 0 && direct.open(pathToString(theTrackLibrary.getDatabaseFilePath()));
+                report.check(ready, "#236: a mix made from a working set was set up");
+                if (ready)
+                {
+                    auto &mixSettings = config::theSettings.mixEditingSettings;
+                    const auto removeFromSetBefore = mixSettings.removeFromWorkingSetOnDelete.get();
+                    const auto optionBefore = mixSettings.removeTrackOption.get();
+                    mixSettings.removeFromWorkingSetOnDelete.set(true);
+                    mixSettings.removeTrackOption.set(config::EnumConfigValue<config::RemoveTrackOption>{config::RemoveTrackOption::AskUser});
+
+                    const auto inSet = [&direct, setId = sourceSet.id](TrackId trackId)
+                    {
+                        SqliteStatement stmt{direct, "SELECT COUNT(*) FROM WorkingSetTracks WHERE ws_id = ? AND track_id = ?;"};
+                        stmt.addParam(setId);
+                        stmt.addParam(trackId);
+                        return stmt.getNextResult() && stmt.getInt64(0) > 0;
+                    };
+
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(askMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    ui::PlaybackController controller;
+                    ui::MixEditorComponent editor;
+                    editor.setSize(1200, 600);
+                    editor.setPlaybackController(&controller);
+                    editor.loadMix(node);
+                    auto &timeline = ui::MixEditorTestAccess::timeline(editor);
+
+                    struct Removal
+                    {
+                        bool removed{false};
+                        bool clicked{false};
+                        TrackId trackId{0};
+                    };
+                    // Removes the first track of the mix, answering the dialog with the named button.
+                    const auto removeFirstWith = [&](const juce::String &button)
+                    {
+                        Removal result;
+                        ui::MixTrackComponent *first = nullptr;
+                        for (int i = 0; first == nullptr && i < timeline.getNumChildComponents(); ++i)
+                        {
+                            auto *component = dynamic_cast<ui::MixTrackComponent *>(timeline.getChildComponent(i));
+                            if (component != nullptr && component->getOrderInMix() == 0)
+                            {
+                                first = component;
+                            }
+                        }
+                        if (first == nullptr)
+                        {
+                            return result;
+                        }
+                        result.trackId = first->getTrackId();
+
+                        struct DialogState
+                        {
+                            bool clicked{false};
+                            bool done{false};
+                        };
+                        const auto state = std::make_shared<DialogState>();
+                        const auto removeTrackBox = [state]() -> juce::AlertWindow *
+                        {
+                            auto *alert = dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0));
+                            return !state->done && alert != nullptr && alert->getName() == "Remove Track" ? alert : nullptr;
+                        };
+                        juce::Timer::callAfterDelay(300,
+                            [state, removeTrackBox, button]
+                            {
+                                if (auto *alert = removeTrackBox())
+                                {
+                                    if (auto *target = alert->getButton(button))
+                                    {
+                                        state->clicked = true;
+                                        target->triggerClick();
+                                    }
+                                }
+                            });
+                        juce::Timer::callAfterDelay(3000,
+                            [state, removeTrackBox]
+                            {
+                                if (auto *alert = removeTrackBox(); alert != nullptr && !state->clicked)
+                                {
+                                    alert->exitModalState(0);
+                                }
+                            });
+                        timeline.setSelectedTrack(first);
+                        result.removed = timeline.deleteSelectedTrack();
+                        state->done = true;
+                        result.clicked = state->clicked;
+                        return result;
+                    };
+
+                    const auto mixOnly = removeFirstWith("Remove from Mix Only");
+                    report.check(mixOnly.clicked && mixOnly.removed && inSet(mixOnly.trackId),
+                        std::format("#236: \"Remove from Mix Only\" removes the track from the mix and keeps it in the working set "
+                                    "(clicked {}, removed {}, still in the set {})",
+                            mixOnly.clicked,
+                            mixOnly.removed,
+                            inSet(mixOnly.trackId)));
+                    const auto both = removeFirstWith("Remove from Both");
+                    report.check(both.clicked && both.removed && !inSet(both.trackId),
+                        std::format("#236: \"Remove from Both\" removes it from the working set too (clicked {}, removed {}, still in the set {})",
+                            both.clicked,
+                            both.removed,
+                            inSet(both.trackId)));
+
+                    mixSettings.removeFromWorkingSetOnDelete.set(removeFromSetBefore);
+                    mixSettings.removeTrackOption.set(optionBefore);
+                }
+            }
+
             // --- 13a. A track removal the database refuses leaves playback running (#107) ---
             //
             // The timeline stopped playback before it saved the mix without the selected row, and on a failed save

@@ -170,17 +170,18 @@ namespace jucyaudio
                                 "Remove from Both",
                                 "Remove from Mix Only"));
 
-                            if(result == 0)
+                            // The codes yesNoCancelOptions gives the buttons: 1 the first, 2 the second, 0 Cancel.
+                            if (result == 1)
                             {
-                                usersChoice = config::RemoveTrackOption::CancelOperation;
+                                usersChoice = config::RemoveTrackOption::RemoveFromBoth;
                             }
-                            else if(result == 1)
+                            else if (result == 2)
                             {
                                 usersChoice = config::RemoveTrackOption::RemoveFromMixOnly;
                             }
                             else
                             {
-                                usersChoice = config::RemoveTrackOption::RemoveFromBoth;
+                                usersChoice = config::RemoveTrackOption::CancelOperation;
                             }
                         }
                         if(usersChoice == config::RemoveTrackOption::CancelOperation)
