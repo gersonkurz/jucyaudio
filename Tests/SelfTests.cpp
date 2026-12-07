@@ -16468,6 +16468,94 @@ namespace jucyaudio
                         }
                     }
 
+                    // Corners the endpoints miss (#230). The engine used to take the gain at a block's first and last
+                    // sample only and ramp between them; the export takes it sample by sample, as the envelope at the
+                    // sample's file time in whole milliseconds. Every sample from a millisecond before an envelope's
+                    // first point to a millisecond after its last must have the export's gain. Two envelopes:
+                    // - a dip of 6 ms down to a tenth and back, where a block is 11.6 ms: its corners all fall inside
+                    //   one block, whose endpoints are both at full;
+                    // - a fade to a tenth whose corner is at 343 ms, the file time of the last sample of the block that
+                    //   starts at clock 10240. That millisecond starts 34 samples before the block ends, so the corner
+                    //   is inside the block although it is at the block's end time.
+                    const auto playCorners = [&](const std::vector<EnvelopePoint> &envelope, const std::string &what, juce::int64 blockToSee)
+                    {
+                        RampPlayer cornered{rampFolder, {{kCueMs, kCueMs + kSegmentMs}}, {}, envelope};
+                        report.check(cornered.loaded, std::format("#230: the {} fixture loads into a playback engine", what));
+                        if (!cornered.loaded)
+                        {
+                            return;
+                        }
+                        cornered.engine.setPaused(false);
+                        const auto firstMs = envelope.front().time.count() - 1;
+                        const auto lastMs = envelope.back().time.count() + 1;
+                        int compared = 0;
+                        int silent = 0;
+                        int wrong = 0;
+                        bool blockSeen = false;
+                        std::string firstWrong;
+                        const auto past = static_cast<juce::int64>((lastMs + 2 - kCueMs) * 44.1);
+                        while (Engine::clock(cornered.engine) < past)
+                        {
+                            pace();
+                            const juce::AudioSourceChannelInfo block{&cornered.buffer, 0, kBlock};
+                            cornered.engine.getNextAudioBlock(block);
+                            const auto from = Engine::clock(cornered.engine) - kBlock;
+                            blockSeen = blockSeen || from == blockToSee;
+                            for (int i = 0; i < kBlock; ++i)
+                            {
+                                const auto clock = from + i;
+                                const Duration_t fileTime{kCueMs + static_cast<int64_t>((clock * 1000.0) / 44100.0)};
+                                if (fileTime.count() < firstMs || fileTime.count() > lastMs)
+                                {
+                                    continue;
+                                }
+                                const auto got = static_cast<int>(std::lround(cornered.buffer.getSample(0, i) * 32768.0f));
+                                const auto expected =
+                                    static_cast<int>(std::lround(expectedAt(cornered, clock) * audio::interpolateVolumeFromEnvelope(envelope, fileTime)));
+                                if (got == 0)
+                                {
+                                    ++silent;
+                                }
+                                else
+                                {
+                                    ++compared;
+                                    if (std::abs(got - expected) > 2 && ++wrong == 1)
+                                    {
+                                        firstWrong = std::format(", file time {} ms: {} instead of {}", fileTime.count(), got, expected);
+                                    }
+                                }
+                            }
+                        }
+                        report.check(wrong == 0 && silent == 0 && blockSeen && compared > 300,
+                            std::format("#230: a {} plays as the export has it ({} samples, {} silent, {} wrong, block at {} rendered: {}{})",
+                                what,
+                                compared,
+                                silent,
+                                wrong,
+                                blockToSee,
+                                blockSeen,
+                                firstWrong));
+                        cornered.engine.setPaused(true);
+                        cornered.engine.releaseResources();
+                    };
+                    playCorners({{Duration_t{kCueMs + 235}, VOLUME_NORMALIZATION},
+                                    {Duration_t{kCueMs + 238}, VOLUME_NORMALIZATION / 10},
+                                    {Duration_t{kCueMs + 241}, VOLUME_NORMALIZATION}},
+                        "dip shorter than a block",
+                        10240);
+                    playCorners(
+                        {{Duration_t{330}, VOLUME_NORMALIZATION}, {Duration_t{343}, VOLUME_NORMALIZATION / 10}, {Duration_t{346}, VOLUME_NORMALIZATION}},
+                        "corner at a block's end time",
+                        10240);
+                    // A step at a block's start time: two points at 343 ms, the file time of the first sample of the
+                    // block that starts at clock 10752. At that millisecond the envelope has the first point's half, a
+                    // millisecond on it has fallen towards the second's tenth, so both block endpoints are at half.
+                    playCorners({{Duration_t{343}, VOLUME_NORMALIZATION / 2},
+                                    {Duration_t{343}, VOLUME_NORMALIZATION / 10},
+                                    {Duration_t{367}, VOLUME_NORMALIZATION * 9 / 10}},
+                        "step at a block's start time",
+                        10752);
+
                     // A gain or envelope edit during playback is handed to the playing mix without rebuilding it,
                     // so it is heard from the next block and leaves no gap (#217). A rebuild publishes another state
                     // and, during playback, waits for its window first; the edit here keeps the state it played. Row 0

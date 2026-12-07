@@ -1319,15 +1319,45 @@ namespace jucyaudio
 
                 // Calculate envelope gain at block boundaries (avoids per-sample envelope calls)
                 // Envelope times count from the start of the file, and the row starts at its cueStart in it (#229).
-                Duration_t startTimeInTrack{cueStart + Duration_t{static_cast<int64_t>((trackReadStart * 1000.0) / m_sampleRate)}};
-                Duration_t endTimeInTrack{cueStart + Duration_t{static_cast<int64_t>(((trackReadStart + samplesToRead - 1) * 1000.0) / m_sampleRate)}};
+                const auto timeInTrack = [&](int sample)
+                {
+                    return cueStart + Duration_t{static_cast<int64_t>(((trackReadStart + sample) * 1000.0) / m_sampleRate)};
+                };
+                const Duration_t startTimeInTrack{timeInTrack(0)};
+                const Duration_t endTimeInTrack{timeInTrack(samplesToRead - 1)};
                 const float startEnvGain = interpolateVolumeFromEnvelope(rowGain.envelopePoints, startTimeInTrack);
                 const float endEnvGain = interpolateVolumeFromEnvelope(rowGain.envelopePoints, endTimeInTrack);
+
+                // Between its endpoints the gain is linear only if no envelope point falls between them. A block that
+                // holds one - a dip or peak shorter than the block among them - takes the gain sample by sample, as
+                // the export does, so the two agree there (#230). A point at the end time counts: the block's last
+                // millisecond can start well before its last sample. One at the start time is where the ramp starts, unless
+                // the next point has the same time: the envelope steps there, from the first point's volume to the next one's.
+                const auto &points = rowGain.envelopePoints;
+                bool pointInside = false;
+                for (size_t p = 0; p < points.size() && !pointInside; ++p)
+                {
+                    const auto time = points[p].time;
+                    pointInside = (time > startTimeInTrack && time <= endTimeInTrack) ||
+                                  (time == startTimeInTrack && p + 1 < points.size() && points[p + 1].time == time);
+                }
 
                 // Check if gain is constant across the block (within tolerance)
                 const bool constantGain = std::abs(startEnvGain - endEnvGain) < 0.0001f;
 
-                if (constantGain)
+                if (pointInside)
+                {
+                    for (int sample = 0; sample < samplesToRead; ++sample)
+                    {
+                        const float gain = interpolateVolumeFromEnvelope(rowGain.envelopePoints, timeInTrack(sample)) * trackGain;
+                        outLeft[sample] += srcLeft[sample] * gain;
+                        if (outRight && srcRight) //-V1051
+                        {
+                            outRight[sample] += srcRight[sample] * gain;
+                        }
+                    }
+                }
+                else if (constantGain)
                 {
                     // Constant gain: a vectorised multiply-add.
                     const float gain = startEnvGain * trackGain;
