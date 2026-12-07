@@ -791,6 +791,18 @@ namespace jucyaudio
             {
                 editor.handleMarkerClick(markerId);
             }
+            /// With preloading on and the waveforms not cached, loadMix fills the timeline only when a waveform task
+            /// finishes, which under load came after checks that look at the timeline right after loadMix. Off, it
+            /// fills it before returning. The setting is off for this call only: TypedValue::set does not save, and
+            /// nothing in loadMix does, so the user's value never reaches a config file another check writes.
+            static void loadMixNow(MixEditorComponent &editor, database::MixNode *node)
+            {
+                auto &preload = config::theSettings.mixEditingSettings.preloadWaveformsOnMixOpen;
+                const bool before{preload.get()};
+                preload.set(false);
+                editor.loadMix(node);
+                preload.set(before);
+            }
         };
 
         /// @brief The append step of the Create Mix dialog, which otherwise follows a choice made in its combo box.
@@ -1369,6 +1381,60 @@ namespace jucyaudio
             constexpr const char *kRootEnvVar = "JUCYAUDIO_SELFTEST_ROOT";
             constexpr const char *kSentinelFile = ".jucyaudio-selftest";
             constexpr const char *kWorkingSetName = "SelfTest Working Set";
+
+            /// @brief Answers the modal AlertWindow named `name`, which a call blocked in its modal loop has put up.
+            ///
+            /// A timer on the message thread, which that modal loop runs: every 20 ms it looks for the box, and once
+            /// it is up calls `act` on it until `act` reports that it did what it does. A fixed delay is not enough:
+            /// under load the box came up after it, the box was never answered, and the check failed. A box still up
+            /// `giveUp` after construction is closed as Cancel, so a failure is reported rather than hanging the
+            /// run. It keeps looking until it is destroyed: a box that comes up, or comes back on top, after the
+            /// deadline is closed then. Constructed before the blocking call, in the same scope, so it outlives the
+            /// modal loop and cannot touch a box a later check opens.
+            class ModalBoxAnswerer final : private juce::Timer
+            {
+            public:
+                ModalBoxAnswerer(juce::String name, std::function<bool(juce::AlertWindow &)> act, std::chrono::milliseconds giveUp = std::chrono::seconds{5})
+                    : m_name{std::move(name)},
+                      m_act{std::move(act)},
+                      m_deadline{std::chrono::steady_clock::now() + giveUp}
+                {
+                    startTimer(20);
+                }
+
+                ~ModalBoxAnswerer() override
+                {
+                    stopTimer();
+                }
+
+                bool seen{false};
+                bool acted{false};
+                bool closedByFallback{false};
+
+            private:
+                void timerCallback() override
+                {
+                    auto *alert = dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0));
+                    if (alert == nullptr || alert->getName() != m_name)
+                    {
+                        return;
+                    }
+                    seen = true;
+                    if (std::chrono::steady_clock::now() > m_deadline)
+                    {
+                        closedByFallback = true;
+                        alert->exitModalState(0);
+                    }
+                    else if (!acted)
+                    {
+                        acted = m_act(*alert);
+                    }
+                }
+
+                juce::String m_name;
+                std::function<bool(juce::AlertWindow &)> m_act;
+                std::chrono::steady_clock::time_point m_deadline;
+            };
 
             /// @brief Collects check results so a failure does not stop the run - later checks usually
             /// explain the earlier one, and a single pass should say everything it can.
@@ -12622,6 +12688,8 @@ namespace jucyaudio
             const auto resultsPath = selfTestRoot / "timeline-results.txt";
 
             spdlog::info("[SelfTest] Starting timeline self test. Root: {}", pathToString(selfTestRoot));
+            // MixEditorTestAccess::loadMixNow turns waveform preloading off around each loadMix; checked at the end.
+            const bool preloadAtStart{config::theSettings.mixEditingSettings.preloadWaveformsOnMixOpen.get()};
 
             const auto stop = [&report, &resultsPath](const std::string &why)
             {
@@ -15608,49 +15676,18 @@ namespace jucyaudio
                         }
 
                         // #235: Escape in the export dialog's real overwrite prompt. The file exists and a rename is
-                        // pending; Escape must leave both as they were. A timer presses Escape on the modal box once it
-                        // is up; if that does not close it, a second one closes it as Cancel after three seconds, so a
-                        // failure is reported rather than hanging the run. The state is shared, not captured by
-                        // reference, because the second timer fires after this block has gone in the passing case.
+                        // pending; Escape must leave both as they were. The prompt is answered with Escape once it is up.
                         {
                             const auto existing = juce::File{juce::String{pathToString(selfTestRoot / "escape-overwrite.mp3")}};
                             const juce::String content{"#235: not an mp3, and it has to stay exactly this"};
                             existing.replaceWithText(content);
                             const auto nameBefore = theTrackLibrary.getMixManager().getMix(buttonMix.mixId).name;
-
-                            struct PromptState
-                            {
-                                bool seen{false};
-                                bool escapeTaken{false};
-                                bool closedByFallback{false};
-                                bool done{false};
-                            };
-                            const auto state = std::make_shared<PromptState>();
-                            // Only this check's prompt, and only while this check runs: the fallback timer outlives
-                            // the block, and must not close a box some later check opens.
-                            const auto modalAlert = [state]() -> juce::AlertWindow *
-                            {
-                                auto *alert = dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0));
-                                return !state->done && alert != nullptr && alert->getName() == "File Exists" ? alert : nullptr;
-                            };
-                            juce::Timer::callAfterDelay(300,
-                                [state, modalAlert]
+                            ModalBoxAnswerer escape{"File Exists",
+                                [](juce::AlertWindow &alert)
                                 {
-                                    if (auto *alert = modalAlert())
-                                    {
-                                        state->seen = true;
-                                        state->escapeTaken = static_cast<juce::Component *>(alert)->keyPressed(juce::KeyPress{juce::KeyPress::escapeKey});
-                                    }
-                                });
-                            juce::Timer::callAfterDelay(3000,
-                                [state, modalAlert]
-                                {
-                                    if (auto *alert = modalAlert())
-                                    {
-                                        state->closedByFallback = true;
-                                        alert->exitModalState(0);
-                                    }
-                                });
+                                    // Through Component, where keyPressed is public; AlertWindow's override handles it.
+                                    return static_cast<juce::Component &>(alert).keyPressed(juce::KeyPress{juce::KeyPress::escapeKey});
+                                }};
 
                             int calls = 0;
                             ExportMixDialog dialog{buttonMix,
@@ -15667,13 +15704,12 @@ namespace jucyaudio
                                 Access::chooseOutputFile(dialog, existing);
                                 Access::pressExport(dialog);
                             }
-                            state->done = true;
-                            report.check(folderSelected && state->seen && state->escapeTaken && !state->closedByFallback,
+                            report.check(folderSelected && escape.seen && escape.acted && !escape.closedByFallback,
                                 std::format("#235: Escape closes the export dialog's overwrite prompt (prompt seen {}, Escape taken {}, closed by the "
                                             "fallback {})",
-                                    state->seen,
-                                    state->escapeTaken,
-                                    state->closedByFallback));
+                                    escape.seen,
+                                    escape.acted,
+                                    escape.closedByFallback));
                             const auto nameAfter = theTrackLibrary.getMixManager().getMix(buttonMix.mixId).name;
                             report.check(calls == 0 && existing.loadFileAsString() == content && nameAfter == nameBefore,
                                 std::format("#235: and cancels the export: no result reported ({} call(s)), the file untouched, the mix still '{}' "
@@ -18605,9 +18641,8 @@ namespace jucyaudio
             // --- #236: the Remove Track dialog does what its buttons say ---
             //
             // A mix made from a working set, with removal set to ask. While deleteSelectedTrack waits in the real
-            // dialog's modal loop, a timer clicks one of its buttons; afterwards the working set still holds the
-            // removed track, or not. A second timer closes a box nobody clicked as Cancel, so a failure is reported
-            // rather than hanging the run.
+            // dialog's modal loop, a ModalBoxAnswerer clicks one of its buttons; afterwards the working set still
+            // holds the removed track, or not.
             {
                 std::vector<TrackInfo> setTracks;
                 for (const auto &entry : tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId))
@@ -18661,14 +18696,21 @@ namespace jucyaudio
                     ui::MixEditorComponent editor;
                     editor.setSize(1200, 600);
                     editor.setPlaybackController(&controller);
-                    editor.loadMix(node);
+                    ui::MixEditorTestAccess::loadMixNow(editor, node);
                     auto &timeline = ui::MixEditorTestAccess::timeline(editor);
 
                     struct Removal
                     {
+                        bool found{false};
+                        bool seen{false};
                         bool removed{false};
                         bool clicked{false};
                         TrackId trackId{0};
+
+                        std::string describe() const
+                        {
+                            return std::format("track found {}, dialog seen {}, clicked {}, removed {}", found, seen, clicked, removed);
+                        }
                     };
                     // Removes the first track of the mix, answering the dialog with the named button.
                     const auto removeFirstWith = [&](const juce::String &button)
@@ -18683,63 +18725,40 @@ namespace jucyaudio
                                 first = component;
                             }
                         }
+                        result.found = first != nullptr;
                         if (first == nullptr)
                         {
                             return result;
                         }
                         result.trackId = first->getTrackId();
 
-                        struct DialogState
-                        {
-                            bool clicked{false};
-                            bool done{false};
-                        };
-                        const auto state = std::make_shared<DialogState>();
-                        const auto removeTrackBox = [state]() -> juce::AlertWindow *
-                        {
-                            auto *alert = dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0));
-                            return !state->done && alert != nullptr && alert->getName() == "Remove Track" ? alert : nullptr;
-                        };
-                        juce::Timer::callAfterDelay(300,
-                            [state, removeTrackBox, button]
+                        ModalBoxAnswerer click{"Remove Track",
+                            [&button](juce::AlertWindow &alert)
                             {
-                                if (auto *alert = removeTrackBox())
+                                auto *target = alert.getButton(button);
+                                if (target != nullptr)
                                 {
-                                    if (auto *target = alert->getButton(button))
-                                    {
-                                        state->clicked = true;
-                                        target->triggerClick();
-                                    }
+                                    target->triggerClick();
                                 }
-                            });
-                        juce::Timer::callAfterDelay(3000,
-                            [state, removeTrackBox]
-                            {
-                                if (auto *alert = removeTrackBox(); alert != nullptr && !state->clicked)
-                                {
-                                    alert->exitModalState(0);
-                                }
-                            });
+                                return target != nullptr;
+                            }};
                         timeline.setSelectedTrack(first);
                         result.removed = timeline.deleteSelectedTrack();
-                        state->done = true;
-                        result.clicked = state->clicked;
+                        result.seen = click.seen;
+                        result.clicked = click.acted && !click.closedByFallback;
                         return result;
                     };
 
                     const auto mixOnly = removeFirstWith("Remove from Mix Only");
                     report.check(mixOnly.clicked && mixOnly.removed && inSet(mixOnly.trackId),
                         std::format("#236: \"Remove from Mix Only\" removes the track from the mix and keeps it in the working set "
-                                    "(clicked {}, removed {}, still in the set {})",
-                            mixOnly.clicked,
-                            mixOnly.removed,
+                                    "({}, still in the set {})",
+                            mixOnly.describe(),
                             inSet(mixOnly.trackId)));
                     const auto both = removeFirstWith("Remove from Both");
                     report.check(both.clicked && both.removed && !inSet(both.trackId),
-                        std::format("#236: \"Remove from Both\" removes it from the working set too (clicked {}, removed {}, still in the set {})",
-                            both.clicked,
-                            both.removed,
-                            inSet(both.trackId)));
+                        std::format(
+                            "#236: \"Remove from Both\" removes it from the working set too ({}, still in the set {})", both.describe(), inSet(both.trackId)));
 
                     mixSettings.removeFromWorkingSetOnDelete.set(removeFromSetBefore);
                     mixSettings.removeTrackOption.set(optionBefore);
@@ -18785,7 +18804,7 @@ namespace jucyaudio
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
                         editor.setPlaybackController(&controller);
-                        editor.loadMix(node);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
                         auto &timeline = ui::MixEditorTestAccess::timeline(editor);
                         ui::MixTrackComponent *second = nullptr;
                         for (int i = 0; second == nullptr && i < timeline.getNumChildComponents(); ++i)
@@ -18995,7 +19014,7 @@ namespace jucyaudio
                     {
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
-                        editor.loadMix(node);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
                         auto &loader = node->getMixProjectLoader();
                         auto &timeline = Editor::timeline(editor);
                         ui::MixTrackComponent *first = nullptr;
@@ -19412,7 +19431,7 @@ namespace jucyaudio
                     {
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
-                        editor.loadMix(node);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
                         const auto lengthLoaded = ui::MixEditorTestAccess::rulerLength(editor);
                         // Cut (Ctrl+X) on the only track: what the timeline does with it is remove it from the mix.
                         auto &timeline = ui::MixEditorTestAccess::timeline(editor);
@@ -19473,7 +19492,7 @@ namespace jucyaudio
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
                         editor.setPlaybackController(&controller);
-                        editor.loadMix(node);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
                         controller.prepareToPlay(512, 44100.0);
                         juce::AudioBuffer<float> block{2, 512};
                         const auto runAudioBlock = [&controller, &block]()
@@ -19590,7 +19609,7 @@ namespace jucyaudio
                     {
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
-                        editor.loadMix(node);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
                         auto &loader = node->getMixProjectLoader();
                         const bool hasRow = loader.getMixTracks().size() == 1 && loader.getTrackInfoForRow(0) != nullptr;
                         report.check(hasRow, std::format("#210: the editor read the mix's one row and its track ({} rows)", loader.getMixTracks().size()));
@@ -19714,7 +19733,7 @@ namespace jucyaudio
                     {
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
-                        editor.loadMix(node);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
                         auto &modals = *juce::ModalComponentManager::getInstance();
                         const int modalBefore = modals.getNumModalComponents();
                         Editor::addMarker(editor, std::chrono::milliseconds{2000});
@@ -19754,7 +19773,7 @@ namespace jucyaudio
                     {
                         ui::MixEditorComponent editor;
                         editor.setSize(1200, 600);
-                        editor.loadMix(openNode);
+                        ui::MixEditorTestAccess::loadMixNow(editor, openNode);
                         auto &modals = *juce::ModalComponentManager::getInstance();
                         const int modalBefore = modals.getNumModalComponents();
                         const auto markerId = storedBefore.front().marker_id;
@@ -20250,6 +20269,12 @@ namespace jucyaudio
                 report.check(!first.has_value(), "#73: where it is not implemented, the time since the process started is reported as unknown");
 #endif
             }
+
+            // Several checks above save every setting to the config file, so a preload value left changed by
+            // loadMixNow would be written over the user's.
+            const bool preloadAtEnd{config::theSettings.mixEditingSettings.preloadWaveformsOnMixOpen.get()};
+            report.check(preloadAtEnd == preloadAtStart,
+                std::format("the waveform preload setting is what it was when the suite started ({} -> {})", preloadAtStart, preloadAtEnd));
 
             writeResultsFile(resultsPath, "jucyaudio timeline self test", report);
             spdlog::info("[SelfTest] Timeline test finished with {} failure(s). Results: {}", report.failures(), pathToString(resultsPath));
