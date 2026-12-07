@@ -66,6 +66,7 @@
 #include <Audio/Plugins/MasterPluginChainPersistence.h>
 #include <Audio/Plugins/PluginChain.h>
 #include <Audio/Reverb.h>
+#include <UI/ConfirmBox.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
 #include <UI/DatabaseRestoreTask.h>
@@ -15606,6 +15607,83 @@ namespace jucyaudio
                             }
                         }
 
+                        // #235: Escape in the export dialog's real overwrite prompt. The file exists and a rename is
+                        // pending; Escape must leave both as they were. A timer presses Escape on the modal box once it
+                        // is up; if that does not close it, a second one closes it as Cancel after three seconds, so a
+                        // failure is reported rather than hanging the run. The state is shared, not captured by
+                        // reference, because the second timer fires after this block has gone in the passing case.
+                        {
+                            const auto existing = juce::File{juce::String{pathToString(selfTestRoot / "escape-overwrite.mp3")}};
+                            const juce::String content{"#235: not an mp3, and it has to stay exactly this"};
+                            existing.replaceWithText(content);
+                            const auto nameBefore = theTrackLibrary.getMixManager().getMix(buttonMix.mixId).name;
+
+                            struct PromptState
+                            {
+                                bool seen{false};
+                                bool escapeTaken{false};
+                                bool closedByFallback{false};
+                                bool done{false};
+                            };
+                            const auto state = std::make_shared<PromptState>();
+                            // Only this check's prompt, and only while this check runs: the fallback timer outlives
+                            // the block, and must not close a box some later check opens.
+                            const auto modalAlert = [state]() -> juce::AlertWindow *
+                            {
+                                auto *alert = dynamic_cast<juce::AlertWindow *>(juce::ModalComponentManager::getInstance()->getModalComponent(0));
+                                return !state->done && alert != nullptr && alert->getName() == "File Exists" ? alert : nullptr;
+                            };
+                            juce::Timer::callAfterDelay(300,
+                                [state, modalAlert]
+                                {
+                                    if (auto *alert = modalAlert())
+                                    {
+                                        state->seen = true;
+                                        state->escapeTaken = static_cast<juce::Component *>(alert)->keyPressed(juce::KeyPress{juce::KeyPress::escapeKey});
+                                    }
+                                });
+                            juce::Timer::callAfterDelay(3000,
+                                [state, modalAlert]
+                                {
+                                    if (auto *alert = modalAlert())
+                                    {
+                                        state->closedByFallback = true;
+                                        alert->exitModalState(0);
+                                    }
+                                });
+
+                            int calls = 0;
+                            ExportMixDialog dialog{buttonMix,
+                                [&](ExportMixDialog::Result, const MixInfo &, const audio::ActiveExportSettings &)
+                                {
+                                    ++calls;
+                                }};
+                            juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                            const bool folderSelected = Access::selectAnExportFolder(dialog);
+                            if (folderSelected)
+                            {
+                                Access::setSchedule(dialog, false);
+                                Access::type(dialog, Access::mixName(dialog), "#235 Renamed Then Escaped");
+                                Access::chooseOutputFile(dialog, existing);
+                                Access::pressExport(dialog);
+                            }
+                            state->done = true;
+                            report.check(folderSelected && state->seen && state->escapeTaken && !state->closedByFallback,
+                                std::format("#235: Escape closes the export dialog's overwrite prompt (prompt seen {}, Escape taken {}, closed by the "
+                                            "fallback {})",
+                                    state->seen,
+                                    state->escapeTaken,
+                                    state->closedByFallback));
+                            const auto nameAfter = theTrackLibrary.getMixManager().getMix(buttonMix.mixId).name;
+                            report.check(calls == 0 && existing.loadFileAsString() == content && nameAfter == nameBefore,
+                                std::format("#235: and cancels the export: no result reported ({} call(s)), the file untouched, the mix still '{}' "
+                                            "(was '{}')",
+                                    calls,
+                                    nameAfter,
+                                    nameBefore));
+                            existing.deleteFile();
+                        }
+
                         // Reopening a mix that has a pending export restores what was chosen last time,
                         // and a rename must leave every bit of it alone. The scheduled export above
                         // wrote exactly such a row, so this reads one back rather than staging one.
@@ -22322,6 +22400,31 @@ namespace jucyaudio
                     std::format("#233: the track list deletes on Delete, on Backspace {}, and not with a modifier (Backspace deletes: {})",
                         backspaceShould ? "too (macOS)" : "not (Windows)",
                         backspaceDeletes));
+                // The keys of a confirmation box (#235). JUCE 9.0.7's showOkCancelBox and showYesNoCancelBox bind
+                // neither Escape nor Return; the options in UI/ConfirmBox.h set the roles that do. Built through a
+                // plain JUCE look and feel, because the default one changes with every dialog that applies a theme.
+                {
+                    juce::LookAndFeel_V4 plain;
+                    const auto has = [](const std::unique_ptr<juce::AlertWindow> &alert, const char *name, const juce::KeyPress &key)
+                    {
+                        const auto *button = alert->getButton(name);
+                        return button != nullptr && button->isRegisteredForShortcut(key);
+                    };
+                    const juce::KeyPress escape{juce::KeyPress::escapeKey};
+                    const juce::KeyPress enter{juce::KeyPress::returnKey};
+                    const auto okCancel = plain.createAlertWindowForOptions(ui::okCancelOptions(juce::MessageBoxIconType::WarningIcon, "t", "m", "Overwrite"));
+                    report.check(has(okCancel, "Cancel", escape) && has(okCancel, "Overwrite", enter) && !has(okCancel, "Overwrite", escape),
+                        "#235: an OK/Cancel box cancels on Escape and confirms on Return");
+                    const auto yesNoCancel = plain.createAlertWindowForOptions(
+                        ui::yesNoCancelOptions(juce::MessageBoxIconType::QuestionIcon, "t", "m", "Remove from Both", "Remove from Mix Only"));
+                    report.check(
+                        has(yesNoCancel, "Cancel", escape) && !has(yesNoCancel, "Remove from Both", enter) && !has(yesNoCancel, "Remove from Mix Only", enter),
+                        "#235: a Yes/No/Cancel box cancels on Escape, and Return picks neither of the other two");
+                    const auto destructive =
+                        plain.createAlertWindowForOptions(ui::destructiveOptions(juce::MessageBoxIconType::QuestionIcon, "t", "m", "Delete"));
+                    report.check(has(destructive, "Cancel", escape) && !has(destructive, "Delete", enter) && !has(destructive, "Cancel", enter),
+                        "#235: a destructive box (EQ preset delete) cancels on Escape, and Return does not delete");
+                }
                 const auto parsed = utils::parseFilterString(R"(artist:"the the" dusk)");
                 report.check(parsed.criteria.size() == 1 && parsed.criteria.front().value == "the the" && parsed.remainingText == "dusk",
                     std::format("filter: a quoted field value and free text after it parse apart ({} criteria, rest '{}')",

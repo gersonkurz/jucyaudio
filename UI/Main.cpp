@@ -213,7 +213,7 @@ namespace jucyaudio
                     {
                         const juce::String message{"JucyAudio needs Windows 10 version 1803 or later.\n\nThis system cannot provide the "
                                                    "UTF-8 locale that the file names in the library are read in."};
-                        juce::NativeMessageBox::showAsync(
+                        juce::NativeMessageBox::showForOptionsAsync(
                             juce::MessageBoxOptions::makeOptionsOk(juce::MessageBoxIconType::WarningIcon, getApplicationName(), message),
                             [](int)
                             {

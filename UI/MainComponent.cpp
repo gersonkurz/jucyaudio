@@ -14,6 +14,7 @@
 #include <Database/Sqlite/SqliteReverbPresetManager.h>
 #include <Database/Sqlite/SqliteTrackDatabase.h>
 #include <Database/UndoManager.h>
+#include <UI/ConfirmBox.h>
 #include <UI/AboutDialog.h>
 #include <UI/BatchExportDialog.h>
 #include <UI/BatchExportProgressDialog.h>
@@ -2634,12 +2635,7 @@ namespace jucyaudio
             // Capture the node and the list of safe object IDs for the callback
             m_currentNode->retain(REFCOUNT_DEBUG_ARGS); // Ensure node stays alive during async operation
 
-            juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon,
-                "Confirm Removal",
-                warningMessage,
-                okButtonText,
-                "Cancel",
-                nullptr,
+            juce::AlertWindow::showAsync(okCancelOptions(juce::MessageBoxIconType::WarningIcon, "Confirm Removal", warningMessage, okButtonText),
                 juce::ModalCallbackFunction::create(
                     [this, node = m_currentNode, analysisResult](int result)
                     {
@@ -3433,12 +3429,12 @@ namespace jucyaudio
 
                 // Show dialog with three options
                 const auto options = juce::MessageBoxOptions()
-                    .withIconType(juce::MessageBoxIconType::QuestionIcon)
-                    .withTitle("Edit Exported Mix")
-                    .withMessage("This mix has been exported. How would you like to edit it?")
-                    .withButton("Move Back to Mixes")
-                    .withButton("Clone as New Mix")
-                    .withButton("Cancel");
+                                         .withIconType(juce::MessageBoxIconType::QuestionIcon)
+                                         .withTitle("Edit Exported Mix")
+                                         .withMessage("This mix has been exported. How would you like to edit it?")
+                                         .withButton("Move Back to Mixes", 1)
+                                         .withButton("Clone as New Mix", 2)
+                                         .withButton(juce::MessageBoxButtonOptions{"Cancel", 0}.withRole(juce::MessageBoxButtonRole::cancel));
 
                 juce::AlertWindow::showAsync(options, [mixNode, mixInfo, this](int result)
                 {
@@ -3891,12 +3887,7 @@ namespace jucyaudio
             const auto caption{std::format("Delete {}", node->m_refTypeNameForSingleObject)};
 
             node->retain(REFCOUNT_DEBUG_ARGS); // Retain the node to ensure it stays valid during deletion
-            juce::AlertWindow::showOkCancelBox(juce::AlertWindow::WarningIcon,
-                "Question",
-                message,
-                caption,
-                "Cancel",
-                nullptr,                             // Parent component (optional, nullptr for desktop)
+            juce::AlertWindow::showAsync(okCancelOptions(juce::MessageBoxIconType::WarningIcon, "Question", message, caption),
                 juce::ModalCallbackFunction::create( // Callback
                     [this, node](int result)         // Capture necessary data
                     {

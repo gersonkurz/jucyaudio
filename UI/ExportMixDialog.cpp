@@ -1,4 +1,5 @@
 #include <Config/toml_backend.h>
+#include <UI/ConfirmBox.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/Settings.h>
 #include <UI/ThemeManager.h>
@@ -726,10 +727,10 @@ namespace jucyaudio
             // Only warn about existing files for immediate export
             if (!scheduling && file.exists())
             {
-                const auto result = juce::AlertWindow::showOkCancelBox(
-                    juce::AlertWindow::WarningIcon, "File Exists", "The file already exists. Do you want to overwrite it?", "Overwrite", "Cancel");
+                const auto result = juce::AlertWindow::show(okCancelOptions(
+                    juce::MessageBoxIconType::WarningIcon, "File Exists", "The file already exists. Do you want to overwrite it?", "Overwrite"));
 
-                if (!result)
+                if (result != 1)
                 {
                     return;
                 }

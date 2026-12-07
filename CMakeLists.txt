@@ -173,7 +173,7 @@ endif()
 FetchContent_Declare(
     JUCE
     GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
-    GIT_TAG 9.0.2
+    GIT_TAG 9.0.7
     GIT_SHALLOW TRUE
     EXCLUDE_FROM_ALL
 )
@@ -419,19 +419,6 @@ juce_add_gui_app(jucyaudio
 # Add Windows resource file for icon
 if(WIN32)
     target_sources(jucyaudio PRIVATE windows_icon.rc )
-
-    # JUCE 9.0.2's _juce_add_resources_rc (JUCEUtils.cmake:884) declares the generated
-    # jucyaudio_resources.rc - which carries FILEVERSION and PRODUCTVERSION - with a DEPENDS on the
-    # icon only, never on the Info.txt that juceaide reads it from. So after a version change an
-    # incremental build leaves the .rc alone and keeps stamping the old version into the executable;
-    # only a clean build picks the new one up. That is silent, and it is wrong in the artefact that
-    # ships. Inject the dependency JUCE omits.
-    get_target_property(_jucyaudio_generated_dir jucyaudio JUCE_GENERATED_SOURCES_DIRECTORY)
-    get_target_property(_jucyaudio_info_file jucyaudio JUCE_INFO_FILE)
-    add_custom_command(
-        OUTPUT "${_jucyaudio_generated_dir}/jucyaudio_resources.rc"
-        APPEND
-        DEPENDS "${_jucyaudio_info_file}")
 endif()
 
 # Add all source files
@@ -688,6 +675,7 @@ target_sources(jucyaudio PRIVATE
     UI/ReverbComponent.h
     UI/LibraryRootsComponent.h
     UI/CheckboxLookAndFeel.h
+    UI/ConfirmBox.h
     UI/CheckboxLookAndFeel.cpp
     UI/ThemeManager.cpp
     UI/ThemeManager.h

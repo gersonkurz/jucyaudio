@@ -1,4 +1,5 @@
 #include "ReverbComponent.h"
+#include <UI/ConfirmBox.h>
 #include <UI/CheckboxLookAndFeel.h>
 #include <spdlog/spdlog.h>
 
@@ -413,12 +414,7 @@ namespace jucyaudio
             }
 
             const auto message = "Are you sure you want to delete the preset '" + it->name + "'?";
-            juce::AlertWindow::showOkCancelBox(juce::AlertWindow::QuestionIcon,
-                "Delete Preset",
-                message,
-                "Delete",
-                "Cancel",
-                nullptr,
+            juce::AlertWindow::showAsync(okCancelOptions(juce::MessageBoxIconType::QuestionIcon, "Delete Preset", message, "Delete"),
                 juce::ModalCallbackFunction::create(
                     [this, presetId](int result)
                     {

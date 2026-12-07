@@ -1,5 +1,6 @@
 #include <Database/DatabaseBackupManager.h>
 #include <Database/TrackLibrary.h>
+#include <UI/ConfirmBox.h>
 #include <UI/Settings.h>
 #include <Database/Includes/IAlbumManager.h>
 #include <Database/Sqlite/SqliteFolderDatabase.h>
@@ -275,10 +276,10 @@ namespace jucyaudio
             if (selectedRows.isEmpty())
                 return;
 
-            if (juce::AlertWindow::showOkCancelBox(juce::AlertWindow::QuestionIcon,
+            if (juce::AlertWindow::show(okCancelOptions(juce::MessageBoxIconType::QuestionIcon,
                     "Confirm Removal",
                     "Are you sure you want to remove the selected path(s) from the list of Library Roots?\n\nThis will not delete any files from your disk or "
-                    "library, but may hide them from the folder view."))
+                    "library, but may hide them from the folder view.")) == 1)
             {
                 std::vector<LibraryRootId> idsToRemove;
                 // FIXED: Correctly iterate over juce::SparseSet

@@ -1,3 +1,4 @@
+#include <UI/ConfirmBox.h>
 #include <UI/MixEditorComponent.h>
 #include <UI/Settings.h>
 #include <UI/TimelineComponent.h>
@@ -163,13 +164,11 @@ namespace jucyaudio
                         auto usersChoice{config::theSettings.mixEditingSettings.removeTrackOption.get().value};
                         if(usersChoice == config::RemoveTrackOption::AskUser)
                         {
-                            const auto result = juce::AlertWindow::showYesNoCancelBox(
-                                juce::AlertWindow::QuestionIcon,
+                            const auto result = juce::AlertWindow::show(yesNoCancelOptions(juce::MessageBoxIconType::QuestionIcon,
                                 "Remove Track",
                                 "Remove this track from the mix?\n\nAlso remove from the source working set?",
                                 "Remove from Both",
-                            "Remove from Mix Only",
-                            "Cancel");
+                                "Remove from Mix Only"));
 
                             if(result == 0)
                             {

@@ -1,6 +1,7 @@
 #include <Database/Includes/INavigationNode.h>
 #include <Database/Includes/IMixMarkerManager.h>
 #include <Database/BackgroundTasks/WaveformLoadingTask.h>
+#include <UI/ConfirmBox.h>
 #include <UI/SkippedTracksDialog.h>
 #include <unordered_map>
 #include <UI/MainComponent.h>
@@ -1671,14 +1672,13 @@ namespace jucyaudio
             const auto& mixInfo = m_node->getMixInfo();
             const auto exportFolder = mixInfo.exportFolder.value_or("");
 
-            auto result = juce::AlertWindow::showOkCancelBox(juce::AlertWindow::InfoIcon,
-                "Mix is Read-Only",
-                "This mix was exported to the '" + juce::String::fromUTF8(exportFolder.c_str()) +
-                    "' folder and is now read-only.\n\n"
-                    "To edit this mix, you need to move it back to the Mixes folder.\n\n"
-                    "Move mix back to Mixes for editing?",
-                "Move Back",
-                "Cancel");
+            const auto result = juce::AlertWindow::show(okCancelOptions(juce::MessageBoxIconType::InfoIcon,
+                                    "Mix is Read-Only",
+                                    "This mix was exported to the '" + juce::String::fromUTF8(exportFolder.c_str()) +
+                                        "' folder and is now read-only.\n\n"
+                                        "To edit this mix, you need to move it back to the Mixes folder.\n\n"
+                                        "Move mix back to Mixes for editing?",
+                                    "Move Back")) == 1;
 
             if (result)
             {

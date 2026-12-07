@@ -1,4 +1,5 @@
 #include "EqualizerComponent.h"
+#include <UI/ConfirmBox.h>
 #include <UI/CheckboxLookAndFeel.h>
 #include <spdlog/spdlog.h>
 
@@ -383,12 +384,8 @@ namespace jucyaudio
                     return;
                 }
 
-                const auto result = juce::AlertWindow::showYesNoCancelBox(juce::AlertWindow::QuestionIcon,
-                    "Delete Preset",
-                    "Are you sure you want to delete the preset \"" + it->name + "\"?",
-                    "Delete",
-                    "Cancel",
-                    "");
+                const auto result = juce::AlertWindow::show(destructiveOptions(
+                    juce::MessageBoxIconType::QuestionIcon, "Delete Preset", "Are you sure you want to delete the preset \"" + it->name + "\"?", "Delete"));
 
                 if (result == 1 && onDeletePreset)
                 {
