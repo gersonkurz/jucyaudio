@@ -170,12 +170,12 @@ namespace jucyaudio
 
             criterion.fieldName = fieldName;
 
-            // A quoted value is taken as it is, spaces included: field:"two words" matches exactly that.
+            // A quoted value may hold spaces: field:"two words". The quotes only group; * is a wildcard as it is
+            // unquoted.
             if (valueStr.size() >= 2 && valueStr.front() == '"' && valueStr.back() == '"')
             {
                 criterion.op = "=";
                 criterion.value = valueStr.substr(1, valueStr.size() - 2);
-                criterion.literal = true;
                 return !criterion.value.empty() && (!isNumericField(fieldName) || isValidNumericValue(criterion.value));
             }
 

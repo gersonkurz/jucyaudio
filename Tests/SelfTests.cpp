@@ -22299,9 +22299,12 @@ namespace jucyaudio
                 expect(R"(artist:"AC_DC")", {3});
                 expect(R"(album:"a 50% chance")", {3});
                 expect(R"(album:"a 5_% chance")", {});
-                // Quoted, an asterisk is an asterisk; unquoted, a wildcard.
-                expect(R"(artist:"A*Teens")", {5});
+                // * is a wildcard, quoted or not; \* is an asterisk.
+                expect(R"(artist:"A*Teens")", {5, 6});
                 expect("artist:A*Teens", {5, 6});
+                expect(R"(artist:"A\*Teens")", {5});
+                expect(R"(artist:"the the*")", {0, 1, 2});
+                expect(R"(artist:"* *")", {0, 1, 2, 6});
 
                 // The delete shortcut of the track list (#233). Backspace is the key that edits the filter box's
                 // text, and on Windows it must not offer to delete files when the list has the focus; on macOS it

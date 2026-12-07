@@ -275,15 +275,21 @@ namespace jucyaudio
                 }
                 else if (criterion.op == "=" && !utils::isNumericField(criterion.fieldName))
                 {
-                    // The whole field, case-insensitive. LIKE's own % and _ in the value are escaped, so
-                    // artist:"AC_DC" does not also match "AC/DC"; * is the wildcard, except in a quoted value.
+                    // The whole field, case-insensitive, with * as the only wildcard; \* is an asterisk. LIKE's own
+                    // % and _ in the value are escaped, so artist:"AC_DC" does not also match "AC/DC".
                     std::string pattern;
-                    for (const char c : criterion.value)
+                    const auto &value = criterion.value;
+                    for (size_t i = 0; i < value.size(); ++i)
                     {
-                        if (c == '*' && !criterion.literal)
+                        char c = value[i];
+                        if (c == '*')
                         {
                             pattern += '%';
                             continue;
+                        }
+                        if (c == '\\' && i + 1 < value.size() && value[i + 1] == '*')
+                        {
+                            c = value[++i];
                         }
                         if (c == '%' || c == '_' || c == '\\')
                         {

@@ -20,7 +20,6 @@ namespace jucyaudio
             std::string op;         ///< Operator: "=", ">", "<", ">=", "<=", ".."
             std::string value;      ///< Primary value or first value in range
             std::string value2;     ///< Second value for range operator (..)
-            bool literal{false};    ///< A quoted value: * in it is an asterisk, not a wildcard
         };
 
         /**
@@ -38,8 +37,9 @@ namespace jucyaudio
          *
          * @details
          * Syntax:
-         *   - field:value → exact match (case-insensitive); * in a text field's value matches any run of characters
-         *   - field:"two words" → exact match of a value with spaces
+         *   - field:value → exact match (case-insensitive); * in a text field's value matches any run of characters,
+         *     \* is an asterisk
+         *   - field:"two words" → the same for a value with spaces; the quotes only group, * still matches anything
          *   - field:>value, field:<value, field:>=value, field:<=value → comparisons
          *   - field:value1..value2 → range (inclusive)
          *   - "quoted text" → literal, not parsed as filter
