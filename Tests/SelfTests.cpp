@@ -19,6 +19,7 @@
 #include <Tests/SchemaV12Fixture.h>
 #include <Tests/SelfTests.h>
 
+#include <Audio/AudioUtils.h>
 #include <Audio/ExportMixToM3U.h>
 #include <Audio/ExportMixToMp3.h>
 #include <Audio/ExportMixToWav.h>
@@ -15733,13 +15734,14 @@ namespace jucyaudio
                 // A loader filled directly: these rows need no database, only a folder their paths resolve under.
                 // Row k plays ramp k+1 from its cue point, with the attach points given, and to its end or, where
                 // `cueEnds` has an entry for it, that many milliseconds from its end (a negative cueEnd ends it early).
-                // The files are ramp<k>.<extension>.
+                // The files are ramp<k>.<extension>. Every row gets `envelope`, none if it is empty.
                 struct RampMixLoader final : audio::MixProjectLoader
                 {
                     RampMixLoader(FolderId folderId,
                         const std::vector<std::pair<int, int>> &attach,
                         const std::vector<int> &cueEnds = {},
-                        const std::string &extension = "wav")
+                        const std::string &extension = "wav",
+                        const std::vector<EnvelopePoint> &envelope = {})
                     {
                         m_trackInfos.reserve(attach.size());
                         for (int k = 1; k <= static_cast<int>(attach.size()); ++k)
@@ -15759,6 +15761,7 @@ namespace jucyaudio
                             row.attachFrom = Duration_t{attach[k - 1].first};
                             row.attachTo = Duration_t{attach[k - 1].second};
                             row.cueEnd = Duration_t{k <= static_cast<int>(cueEnds.size()) ? cueEnds[k - 1] : 0};
+                            row.envelopePoints = envelope;
                             m_mixTracks.push_back(row);
                         }
                         for (const auto &info : m_trackInfos)
@@ -15809,8 +15812,11 @@ namespace jucyaudio
                     juce::int64 mixEnd{0};
                     bool loaded{false};
 
-                    RampPlayer(FolderId folder, const std::vector<std::pair<int, int>> &attach, const std::vector<int> &cueEnds = {})
-                        : loader{folder, attach, cueEnds}
+                    RampPlayer(FolderId folder,
+                        const std::vector<std::pair<int, int>> &attach,
+                        const std::vector<int> &cueEnds = {},
+                        const std::vector<EnvelopePoint> &envelope = {})
+                        : loader{folder, attach, cueEnds, "wav", envelope}
                     {
                         constexpr double kRate{44100.0};
                         segment = static_cast<juce::int64>(kSegmentMs * kRate / 1000.0);
@@ -16318,6 +16324,76 @@ namespace jucyaudio
                                     "#151: and the whole mix plays, the long row included while the short ones after it have ended ({})", played.describe()));
                             nested.engine.setPaused(true);
                             nested.engine.releaseResources();
+                        }
+                    }
+
+                    // A fade: an envelope whose gain changes inside every block, so each block is mixed on the
+                    // ramped path, sample by sample, while the blocks above take the constant-gain one (#217). From
+                    // 1.0 to 0.1 over the row's 900 ms, the gain moves by about 1% within a block, so a gain held for
+                    // the block, or stepped wrongly, is off by far more than the two counts allowed. What the engine
+                    // must play is worked out as it does: the gain at the block's first and last sample, in whole
+                    // milliseconds from the row's start, stepped linearly in float across the block. The row starts
+                    // the mix, so its time is the mix clock.
+                    {
+                        const std::vector<EnvelopePoint> fade{{Duration_t{0}, VOLUME_NORMALIZATION}, {Duration_t{kSegmentMs}, VOLUME_NORMALIZATION / 10}};
+                        RampPlayer faded{rampFolder, {{kCueMs, kCueMs + kSegmentMs}}, {}, fade};
+                        report.check(faded.loaded, "#217: the faded fixture loads into a playback engine");
+                        if (faded.loaded)
+                        {
+                            faded.engine.setPaused(false);
+                            int blocks = 0;
+                            int silentBlocks = 0;
+                            int wrong = 0;
+                            std::string firstWrong;
+                            while (Engine::clock(faded.engine) < faded.mixEnd)
+                            {
+                                pace();
+                                const juce::AudioSourceChannelInfo block{&faded.buffer, 0, kBlock};
+                                const auto before = Engine::clock(faded.engine);
+                                faded.engine.getNextAudioBlock(block);
+                                const auto after = Engine::clock(faded.engine);
+                                // As renderAndCompare: at the end of the mix the clock stops, so the block began before it.
+                                const auto from = after == faded.mixEnd ? before : after - kBlock;
+                                bool silent = false;
+                                const auto count = static_cast<int>(std::min<juce::int64>(kBlock, faded.mixEnd - from));
+                                const auto msAt = [](juce::int64 sample)
+                                {
+                                    return Duration_t{static_cast<int64_t>((sample * 1000.0) / 44100.0)};
+                                };
+                                const float startGain = audio::interpolateVolumeFromEnvelope(fade, msAt(from));
+                                const float endGain = audio::interpolateVolumeFromEnvelope(fade, msAt(from + count - 1));
+                                const float step = count > 1 ? (endGain - startGain) / static_cast<float>(count - 1) : 0.0f;
+                                float gain = startGain;
+                                for (int i = 0; i < count; ++i, gain += step)
+                                {
+                                    const auto clock = from + i;
+                                    const auto got = static_cast<int>(std::lround(faded.buffer.getSample(0, i) * 32768.0f));
+                                    const auto expected = static_cast<int>(std::lround(expectedAt(faded, clock) * gain));
+                                    if (got == 0)
+                                    {
+                                        silent = true;
+                                    }
+                                    else if (std::abs(got - expected) > 2)
+                                    {
+                                        ++wrong;
+                                        if (firstWrong.empty())
+                                        {
+                                            firstWrong = std::format(", clock {}: {} instead of {}", clock, got, expected);
+                                        }
+                                    }
+                                }
+                                ++blocks;
+                                silentBlocks += silent ? 1 : 0;
+                            }
+                            // Silence only where a slow machine started playback before the window was filled (#221).
+                            report.check(wrong == 0 && blocks > 60 && silentBlocks < 10,
+                                std::format("#217: a faded row plays every sample at the envelope's gain ({} blocks, {} silent, {} wrong{})",
+                                    blocks,
+                                    silentBlocks,
+                                    wrong,
+                                    firstWrong));
+                            faded.engine.setPaused(true);
+                            faded.engine.releaseResources();
                         }
                     }
 

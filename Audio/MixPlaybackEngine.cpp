@@ -1249,13 +1249,16 @@ namespace jucyaudio
                     }
                 }
 
-                // Get raw pointers for efficient sample access (avoids per-sample bounds checking)
+                // The block's part this source covers: outputOffset + samplesToRead <= numSamples by the two
+                // clamps above (a source starting inside the block reads at most up to its end; one that started
+                // before reads at most numSamples from offset 0), so no sample needs a bounds check (#217).
+                jassert(outputOffset >= 0 && outputOffset + samplesToRead <= numSamples);
                 const float masterGain = m_masterGain.load();
                 const float trackGain = masterGain * mixTrack.gainAdjustment;
-                float* outLeft = buffer.getWritePointer(0);
-                float* outRight = (numChannels > 1) ? buffer.getWritePointer(1) : nullptr;
-                const float* srcLeft = m_scratchBuffer.getReadPointer(0);
-                const float* srcRight = (numChannels > 1) ? m_scratchBuffer.getReadPointer(1) : nullptr;
+                float *outLeft = buffer.getWritePointer(0) + outputOffset;
+                float *outRight = (numChannels > 1) ? buffer.getWritePointer(1) + outputOffset : nullptr;
+                const float *srcLeft = m_scratchBuffer.getReadPointer(0);
+                const float *srcRight = (numChannels > 1) ? m_scratchBuffer.getReadPointer(1) : nullptr;
 
                 // Calculate envelope gain at block boundaries (avoids per-sample envelope calls)
                 Duration_t startTimeInTrack{static_cast<int64_t>((trackReadStart * 1000.0) / m_sampleRate)};
@@ -1268,37 +1271,26 @@ namespace jucyaudio
 
                 if (constantGain)
                 {
-                    // Constant gain - simple multiply-add
+                    // Constant gain: a vectorised multiply-add.
                     const float gain = startEnvGain * trackGain;
-                    for (int sample = 0; sample < samplesToRead; ++sample)
+                    juce::FloatVectorOperations::addWithMultiply(outLeft, srcLeft, gain, samplesToRead);
+                    if (outRight && srcRight) //-V1051
                     {
-                        int outputSample = outputOffset + sample;
-                        if (outputSample >= 0 && outputSample < numSamples)
-                        {
-                            outLeft[outputSample] += srcLeft[sample] * gain;
-                            if (outRight && srcRight) //-V1051
-                            {
-                                outRight[outputSample] += srcRight[sample] * gain;
-                            }
-                        }
+                        juce::FloatVectorOperations::addWithMultiply(outRight, srcRight, gain, samplesToRead);
                     }
                 }
                 else
                 {
-                    // Gain is changing (fade) - use linear interpolation
+                    // Gain is changing (fade): linear interpolation, stepped per sample exactly as before.
                     const float gainDelta = (endEnvGain - startEnvGain) / static_cast<float>(samplesToRead - 1);
                     float envGain = startEnvGain;
                     for (int sample = 0; sample < samplesToRead; ++sample)
                     {
                         const float gain = envGain * trackGain;
-                        int outputSample = outputOffset + sample;
-                        if (outputSample >= 0 && outputSample < numSamples)
+                        outLeft[sample] += srcLeft[sample] * gain;
+                        if (outRight && srcRight) //-V1051
                         {
-                            outLeft[outputSample] += srcLeft[sample] * gain;
-                            if (outRight && srcRight) //-V1051
-                            {
-                                outRight[outputSample] += srcRight[sample] * gain;
-                            }
+                            outRight[sample] += srcRight[sample] * gain;
                         }
                         envGain += gainDelta;
                     }
