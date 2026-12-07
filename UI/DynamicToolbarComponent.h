@@ -44,6 +44,13 @@ namespace jucyaudio
             /// Sets the box's text. With sendNotification the text is also applied as the filter, as Return applies it.
             void setFilterText(const juce::String &text, juce::NotificationType notification = juce::sendNotification);
 
+            /// Gives the filter box the keyboard focus with its text selected, so typing replaces it (Ctrl/Cmd+F).
+            void focusFilter()
+            {
+                m_filterTextEditor.grabKeyboardFocus();
+                m_filterTextEditor.selectAll();
+            }
+
             // Method to get the current filter text
             juce::String getFilterText() const
             {

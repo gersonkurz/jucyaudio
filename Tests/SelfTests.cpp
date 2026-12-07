@@ -22245,6 +22245,87 @@ namespace jucyaudio
                     std::format("T6: with both, the {} matching rows are in position order", byBoth.size()));
             }
 
+            // --- Field filters with quoted and wildcard values ---
+            // Typed into the filter box: artist:"the the" is that artist and no other, a quoted value can hold
+            // spaces, * matches any run of characters, and LIKE's own % and _ in a value are taken literally.
+            {
+                const std::vector<std::pair<const char *, const char *>> tags{{"The The", "Dusk"},
+                    {"The Theatre", "Dark Side of the Moon"},
+                    {"the the", "Moonlight"},
+                    {"AC_DC", "A 50% Chance"},
+                    {"AC/DC", "Highway"},
+                    {"A*Teens", "Dancing Queen"},
+                    {"A Teens", "Upside Down"}};
+                std::vector<TrackId> tagged;
+                bool taggedAll = allIds.size() >= tags.size();
+                for (size_t i = 0; taggedAll && i < tags.size(); ++i)
+                {
+                    SqliteStatement stmt{direct, "UPDATE Tracks SET artist_name = ?, album_title = ? WHERE track_id = ?;"};
+                    stmt.addParam(std::string{tags[i].first});
+                    stmt.addParam(std::string{tags[i].second});
+                    stmt.addParam(allIds[i]);
+                    taggedAll = stmt.execute();
+                    tagged.push_back(allIds[i]);
+                }
+                report.check(taggedAll, "filter: seven fixture tracks are tagged");
+                const auto wsId = createSet("WsOrder filter", tagged);
+                // The tracks a typed filter shows, by their index in `tags`.
+                const auto shown = [&](const std::string &typed)
+                {
+                    const auto parsed = utils::parseFilterString(typed);
+                    std::vector<size_t> indices;
+                    for (const auto id : displayed(wsId, parsed.remainingText, parsed.criteria))
+                    {
+                        indices.push_back(static_cast<size_t>(std::ranges::find(tagged, id) - tagged.begin()));
+                    }
+                    std::ranges::sort(indices);
+                    return indices;
+                };
+                const auto expect = [&](const std::string &typed, const std::vector<size_t> &indices)
+                {
+                    const auto got = shown(typed);
+                    std::string gotText;
+                    for (const auto i : got)
+                    {
+                        gotText += std::format("{} ", i);
+                    }
+                    report.check(got == indices, std::format("filter: {} shows tracks [ {}]", typed, gotText));
+                };
+                expect(R"(artist:"the the")", {0, 2});
+                expect(R"(album:"dark side of the moon")", {1});
+                expect("album:*moon*", {1, 2});
+                expect("artist:the", {});
+                expect("artist:the*", {0, 1, 2});
+                expect(R"(artist:"AC_DC")", {3});
+                expect(R"(album:"a 50% chance")", {3});
+                expect(R"(album:"a 5_% chance")", {});
+                // Quoted, an asterisk is an asterisk; unquoted, a wildcard.
+                expect(R"(artist:"A*Teens")", {5});
+                expect("artist:A*Teens", {5, 6});
+
+                // The delete shortcut of the track list (#233). Backspace is the key that edits the filter box's
+                // text, and on Windows it must not offer to delete files when the list has the focus; on macOS it
+                // is the key labelled delete, and does.
+                using List = ui::ScalableTableListBox;
+                const juce::KeyPress backspace{juce::KeyPress::backspaceKey};
+                const bool backspaceDeletes = List::isDeleteShortcut(backspace);
+#if JUCE_MAC
+                const bool backspaceShould = true;
+#else
+                const bool backspaceShould = false;
+#endif
+                report.check(List::isDeleteShortcut(juce::KeyPress{juce::KeyPress::deleteKey}) && backspaceDeletes == backspaceShould &&
+                                 !List::isDeleteShortcut(juce::KeyPress{juce::KeyPress::deleteKey, juce::ModifierKeys::shiftModifier, 0}),
+                    std::format("#233: the track list deletes on Delete, on Backspace {}, and not with a modifier (Backspace deletes: {})",
+                        backspaceShould ? "too (macOS)" : "not (Windows)",
+                        backspaceDeletes));
+                const auto parsed = utils::parseFilterString(R"(artist:"the the" dusk)");
+                report.check(parsed.criteria.size() == 1 && parsed.criteria.front().value == "the the" && parsed.remainingText == "dusk",
+                    std::format("filter: a quoted field value and free text after it parse apart ({} criteria, rest '{}')",
+                        parsed.criteria.size(),
+                        parsed.remainingText));
+            }
+
             // --- T1: a shuffle permutes the selection among its own rows and moves nothing else ---
             {
                 const auto wsId = createSet("WsOrder T1", allIds);

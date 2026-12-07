@@ -118,6 +118,9 @@ namespace jucyaudio
             void mouseWheelMove(const juce::MouseEvent &event, const juce::MouseWheelDetails &wheel) override;
             void resized() override;
             bool keyPressed(const juce::KeyPress &key) override;
+            // Whether `key` asks to delete the selected rows: Delete, and on macOS also Backspace, the key labelled
+            // delete there. On Windows Backspace is the key that edits text, so it never offers to delete files.
+            static bool isDeleteShortcut(const juce::KeyPress &key);
 
             // DragAndDropTarget overrides
             bool isInterestedInDragSource(const SourceDetails &dragSourceDetails) override;

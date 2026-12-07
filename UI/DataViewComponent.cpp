@@ -48,8 +48,7 @@ namespace jucyaudio
 
         bool ScalableTableListBox::keyPressed(const juce::KeyPress &key)
         {
-            if ((key == juce::KeyPress::deleteKey || key == juce::KeyPress::backspaceKey)
-                && !key.getModifiers().isAnyModifierKeyDown())
+            if (isDeleteShortcut(key))
             {
                 if (auto *dataView = findParentComponentOfClass<DataViewComponent>())
                 {
@@ -61,6 +60,16 @@ namespace jucyaudio
             }
 
             return TableListBox::keyPressed(key);
+        }
+
+        bool ScalableTableListBox::isDeleteShortcut(const juce::KeyPress &key)
+        {
+#if JUCE_MAC
+            const bool deleteKey = key.getKeyCode() == juce::KeyPress::deleteKey || key.getKeyCode() == juce::KeyPress::backspaceKey;
+#else
+            const bool deleteKey = key.getKeyCode() == juce::KeyPress::deleteKey;
+#endif
+            return deleteKey && !key.getModifiers().isAnyModifierKeyDown();
         }
 
         bool ScalableTableListBox::isInterestedInDragSource(const SourceDetails &dragSourceDetails)

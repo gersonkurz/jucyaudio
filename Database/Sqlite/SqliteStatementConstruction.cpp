@@ -275,10 +275,25 @@ namespace jucyaudio
                 }
                 else if (criterion.op == "=" && !utils::isNumericField(criterion.fieldName))
                 {
-                    // String exact match with LIKE for case-insensitive
+                    // The whole field, case-insensitive. LIKE's own % and _ in the value are escaped, so
+                    // artist:"AC_DC" does not also match "AC/DC"; * is the wildcard, except in a quoted value.
+                    std::string pattern;
+                    for (const char c : criterion.value)
+                    {
+                        if (c == '*' && !criterion.literal)
+                        {
+                            pattern += '%';
+                            continue;
+                        }
+                        if (c == '%' || c == '_' || c == '\\')
+                        {
+                            pattern += '\\';
+                        }
+                        pattern += c;
+                    }
                     writer.append(columnName);
-                    writer.appendFormatted(" LIKE ?{}", m_paramIndex++);
-                    m_filterParams.push_back(criterion.value);
+                    writer.appendFormatted(" LIKE ?{} ESCAPE '\\'", m_paramIndex++);
+                    m_filterParams.push_back(pattern);
                 }
                 else
                 {

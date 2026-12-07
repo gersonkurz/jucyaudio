@@ -398,6 +398,7 @@ namespace jucyaudio
 
             // Enable keyboard focus for media keys
             setWantsKeyboardFocus(true);
+            juce::Desktop::getInstance().addFocusChangeListener(&m_focusLogger);
 
             // --- Application Commands and Menu ---
             m_commandManager.registerAllCommandsForTarget(this); // Register commands defined in this class
@@ -836,6 +837,7 @@ namespace jucyaudio
 #endif
 
             shutdownAudio(); // From AudioAppComponent
+            juce::Desktop::getInstance().removeFocusChangeListener(&m_focusLogger);
             // Remove listeners
             if (juce::MessageManager::getInstanceWithoutCreating() != nullptr) // Check if MM still exists
             {
@@ -852,9 +854,28 @@ namespace jucyaudio
             }
         }
 
+        void MainComponent::FocusLogger::globalFocusChanged(juce::Component *focused)
+        {
+            if (focused == nullptr)
+            {
+                spdlog::info("[Focus] nothing has the keyboard focus");
+                return;
+            }
+            const auto *parent = focused->getParentComponent();
+            spdlog::info(
+                "[Focus] {} '{}' (in {})", typeid(*focused).name(), focused->getName().toStdString(), parent != nullptr ? typeid(*parent).name() : "no parent");
+        }
+
         bool MainComponent::keyPressed(const juce::KeyPress &key)
         {
             const auto keyCode = key.getKeyCode();
+
+            // Ctrl/Cmd+F: the filter box, with its text selected.
+            if (key == juce::KeyPress{'f', juce::ModifierKeys::commandModifier, 0})
+            {
+                m_dynamicToolbar.focusFilter();
+                return true;
+            }
 
 // Windows media key virtual codes
 #ifdef _WIN32

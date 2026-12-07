@@ -237,6 +237,14 @@ namespace jucyaudio
             DataViewComponent m_dataViewComponent{*this};
             MixEditorComponent m_mixEditorComponent;
             DynamicToolbarComponent m_dynamicToolbar;
+
+            // Logs every change of keyboard focus, so a key that reached the wrong component can be traced to what
+            // took the focus.
+            struct FocusLogger final : juce::FocusChangeListener
+            {
+                void globalFocusChanged(juce::Component *focused) override;
+            };
+            FocusLogger m_focusLogger;
             NavigationPanelComponent m_navigationPanel;
             NavigationTree m_navigationTree;
 

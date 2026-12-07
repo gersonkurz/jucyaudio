@@ -148,7 +148,9 @@ namespace jucyaudio
             ///        markers, and keyboard focus back on the timeline. Public so the timeline's own edits that rebuild
             ///        it (removeAllTracksAfterSelected) refresh the same way - rebuilding destroys the focused track
             ///        component, and without focus inside the editor Ctrl+Z never reaches it (#85).
-            void populateTimeline(audio::MixProjectLoader* loader);
+            // fromBackground: the refresh after a background waveform load, which takes the keyboard focus only
+            // from inside the editor; any other call gives it to the timeline.
+            void populateTimeline(audio::MixProjectLoader *loader, bool fromBackground = false);
             void handlePasteTracks(const std::vector<database::MixTrack>& tracks, int position, bool before);
             void updatePlayhead();
 

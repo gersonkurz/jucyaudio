@@ -702,14 +702,14 @@ namespace jucyaudio
                                 // Cancelled: only part of the mix was examined, so the failure list is not a
                                 // verdict on anything. The task dialog already says what happened - reporting
                                 // on top of it would both stack dialogs and overstate what is known.
-                                self->populateTimeline(&currentLoader);
+                                self->populateTimeline(&currentLoader, true);
                                 return;
                             }
 
                             const auto outcome = self->removeUndecodableTracks(currentLoader, undecodableTrackIds);
 
                             // Now populate the timeline with loaded waveforms
-                            self->populateTimeline(&currentLoader);
+                            self->populateTimeline(&currentLoader, true);
 
                             if (outcome == RemovalOutcome::Removed)
                             {
@@ -1734,8 +1734,8 @@ namespace jucyaudio
             
             return requests;
         }
-        
-        void MixEditorComponent::populateTimeline(audio::MixProjectLoader* loader)
+
+        void MixEditorComponent::populateTimeline(audio::MixProjectLoader *loader, bool fromBackground)
         {
             if (!loader)
                 return;
@@ -1763,8 +1763,14 @@ namespace jucyaudio
             // Load markers for this mix
             loadMixMarkers();
 
-            // Ensure timeline has keyboard focus for playback controls
-            m_timeline.grabKeyboardFocus();
+            // The timeline takes the keyboard focus for its playback keys (Escape stops) - but a refresh after a
+            // background waveform load does not take it from outside the editor: the user may be typing in the
+            // filter box by then.
+            const auto *focused = juce::Component::getCurrentlyFocusedComponent();
+            if (!fromBackground || focused == nullptr || focused == this || isParentOf(focused))
+            {
+                m_timeline.grabKeyboardFocus();
+            }
         }
         
     } // namespace ui

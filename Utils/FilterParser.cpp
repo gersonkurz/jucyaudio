@@ -91,12 +91,15 @@ namespace jucyaudio
             return result;
         }
 
-        // Helper: Extract a token (non-whitespace, non-special)
+        // Helper: Extract a token: up to the next whitespace that is not inside double quotes, so that
+        // artist:"the the" is one token.
         static std::string extractToken(const std::string& str, size_t& pos)
         {
             std::string token;
-            while (pos < str.length() && !std::isspace(static_cast<unsigned char>(str[pos])))
+            bool quoted = false;
+            while (pos < str.length() && (quoted || !std::isspace(static_cast<unsigned char>(str[pos]))))
             {
+                quoted = str[pos] == '"' ? !quoted : quoted;
                 token += str[pos];
                 ++pos;
             }
@@ -166,6 +169,15 @@ namespace jucyaudio
             }
 
             criterion.fieldName = fieldName;
+
+            // A quoted value is taken as it is, spaces included: field:"two words" matches exactly that.
+            if (valueStr.size() >= 2 && valueStr.front() == '"' && valueStr.back() == '"')
+            {
+                criterion.op = "=";
+                criterion.value = valueStr.substr(1, valueStr.size() - 2);
+                criterion.literal = true;
+                return !criterion.value.empty() && (!isNumericField(fieldName) || isValidNumericValue(criterion.value));
+            }
 
             // Check for range operator (..)
             const auto rangePos = valueStr.find("..");
