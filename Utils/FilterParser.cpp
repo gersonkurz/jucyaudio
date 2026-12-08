@@ -70,22 +70,21 @@ namespace jucyaudio
             std::string result;
             while (pos < str.length())
             {
+                if (str[pos] == '"' && pos + 1 < str.length() && str[pos + 1] == '"')
+                {
+                    // A doubled quote is a quote inside the phrase, as FTS5 reads it: "foo""bar" is one phrase (#234).
+                    result += '"';
+                    pos += 2;
+                    continue;
+                }
                 if (str[pos] == '"')
                 {
                     ++pos;  // Skip closing quote
                     return result;
                 }
-                if (str[pos] == '\\' && pos + 1 < str.length())
-                {
-                    ++pos;  // Skip escape char
-                    result += str[pos];  // Add escaped char
-                    ++pos;
-                }
-                else
-                {
-                    result += str[pos];
-                    ++pos;
-                }
+                // A backslash is kept: FTS5 has no backslash escape, and "Music\Autechre" is a path (#234).
+                result += str[pos];
+                ++pos;
             }
             // Unclosed quote - return what we have
             return result;
@@ -262,9 +261,12 @@ namespace jucyaudio
                     {
                         remainingTokens += " ";
                     }
-                    // Re-add quotes so FTS5 can do phrase search
+                    // Re-add quotes so FTS5 can do phrase search; a quote inside the phrase is doubled again.
                     remainingTokens += "\"";
-                    remainingTokens += quotedStr;
+                    for (const char c : quotedStr)
+                    {
+                        remainingTokens += c == '"' ? std::string{"\"\""} : std::string{c};
+                    }
                     remainingTokens += "\"";
                     continue;
                 }

@@ -10,6 +10,7 @@
 #include <Database/Sqlite/SqliteAlbumManager.h>
 #include <Database/Sqlite/SqliteWorkingSetManager.h>
 #include <Utils/AssortedUtils.h>
+#include <Utils/FilterParser.h>
 #include <Utils/StringWriter.h>
 #include <algorithm> // For std::reverse
 #include <cassert>   // For assert
@@ -5112,16 +5113,34 @@ CREATE TABLE MixUndoHistory (
                 return result;
             }
 
-            // Build FTS query to get folders containing matching tracks
-            StringWriter sql;
-            sql.append("SELECT DISTINCT t.folder_id FROM Tracks t "
-                      "INNER JOIN TracksSearchFTS ON t.track_id = TracksSearchFTS.rowid "
-                      "WHERE TracksSearchFTS MATCH ?");
+            // The search string is read as the track list reads it (LibraryNode::setSearchTerms): field filters such as
+            // artist:Autechre become conditions, the rest goes to FTS5. Passed whole to FTS5, a field filter was a
+            // query on a column the search table does not have, and the search failed (#234). Offline tracks count,
+            // as they did when this was an FTS-only query.
+            const auto parsed = utils::parseFilterString(searchTerms[0]);
+            TrackQueryArgs args;
+            args.columns = {"folder_id"};
+            args.usePaging = false;
+            args.includeOffline = true;
+            args.filterCriteria = parsed.criteria;
+            if (!parsed.remainingText.empty())
+            {
+                args.searchTerms = {parsed.remainingText};
+            }
+            if (args.searchTerms.empty() && args.filterCriteria.empty())
+            {
+                // Only spaces: no search, so no set. An empty set would be a search without a match, and every
+                // folder would be dimmed (#234).
+                return std::nullopt;
+            }
 
-            SqliteStatement stmt{m_db, sql.asString()};
-
-            // For FTS5, we pass the entire search string as a single term
-            stmt.addParam(searchTerms[0]);
+            SqliteStatement stmt{m_db};
+            SqliteStatementConstruction construction{stmt};
+            if (!construction.createSelectStatement(args))
+            {
+                spdlog::error("getFoldersContainingMatchingTracks could not build its query: {}", m_db.getLastError());
+                return std::nullopt;
+            }
 
             // Collect all folder IDs directly containing matching tracks
             std::unordered_set<FolderId> directFolders;

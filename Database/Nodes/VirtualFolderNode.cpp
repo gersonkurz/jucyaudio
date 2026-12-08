@@ -371,7 +371,8 @@ namespace jucyaudio
 
                         // Check if folder should be grayed out due to filter. The terms are read in
                         // place: getCurrentSearchTerms() returns a copy, and this runs per painted cell (#142).
-                        if (!m_queryArgs.searchTerms.empty() && m_visibleFolderIds && !m_visibleFolderIds->contains(childFolder.folderId))
+                        // The terms as typed, not the FTS part of them: artist:X alone leaves no FTS terms (#234).
+                        if (!m_folderSearchTerms.empty() && m_visibleFolderIds && !m_visibleFolderIds->contains(childFolder.folderId))
                         {
                             info.state = RenderState::Subdued;
                         }

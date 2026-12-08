@@ -7475,6 +7475,126 @@ namespace jucyaudio
                         sizeOf(foldersBefore),
                         sizeOf(foldersAfter)));
 
+                // #234: a field filter is read as the track list reads it. One track gets an artist no other track has; its
+                // folder, with the ancestors, is what artist: finds. Before, the whole string went to FTS5, which has no
+                // artist column, and every field filter failed.
+                {
+                    const auto tracksForFilter = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    const bool haveTrack = !tracksForFilter.empty();
+                    const TrackId filterTrack = haveTrack ? tracksForFilter.begin()->second.trackId : TrackId{0};
+                    const FolderId filterFolder = haveTrack ? tracksForFilter.begin()->second.folderId : FolderId{0};
+                    const std::string artistBefore = haveTrack ? tracksForFilter.begin()->second.artist_name : std::string{};
+                    const bool renamed =
+                        haveTrack && connection.execute(std::format("UPDATE Tracks SET artist_name = 'Zorblaxfilter' WHERE track_id = {};", filterTrack));
+                    const auto &tracks = theTrackLibrary.getTrackDatabase();
+                    const auto byArtist = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter"});
+                    const auto byArtistAndText = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter selftest"});
+                    const auto byArtistNoText = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter zzqxjnomatchselftest"});
+                    const auto byOtherArtist = tracks.getFoldersContainingMatchingTracks({"artist:Nosuchartistzq"});
+                    std::unordered_set<FolderId> expected{filterFolder};
+                    for (const auto parent : theTrackLibrary.getFolderDatabase().getParentSet(filterFolder))
+                    {
+                        expected.insert(parent);
+                    }
+                    report.check(renamed && byArtist == expected && byArtistAndText == expected && byArtistNoText && byArtistNoText->empty() && byOtherArtist &&
+                                     byOtherArtist->empty(),
+                        std::format("#234: a folder search reads field filters: artist: finds the track's folder and its ancestors, with or without "
+                                    "matching text, and no folder when nothing matches (artist {} of {} expected, with text {}, with other text {}, "
+                                    "other artist {})",
+                            sizeOf(byArtist),
+                            expected.size(),
+                            sizeOf(byArtistAndText),
+                            sizeOf(byArtistNoText),
+                            sizeOf(byOtherArtist)));
+
+                    // #234: the folder rows of a folder node follow a field-only search too. That search leaves the
+                    // node no FTS terms, and the rows read those to decide whether a search is active.
+                    {
+                        const auto rootInfoForRows = theTrackLibrary.getFolderDatabase().getFolderById(rootFolderId);
+                        INavigationNode *rowsNode = rootInfoForRows ? new VirtualFolderNode{nullptr, *rootInfoForRows} : nullptr;
+                        EnsureNodeIsReleased releaseRowsNode{rowsNode};
+                        const bool searched = rowsNode && rowsNode->setSearchTerms({"artist:Zorblaxfilter"});
+                        const auto children = theTrackLibrary.getFolderDatabase().getChildFolders(rootFolderId);
+                        int accented{0};
+                        int dimmed{0};
+                        int wrong{0};
+                        for (RowIndex_t row = 0; searched && row <= static_cast<RowIndex_t>(children.size()); ++row)
+                        {
+                            const auto info = rowsNode->getCellRenderInfo(row, 0);
+                            for (const auto &child : children)
+                            {
+                                if (info.text == "📁 " + child.name)
+                                {
+                                    const bool shouldBeBright = expected.contains(child.folderId);
+                                    const bool isBright = info.state != RenderState::Subdued;
+                                    (isBright ? accented : dimmed) += 1;
+                                    wrong += shouldBeBright == isBright ? 0 : 1;
+                                }
+                            }
+                        }
+                        report.check(searched && accented >= 1 && dimmed >= 1 && wrong == 0 && accented + dimmed == static_cast<int>(children.size()),
+                            std::format("#234: with artist: alone, a folder node shows the child that holds the track bright and dims the others "
+                                        "({} children, {} bright, {} dimmed, {} wrong)",
+                                children.size(),
+                                accented,
+                                dimmed,
+                                wrong));
+                    }
+
+                    // #234: a filter of spaces is no search: no folder set, nothing dimmed, no shared folder filter.
+                    {
+                        INavigationNode *spacesOverview = new VirtualFoldersOverview{nullptr};
+                        EnsureNodeIsReleased releaseSpacesOverview{spacesOverview};
+                        const std::vector<std::string> spaces{"   "};
+                        const auto bySpaces = tracks.getFoldersContainingMatchingTracks(spaces);
+                        const bool searched = spacesOverview->setSearchTerms(spaces);
+                        const bool offersNone = spacesOverview->getFoldersMatchingSearch() == nullptr;
+                        const bool rootBright = spacesOverview->getCellRenderInfo(0, 0).state != RenderState::Subdued;
+                        theTrackLibrary.setFolderFilter(spaces, spacesOverview->getFoldersMatchingSearch());
+                        const bool noFilter = !theTrackLibrary.hasFolderFilter();
+                        report.check(!bySpaces && searched && offersNone && rootBright && noFilter,
+                            std::format("#234: a filter of spaces dims no folder (set {}, offers none {}, root bright {}, shared filter cleared {})",
+                                sizeOf(bySpaces),
+                                offersNone,
+                                rootBright,
+                                noFilter));
+                    }
+
+                    // #234: a quote doubled inside a phrase is part of the phrase, as FTS5 reads it, not the end of one
+                    // phrase and the start of the next. "zorblaxa""quixb" is the phrase zorblaxa quixb, in that order.
+                    {
+                        const bool renamedForPhrase =
+                            haveTrack && connection.execute(std::format("UPDATE Tracks SET artist_name = 'Zorblaxa Quixb' WHERE track_id = {};", filterTrack));
+                        const auto parsedPhrase = utils::parseFilterString(R"("zorblaxa""quixb")");
+                        const auto inOrder = tracks.getFoldersContainingMatchingTracks({R"("zorblaxa""quixb")"});
+                        const auto reversed = tracks.getFoldersContainingMatchingTracks({R"("quixb""zorblaxa")"});
+                        report.check(
+                            renamedForPhrase && parsedPhrase.remainingText == R"("zorblaxa""quixb")" && inOrder == expected && reversed && reversed->empty(),
+                            std::format("#234: a doubled quote stays inside its phrase (parsed '{}'; in order {} of {}, reversed {})",
+                                parsedPhrase.remainingText,
+                                sizeOf(inOrder),
+                                expected.size(),
+                                sizeOf(reversed)));
+
+                        // A backslash in a phrase is a separator to FTS5, as in a quoted Windows path; the parser keeps
+                        // it. Dropped, "zorblaxa\quixb" would be the one word zorblaxaquixb and match nothing.
+                        const auto parsedPath = utils::parseFilterString(R"("zorblaxa\quixb")");
+                        const auto byPath = tracks.getFoldersContainingMatchingTracks({R"("zorblaxa\quixb")"});
+                        report.check(renamedForPhrase && parsedPath.remainingText == R"("zorblaxa\quixb")" && byPath == expected,
+                            std::format("#234: a backslash stays in a quoted phrase, as in a path (parsed '{}'; {} of {})",
+                                parsedPath.remainingText,
+                                sizeOf(byPath),
+                                expected.size()));
+                    }
+                    if (renamed)
+                    {
+                        SqliteStatement restore{connection, "UPDATE Tracks SET artist_name = ? WHERE track_id = ?;"};
+                        restore.addParam(artistBefore);
+                        restore.addParam(filterTrack);
+                        std::ignore = restore.execute();
+                    }
+                }
+
                 // #148: a filter change in the Folders view ran that search twice, once in the node and once in
                 // TrackLibrary::setFolderFilter. The node now hands its answer on, and setFolderFilter keeps what
                 // it is given.
@@ -7519,10 +7639,10 @@ namespace jucyaudio
                             kept,
                             cleared));
 
-                    // #201: a search without a match is an empty set, a search that failed is none. An unterminated
-                    // string is an FTS5 syntax error.
+                    // #201: a search without a match is an empty set, a search that failed is none. A trailing AND is
+                    // an FTS5 syntax error; the filter parser passes it through (it closes an unterminated quote, #234).
                     const std::vector<std::string> noMatch{"zzqxjnomatchselftest"};
-                    const std::vector<std::string> broken{"\"unterminated"};
+                    const std::vector<std::string> broken{"selftest AND"};
                     const auto noMatchFolders = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(noMatch);
                     const auto brokenFolders = theTrackLibrary.getTrackDatabase().getFoldersContainingMatchingTracks(broken);
                     const auto overviewNoMatch = setOf(overview, noMatch);
