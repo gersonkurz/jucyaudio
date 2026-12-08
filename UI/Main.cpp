@@ -164,26 +164,6 @@ namespace jucyaudio
                 JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(MainWindow)
             };
 
-            std::filesystem::path getThemesDirectoryPath() const
-            {
-                // This gets the directory containing the executable or the .app bundle
-                auto appFile = juce::File::getSpecialLocation(juce::File::currentApplicationFile);
-
-                juce::File themesDir;
-#if JUCE_MAC
-                // On macOS, it's in Contents/Resources inside the bundle
-                themesDir = appFile.getChildFile("Contents").getChildFile("Resources").getChildFile("themes");
-#elif JUCE_WINDOWS
-                // On Windows, we placed it next to the executable's directory
-                themesDir = appFile.getSiblingFile("themes");
-#else
-                // Linux fallback
-                themesDir = appFile.getSiblingFile("themes");
-#endif
-
-                return themesDir.getFullPathName().toStdString();
-            }
-
             //==============================================================================
             void initialise([[maybe_unused]] const juce::String &commandLine) override
             {
@@ -325,8 +305,8 @@ namespace jucyaudio
                     backupManager.performBackupCheck(config::theSettings, dbPath, false, dryRunPruning);
                 }
 
-                theThemeManager.initialize(getThemesDirectoryPath(), config::theSettings.uiSettings.theme.get());
-                
+                theThemeManager.initialize(ThemeManager::bundledThemesDirectory(), config::theSettings.uiSettings.theme.get());
+
                 if (theTrackLibrary.initialise(dbPath))
                 {
                     spdlog::info("TrackLibrary initialised successfully");

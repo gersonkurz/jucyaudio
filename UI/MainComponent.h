@@ -274,8 +274,6 @@ namespace jucyaudio
             bool m_equalizerEnabled{true}; // Whether EQ processing is active
             bool m_reverbEnabled{true}; // Whether reverb processing is active
 
-            std::filesystem::path getThemesDirectoryPath() const;
-
             // Layout parameters
             int m_navPanelWidth{250};        // << NEW: Current width of the navigation panel
             const int m_dividerThickness{5}; // << NEW: Thickness of the divider bar

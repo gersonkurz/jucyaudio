@@ -219,7 +219,7 @@ set(SPDLOG_INSTALL OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     tomlplusplus
     GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git
-    GIT_TAG v3.4.0
+    GIT_TAG v3.5.1
     GIT_SHALLOW TRUE
     EXCLUDE_FROM_ALL
 )
@@ -228,7 +228,7 @@ FetchContent_Declare(
 FetchContent_Declare(
     taglib
     GIT_REPOSITORY https://github.com/taglib/taglib.git
-    GIT_TAG v2.3.1
+    GIT_TAG v2.3.2
     GIT_SHALLOW TRUE
     EXCLUDE_FROM_ALL
 )
@@ -266,7 +266,7 @@ endif()
 FetchContent_Declare(
     projectm
     GIT_REPOSITORY https://github.com/projectM-visualizer/projectm.git
-    GIT_TAG v4.1.7
+    GIT_TAG v4.1.8
     GIT_SHALLOW TRUE
     EXCLUDE_FROM_ALL
 )

@@ -30,6 +30,9 @@ namespace jucyaudio
             
             void initialize(const std::filesystem::path &themesFolderPath, const std::string& currentThemeName);
 
+            // Where the themes shipped with the app are: inside the bundle on macOS, next to the executable elsewhere.
+            static std::filesystem::path bundledThemesDirectory();
+
             void applyCurrentTheme(juce::LookAndFeel_V4& lookAndFeel, juce::Component* pComponent)
             {
                 applyTheme(lookAndFeel, m_currentThemeIndex, pComponent);

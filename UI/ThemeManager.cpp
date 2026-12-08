@@ -314,6 +314,20 @@ namespace jucyaudio
             return theme;
         }
 
+        std::filesystem::path ThemeManager::bundledThemesDirectory()
+        {
+            // This gets the directory containing the executable or the .app bundle
+            const auto appFile = juce::File::getSpecialLocation(juce::File::currentApplicationFile);
+#if JUCE_MAC
+            // On macOS, it's in Contents/Resources inside the bundle
+            const auto themesDir = appFile.getChildFile("Contents").getChildFile("Resources").getChildFile("themes");
+#else
+            // On Windows (and Linux), next to the executable
+            const auto themesDir = appFile.getSiblingFile("themes");
+#endif
+            return themesDir.getFullPathName().toStdString();
+        }
+
         void ThemeManager::initialize(const std::filesystem::path &themesFolderPath, const std::string &currentThemeName)
         {
             m_availableThemes.clear();

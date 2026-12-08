@@ -67,6 +67,7 @@
 #include <Audio/Plugins/PluginChain.h>
 #include <Audio/Reverb.h>
 #include <UI/ConfirmBox.h>
+#include <UI/ThemeManager.h>
 #include <UI/CreateWorkingSetDialogComponent.h>
 #include <UI/DataViewComponent.h>
 #include <UI/DatabaseRestoreTask.h>
@@ -9967,6 +9968,28 @@ namespace jucyaudio
                 }
 
                 config::theSettings.uiSettings.showOfflineTracks.set(offlineShownBefore);
+            }
+
+            // Every bundled theme loads; they are base16 .yaml files, read through fkYAML (a .toml one would go through
+            // toml++). The self test exits before the app loads them, so nothing else here parses a theme. Loaded as
+            // the app loads them, from ThemeManager::bundledThemesDirectory; initialize leaves out a file
+            // that does not load, so the count of loaded themes is compared with the count of theme files.
+            {
+                const auto themesPath = ui::ThemeManager::bundledThemesDirectory();
+                size_t themeFiles{0};
+                std::error_code ec;
+                for (const auto &entry : std::filesystem::directory_iterator{themesPath, ec})
+                {
+                    const auto ext = entry.path().extension().string();
+                    themeFiles += entry.is_regular_file() && (ext == ".yaml" || ext == ".yml" || ext == ".toml") ? 1 : 0;
+                }
+                if (!ec)
+                {
+                    ui::theThemeManager.initialize(themesPath, "");
+                }
+                const auto loaded = ui::theThemeManager.getAvailableThemes().size();
+                report.check(
+                    !ec && themeFiles > 0 && loaded == themeFiles, std::format("every bundled theme loads ({} of {} theme files)", loaded, themeFiles));
             }
 
             writeResultsFile(resultsPath, "jucyaudio scan self test", report);
