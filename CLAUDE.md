@@ -136,7 +136,7 @@ Pointing the app at a scratch DB via `JUCYAUDIO_CONFIG` is the safe way to test 
 
 `Database/TrackLibrary.*` is the central library/DB entrypoint; everything in `Database/Sqlite/` sits behind interfaces in `Database/Includes/`.
 
-- `Folders` table has `parent_id` and a cached `path` column for hierarchy.
+- `Folders` table has `parent_id`, the folder's own `name`, its full path normalised for case-insensitive lookup in `root_path` (every folder, not only roots), and the same path with its case on disk in `actual_path` (schema v15 on).
 - `Tracks` table stores only `filename` and `folder_id`.
 - Case-insensitive lookups via `normalizeForCache()` in `Utils/AssortedUtils.h` (uses platform-native Unicode APIs).
 - In-memory cache built on startup for instant navigation.
@@ -230,12 +230,19 @@ editing is `convergenceSqlStatements`, if the rung's objects are not also added 
 
 ## Companion tooling
 
-Separate `uv`/Python projects, not part of the C++ build:
+Separate projects, not part of the C++ build and not shipped with the app:
 
 - `scripts/refcountd/` - parses spdlog output for unbalanced `retain()`/`release()` pairs. The first thing to reach for when debugging the manual refcounting in the navigation node system.
 - `jucyaudio-python/` - read-only Python access to the jucyaudio SQLite DB (`JucyAudioDB` in `src/jucyaudio/db.py`, pydantic models in `models.py`). Handy for ad-hoc library queries without touching the app.
+- `tools/doihave/` - a Go command-line tool that answers "do I already have this artist or album?": it
+  matches every word typed as the start of a word in artist, album artist, album and track title,
+  ignoring case and diacritics, and prints one table row per track with its folder (`-a` artist tags,
+  `-l` album titles, `-t` track titles, combinable; `*` and `?` wildcards; `-x` a whole field). Reads
+  the library read-only, in one transaction.
+  One static binary per platform: `go build` in its directory (pure-Go SQLite, no cgo), `go test` for
+  its checks.
 
-Run either with `uv run` from its own directory.
+Run the two Python projects with `uv run` from their own directory.
 
 ## For AI Assistants
 

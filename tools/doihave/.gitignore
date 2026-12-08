@@ -1,0 +1,4 @@
+doihave
+doihave.exe
+# The root .gitignore excludes *.mod; this one is the module manifest.
+!go.mod
