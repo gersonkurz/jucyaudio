@@ -60,6 +60,9 @@ working. So: **arm64 if you use no plugins or have ARM64 ones, x64 if your plugi
 Both are the same product to Windows Installer — they share an upgrade code — so install one or the
 other, not both.
 
+*Erratum (2026-12-08):* the x64 build runs on Windows on ARM only on Windows 11, which emulates x64
+applications. Windows 10 on ARM emulates x86 only, so there only the arm64 build runs.
+
 ---
 
 ## Upgrading from 1.0.0
