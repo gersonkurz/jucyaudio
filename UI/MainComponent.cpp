@@ -46,6 +46,7 @@
 #include <Utils/LoggingUtils.h>
 #include <Utils/UiUtils.h>
 #include <algorithm>
+#include <charconv>
 #include <format>
 #include <random>
 #include <spdlog/spdlog.h>
@@ -1353,19 +1354,29 @@ namespace jucyaudio
             {
                 return state;
             }
+            // A coordinate no display could hold makes the state unusable, and the window is centred as for any
+            // other. Checked on the text, before anything converts it: JUCE converts with atoi, which is undefined
+            // for a value an int cannot hold (#243), and adding the frame to an extreme value would overflow, here
+            // and in restoreWindowStateFromString, which adds it too (#242). Text that is not a number at all is
+            // left to getIntValue, which reads it as JUCE does.
+            constexpr std::int64_t beyondAnyDisplay{1'000'000};
+            for (int i = first; i < first + 4; ++i)
+            {
+                const auto text = tokens[i].toStdString();
+                // A plus sign as atoi reads it: only directly before a digit. "+-5" is 0 there, as here.
+                const bool plus = text.size() > 1 && text[0] == '+' && text[1] >= '0' && text[1] <= '9';
+                const auto number = std::string_view{text}.substr(plus ? 1 : 0);
+                std::int64_t value{};
+                const auto [end, ec] = std::from_chars(number.data(), number.data() + number.size(), value);
+                if (ec == std::errc::result_out_of_range || (ec == std::errc{} && (value > beyondAnyDisplay || value < -beyondAnyDisplay)))
+                {
+                    return {};
+                }
+            }
             const juce::Rectangle<int> saved{
                 tokens[first].getIntValue(), tokens[first + 1].getIntValue(), tokens[first + 2].getIntValue(), tokens[first + 3].getIntValue()};
-            // Before any arithmetic: adding the frame to the extreme values a damaged state can hold would overflow,
-            // here and in restoreWindowStateFromString, which adds it too. A rectangle no display could hold is
-            // therefore no usable state at all, and the window is centred as for any other (#242). An empty one is
-            // refused by restoreWindowStateFromString before it adds anything, and one at the minimum without its
-            // frame is at the minimum with it.
-            constexpr int beyondAnyDisplay{1'000'000};
-            if (std::abs(static_cast<int64_t>(saved.getX())) > beyondAnyDisplay || std::abs(static_cast<int64_t>(saved.getY())) > beyondAnyDisplay ||
-                saved.getWidth() > beyondAnyDisplay || saved.getHeight() > beyondAnyDisplay)
-            {
-                return {};
-            }
+            // An empty rectangle is refused by restoreWindowStateFromString before it adds anything, and one at the
+            // minimum without its frame is at the minimum with it.
             if (saved.isEmpty() || (saved.getWidth() >= minimumWindowWidth && saved.getHeight() >= minimumWindowHeight))
             {
                 return state;

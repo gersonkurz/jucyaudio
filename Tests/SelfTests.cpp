@@ -18697,6 +18697,13 @@ namespace jucyaudio
                     expectFitted("fs 0 0 2147483647 0", "", "an empty one no display could hold is no usable state either", juce::BorderSize<int>{31, 8, 8, 8});
                     // #242: and is no usable state at all, so that JUCE does not add its frame to it either.
                     expectFitted("0 0 2147483647 10", "", "a rectangle no display could hold is no usable state", juce::BorderSize<int>{31, 8, 8, 8});
+                    // #243: nor is one whose coordinates an int cannot hold, refused before anything converts them.
+                    expectFitted("0 0 2147483648 10", "", "a width beyond the range of an int is no usable state");
+                    expectFitted("fs +99999999999999999999 0 900 600", "", "a signed x beyond any integer is no usable state");
+                    expectFitted("-1000001 0 900 600", "", "an x just beyond any display is no usable state");
+                    expectFitted("-1000000 0 900 600", "-1000000 0 900 600", "an x at the limit is still a state");
+                    // A plus sign not followed by a digit makes the token no number for atoi, which reads it as 0.
+                    expectFitted("+-1000001 0 900 600", "+-1000001 0 900 600", "a malformed signed x is read as JUCE reads it");
                     // Moved, not shrunk: a window wider than its display keeps its width and its x, and only grows.
                     expectFitted("100 100 2200 300", "100 100 2200 500", "a window spanning both displays keeps its width");
                     // The minimum includes the native frame, as the resize limit applies it, and the frame stays on the
