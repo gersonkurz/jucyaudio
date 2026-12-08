@@ -19239,10 +19239,17 @@ namespace jucyaudio
 
                     // The same through a real window with a native title bar, as the main window is restored: on the
                     // desktop and hidden, then shown. Its outer bounds have to be at least the minimum and on the
-                    // display, for the state as saved and, maximised, once it is restored. Windows only: there
-                    // maximising and restoring are synchronous, while macOS animates both asynchronously. And only on a
-                    // display that can hold the minimum with its frame, so that a small one is not reported as a defect.
+                    // display, for the state as saved and, on Windows, maximised once it is restored. On macOS a state
+                    // saved maximised restores into native full screen, which animates into a Space of its own
+                    // asynchronously, so there only the windowed state is restored. AppKit itself grows a restored window
+                    // to its minimum and keeps it on the display, so on macOS this checks the outcome; it passes there
+                    // without fitWindowStateToMinimum too. And only on a display that can hold the minimum with its
+                    // frame, so that a small one is not reported as a defect.
 #if JUCE_WINDOWS
+                    constexpr std::array restoreMaximised{false, true};
+#else
+                    constexpr std::array restoreMaximised{false};
+#endif
                     const auto *display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
                     juce::DocumentWindow native{"selftest-180", juce::Colours::black, juce::DocumentWindow::allButtons};
                     native.setUsingNativeTitleBar(true);
@@ -19265,7 +19272,7 @@ namespace jucyaudio
                     }
                     else
                     {
-                        for (const bool maximised : {false, true})
+                        for (const bool maximised : restoreMaximised)
                         {
                             // 320 x 300 inside the frame, flush with the display's right edge, as a version without a
                             // minimum could save it.
@@ -19300,9 +19307,6 @@ namespace jucyaudio
                     // JUCE never adds its frame to it.
                     report.check(!MainComponent::restoreWindowState(native, "0 0 2147483647 10"),
                         "#242: restoring the main window from a rectangle no display could hold is refused");
-#else
-                    report.note("#180: the real-window restore check runs on Windows only (macOS maximises asynchronously)");
-#endif
                 }
 
                 // #73: the splash decodes its logo from the embedded JPEG and takes the logo's size, 1024 x 800 as before
