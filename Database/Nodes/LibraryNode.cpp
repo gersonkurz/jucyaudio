@@ -404,7 +404,7 @@ namespace jucyaudio
             case Column::BPM:
                 if (track->bpm.has_value())
                 {
-                    return std::format("{:.2f}", track->bpm.value() / 100.0);
+                    return std::format("{:.2f}", static_cast<double>(track->bpm.value()) / BPM_NORMALIZATION);
                 }
                 return "-";
             case Column::Key:

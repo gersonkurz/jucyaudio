@@ -352,6 +352,7 @@ namespace jucyaudio
                                       "\n"
                                       "Numeric fields - compare or range:\n"
                                       "  bpm:120   bpm:>120   year:<2000   year:1990..1995\n"
+                                      "  bpm:120 is 120.00 to 120.99; bpm:120.5 is exactly 120.5\n"
                                       "\n"
                                       "Fields:\n"
                                       "  artist, album, album_artist, title, year, bpm, key,\n"

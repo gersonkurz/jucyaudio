@@ -7,13 +7,68 @@
 #include <Utils/AssortedUtils.h>
 #include <Utils/FilterParser.h>
 #include <spdlog/spdlog.h>
+#include <algorithm>
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace jucyaudio
 {
     namespace database
     {
+        namespace
+        {
+            struct CentiBpm
+            {
+                std::int64_t floor; // the value times 100, rounded down
+                bool exact;         // no non-zero digit past the second decimal
+            };
+
+            // A filter value as FilterParser accepts it - optional minus, digits, optional point and digits - in
+            // centi-BPM, without floating point. Nothing if it holds no digit. Magnitudes beyond any BPM are clamped,
+            // which compares the same against every stored value and cannot overflow.
+            std::optional<CentiBpm> toCentiBpm(std::string_view text)
+            {
+                constexpr std::int64_t clamp{1'000'000'000'000};
+                const bool negative = text.starts_with('-');
+                text.remove_prefix(negative ? 1 : 0);
+                std::int64_t magnitude{0};
+                bool exact{true};
+                bool anyDigit{false};
+                int decimals{-1}; // -1 before the point
+                for (const char c : text)
+                {
+                    if (c == '.')
+                    {
+                        if (decimals >= 0)
+                            return std::nullopt;
+                        decimals = 0;
+                        continue;
+                    }
+                    if (c < '0' || c > '9')
+                        return std::nullopt;
+                    anyDigit = true;
+                    if (decimals < 0)
+                        magnitude = std::min(magnitude * 10 + (c - '0'), clamp);
+                    else if (decimals < 2)
+                    {
+                        magnitude = magnitude * 10 + (c - '0');
+                        ++decimals;
+                    }
+                    else if (c != '0')
+                        exact = false;
+                }
+                if (!anyDigit)
+                    return std::nullopt;
+                for (int i = std::max(decimals, 0); i < 2; ++i)
+                    magnitude *= 10;
+                // Rounded down: -1.234 is -123.4, whose floor is -124.
+                return CentiBpm{negative ? -magnitude - (exact ? 0 : 1) : magnitude, exact};
+            }
+        } // namespace
+
         SqliteStatementConstruction::SqliteStatementConstruction(SqliteStatement &stmt)
             : m_stmt(stmt),
               m_paramIndex(1)
@@ -262,6 +317,38 @@ namespace jucyaudio
                 // Build the SQL condition using parameterized placeholders
                 writer.append(whereAdded ? " AND " : " WHERE ");
                 whereAdded = true;
+
+                // BPM is typed as shown, 120 or 120.5, and stored in centi-BPM (#239). The typed decimal is turned
+                // into integer bounds here, exactly: scaled as a real number, 130.02 is 13002.000000000002 and
+                // would miss a stored 13002. The column stays bare, so its index is used. bpm:120 is every BPM
+                // shown as 120.xx, since an exact match on the stored value would almost never hit; a decimal
+                // value, the comparisons and the range compare the BPM as a number.
+                if (columnName == "bpm")
+                {
+                    const auto low = toCentiBpm(criterion.value);
+                    const auto high = criterion.op == ".." ? toCentiBpm(criterion.value2) : low;
+                    if (!low || !high)
+                    {
+                        writer.append("0 = 1"); // bpm:. has no number in it, and matches nothing
+                        continue;
+                    }
+                    // floor is the typed value times 100, rounded down; ceiling rounded up.
+                    const auto floor = low->floor;
+                    const auto ceiling = low->exact ? floor : floor + 1;
+                    if (criterion.op == "=" && criterion.value.find('.') == std::string::npos)
+                        writer.append(std::format("bpm >= {} AND bpm < {}", floor, floor + BPM_NORMALIZATION));
+                    else if (criterion.op == "=")
+                        writer.append(low->exact ? std::format("bpm = {}", floor) : std::string{"0 = 1"});
+                    else if (criterion.op == ">")
+                        writer.append(std::format("bpm > {}", floor));
+                    else if (criterion.op == ">=" || criterion.op == "<")
+                        writer.append(std::format("bpm {} {}", criterion.op, ceiling));
+                    else if (criterion.op == "<=")
+                        writer.append(std::format("bpm <= {}", floor));
+                    else
+                        writer.append(std::format("bpm BETWEEN {} AND {}", ceiling, high->floor));
+                    continue;
+                }
 
                 if (criterion.op == "..")
                 {

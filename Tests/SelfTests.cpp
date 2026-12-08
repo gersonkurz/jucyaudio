@@ -22784,6 +22784,45 @@ namespace jucyaudio
                 expect(R"(artist:"the the*")", {0, 1, 2});
                 expect(R"(artist:"* *")", {0, 1, 2, 6});
 
+                // #239: bpm: is typed as the BPM is shown, and stored in centi-BPM. The same tracks get 0 (never
+                // analysed), 120, 120.34, 120.99, 121, 130.02 and no BPM. 130.02 times 100 is not 13002 in floating
+                // point.
+                const std::vector<std::optional<int64_t>> centiBpm{0, 12000, 12034, 12099, 12100, 13002, std::nullopt};
+                bool bpmSet = taggedAll;
+                for (size_t i = 0; bpmSet && i < centiBpm.size(); ++i)
+                {
+                    SqliteStatement stmt{direct, "UPDATE Tracks SET bpm = ? WHERE track_id = ?;"};
+                    centiBpm[i] ? stmt.addParam(*centiBpm[i]) : stmt.addNullParam();
+                    stmt.addParam(tagged[i]);
+                    bpmSet = stmt.execute();
+                }
+                report.check(bpmSet, "filter: the seven fixture tracks are given BPMs");
+                expect("bpm:>120", {2, 3, 4, 5});
+                expect("bpm:>=120", {1, 2, 3, 4, 5});
+                expect("bpm:120", {1, 2, 3});
+                expect("bpm:120.34", {2});
+                expect("bpm:<=90", {0});
+                expect("bpm:<100", {0});
+                expect("bpm:120..121", {1, 2, 3, 4});
+                // Not rounded: a threshold between two stored values keeps its place, and a decimal that is not a
+                // stored value matches nothing.
+                expect("bpm:>120.339", {2, 3, 4, 5});
+                expect("bpm:<120.341", {0, 1, 2});
+                expect("bpm:120.341", {});
+                expect("bpm:130.02", {5});
+                expect("bpm:<130.02", {0, 1, 2, 3, 4});
+                expect("bpm:<=130.02", {0, 1, 2, 3, 4, 5});
+                expect("bpm:>=130.02", {5});
+                expect("bpm:>130.02", {});
+                expect("bpm:120..130.02", {1, 2, 3, 4, 5});
+                expect("bpm:0", {0});
+                expect("bpm:<-0.001", {});
+                expect("bpm:>-0.001", {0, 1, 2, 3, 4, 5});
+                // Input the parser takes as a number but holds no digit, or does not fit an integer.
+                expect("bpm:.", {});
+                expect("bpm:<99999999999999999999", {0, 1, 2, 3, 4, 5});
+                expect("bpm:9223372036854775807", {});
+
                 // The delete shortcut of the track list (#233). Backspace is the key that edits the filter box's
                 // text, and on Windows it must not offer to delete files when the list has the focus; on macOS it
                 // is the key labelled delete, and does.

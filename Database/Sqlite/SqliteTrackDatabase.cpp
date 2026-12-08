@@ -4388,7 +4388,7 @@ CREATE TABLE MixUndoHistory (
                 for (const auto &[trackId, am] : results)
                 {
                     stmt.reset();
-                    stmt.addParam(static_cast<int64_t>(am.bpm * 100)); // Store as integer (centiBPM)
+                    stmt.addParam(static_cast<int64_t>(am.bpm * BPM_NORMALIZATION)); // Store as integer (centiBPM)
                     stmt.addParam(trackId);
 
                     if (!stmt.execute())

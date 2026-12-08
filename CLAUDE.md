@@ -140,7 +140,7 @@ Pointing the app at a scratch DB via `JUCYAUDIO_CONFIG` is the safe way to test 
 - `Tracks` table stores only `filename` and `folder_id`.
 - Case-insensitive lookups via `normalizeForCache()` in `Utils/AssortedUtils.h` (uses platform-native Unicode APIs).
 - In-memory cache built on startup for instant navigation.
-- Volume and BPM stored as integers multiplied by normalization constants (1000) to avoid floating-point precision issues (`Constants.h`).
+- Volume and BPM stored as integers multiplied by normalization constants to avoid floating-point precision issues (`Constants.h`): volume x1000, BPM x100 (centi-BPM, 120.5 BPM is 12050).
 
 ### Navigation Node System
 

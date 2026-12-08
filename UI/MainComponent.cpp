@@ -127,7 +127,8 @@ namespace jucyaudio
             const juce::String titleText = trackInfo.title.empty() ? juce::String(trackInfo.filename) : juce::String(trackInfo.title);
             const juce::String artistText = trackInfo.artist_name.empty() ? "Unknown" : juce::String(trackInfo.artist_name);
             const juce::String albumText = trackInfo.album_title.empty() ? "Unknown" : juce::String(trackInfo.album_title);
-            const juce::String bpmText = trackInfo.bpm.has_value() ? juce::String(static_cast<double>(*trackInfo.bpm) / 1000.0, 1) : "Unknown";
+            const juce::String bpmText =
+                trackInfo.bpm.has_value() ? juce::String(static_cast<double>(*trackInfo.bpm) / database::BPM_NORMALIZATION, 1) : "Unknown";
             const juce::String yearText = trackInfo.year > 0 ? juce::String(trackInfo.year) : "Unknown";
 
             juce::String details;

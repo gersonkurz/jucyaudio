@@ -148,12 +148,11 @@ namespace jucyaudio
 
         /**
          * @brief Normalization factor for BPM calculations
-         * @details BPM values are stored as integers multiplied by this factor
-         *          to preserve decimal precision. A value of 1000 means
-         *          120.5 BPM is stored as 120500.
-         * @note Allows for precise BPM measurements with 3 decimal places
+         * @details BPM values are stored as integers multiplied by this factor (centi-BPM):
+         *          120.5 BPM is stored as 12050. That is what the BPM analysis has always
+         *          written; this constant said 1000 and nothing used it (#239).
          */
-        constexpr BPM_t BPM_NORMALIZATION = 1000;
+        constexpr BPM_t BPM_NORMALIZATION = 100;
 
         struct TrackInfo; ///< Forward declaration for track information structure
 
