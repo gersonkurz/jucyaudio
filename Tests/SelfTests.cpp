@@ -1417,6 +1417,10 @@ namespace jucyaudio
         using namespace database;
         using json = nlohmann::json;
 
+#if JUCE_WINDOWS
+        bool disableBackupPrivilege(); // SelfTestsWindows.cpp
+#endif
+
         namespace
         {
             constexpr const char *kAlbumFolder = "AlbumOne";
@@ -2592,6 +2596,11 @@ namespace jucyaudio
             bool setDirectoryListable(const std::filesystem::path &path, bool listable)
             {
 #if JUCE_WINDOWS
+                // With backup privilege enabled the deny would not stop std::filesystem from listing (#240).
+                if (!listable && !disableBackupPrivilege())
+                {
+                    return false;
+                }
                 // *S-1-1-0 is Everyone, by SID so it does not depend on the machine's language.
                 const auto command = std::format("icacls \"{}\" {} >nul 2>&1", pathToString(path), listable ? "/remove:d *S-1-1-0" : "/deny *S-1-1-0:(RX)");
                 if (std::system(command.c_str()) != 0)

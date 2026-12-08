@@ -629,6 +629,7 @@ target_sources(jucyaudio PRIVATE
     Tests/MixDurationRepair.cpp
     Tests/MixRecoveryBackfill.cpp
     Tests/SelfTests.cpp
+    Tests/SelfTestsWindows.cpp
     UI/JucyLookAndFeel.cpp
     UI/JucyLookAndFeel.h
     UI/TaskDialog.cpp
