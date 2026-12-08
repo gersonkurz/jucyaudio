@@ -1136,9 +1136,8 @@ if(APPLE)
         message(STATUS "Found dylibbundler: ${DYLIBBUNDLER}")
 
         # A sanitizer build links clang's runtime (libclang_rt.tsan_osx_dynamic.dylib or the asan one)
-        # through @rpath. dylibbundler has to find it to copy it into the bundle, and a library it cannot
-        # find makes it ask for the directory on stdin, again and again, with no terminal to answer: the
-        # build never ends and its log grows without limit.
+        # through @rpath. dylibbundler has to find it to copy it into the bundle; a library it cannot find
+        # fails the build (below).
         set(DYLIBBUNDLER_SANITIZER_SEARCH "")
         if(JUCYAUDIO_SANITIZER)
             if(JUCYAUDIO_SANITIZER STREQUAL "thread")
@@ -1161,8 +1160,10 @@ if(APPLE)
         add_custom_command(TARGET jucyaudio POST_BUILD
             # Clean extended attributes that interfere with codesigning
             COMMAND xattr -cr "$<TARGET_BUNDLE_DIR:jucyaudio>"
-            # Bundle dependencies
-            COMMAND ${DYLIBBUNDLER}
+            # Bundle dependencies. A library dylibbundler cannot find makes it ask for its directory on stdin,
+            # and at end of input it asks again, forever (#245). Answering "quit" makes it exit with 1, so a
+            # missing library fails the build, after dylibbundler's "can't get path for '<library>'".
+            COMMAND sh -c "yes quit | \"$0\" \"$@\"" ${DYLIBBUNDLER}
                 -od -b
                 -x "$<TARGET_FILE:jucyaudio>"
                 -d "$<TARGET_BUNDLE_DIR:jucyaudio>/Contents/libs/"
