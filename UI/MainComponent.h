@@ -70,7 +70,8 @@ namespace jucyaudio
             ///        be, to lie inside the display it was saved on (#180). A state saved below the minimum, by a
             ///        version without one, would otherwise grow from where it stood and could end past the display's
             ///        edge. Maximised states included: their rectangle is the size the window gets back when it is
-            ///        restored. Anything that is not four coordinates, or is already large enough, is returned as is.
+            ///        restored. Anything that is not four coordinates, or is already large enough, is returned as is; a
+            ///        rectangle no display could hold (beyond 1,000,000 px) is returned empty, as no usable state.
             /// @param frame The native frame around the saved area; the minimum includes it.
             /// @param userAreaFor The usable area of the display a rectangle, frame included, is on.
             static juce::String fitWindowStateToMinimum(

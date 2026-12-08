@@ -18690,14 +18690,13 @@ namespace jucyaudio
                     expectFitted("100 900 900 300", "100 540 900 500", "a short window at the bottom edge");
                     expectFitted("2000 50 1000 700", "2000 50 1000 700", "a state at the minimum or above is unchanged");
                     expectFitted("fs abc", "fs abc", "a malformed state is left to restoreWindowStateFromString");
-                    expectFitted("fs 0 0 2147483647 0",
-                        "fs 0 0 2147483647 0",
+                    expectFitted("fs 0 0 300 0",
+                        "fs 0 0 300 0",
                         "an empty rectangle is left to restoreWindowStateFromString before the frame is added",
                         juce::BorderSize<int>{31, 8, 8, 8});
-                    expectFitted("0 0 2147483647 10",
-                        "0 0 2147483647 10",
-                        "a rectangle no display could hold is not given a frame",
-                        juce::BorderSize<int>{31, 8, 8, 8});
+                    expectFitted("fs 0 0 2147483647 0", "", "an empty one no display could hold is no usable state either", juce::BorderSize<int>{31, 8, 8, 8});
+                    // #242: and is no usable state at all, so that JUCE does not add its frame to it either.
+                    expectFitted("0 0 2147483647 10", "", "a rectangle no display could hold is no usable state", juce::BorderSize<int>{31, 8, 8, 8});
                     // Moved, not shrunk: a window wider than its display keeps its width and its x, and only grows.
                     expectFitted("100 100 2200 300", "100 100 2200 500", "a window spanning both displays keeps its width");
                     // The minimum includes the native frame, as the resize limit applies it, and the frame stays on the
@@ -18765,6 +18764,10 @@ namespace jucyaudio
                             native.setVisible(false);
                         }
                     }
+                    // #242: a state no display could hold is refused, so the main window is centred instead, and
+                    // JUCE never adds its frame to it.
+                    report.check(!MainComponent::restoreWindowState(native, "0 0 2147483647 10"),
+                        "#242: restoring the main window from a rectangle no display could hold is refused");
 #else
                     report.note("#180: the real-window restore check runs on Windows only (macOS maximises asynchronously)");
 #endif

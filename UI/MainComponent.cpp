@@ -1355,14 +1355,18 @@ namespace jucyaudio
             }
             const juce::Rectangle<int> saved{
                 tokens[first].getIntValue(), tokens[first + 1].getIntValue(), tokens[first + 2].getIntValue(), tokens[first + 3].getIntValue()};
-            // Before any arithmetic: adding the frame to the extreme values a damaged state can hold would overflow.
-            // An empty rectangle is refused by restoreWindowStateFromString, one at the minimum without its frame is
-            // at the minimum with it, and one that no display could hold is left to JUCE as it is.
+            // Before any arithmetic: adding the frame to the extreme values a damaged state can hold would overflow,
+            // here and in restoreWindowStateFromString, which adds it too. A rectangle no display could hold is
+            // therefore no usable state at all, and the window is centred as for any other (#242). An empty one is
+            // refused by restoreWindowStateFromString before it adds anything, and one at the minimum without its
+            // frame is at the minimum with it.
             constexpr int beyondAnyDisplay{1'000'000};
-            const bool extreme = std::abs(static_cast<int64_t>(saved.getX())) > beyondAnyDisplay ||
-                                 std::abs(static_cast<int64_t>(saved.getY())) > beyondAnyDisplay || saved.getWidth() > beyondAnyDisplay ||
-                                 saved.getHeight() > beyondAnyDisplay;
-            if (saved.isEmpty() || extreme || (saved.getWidth() >= minimumWindowWidth && saved.getHeight() >= minimumWindowHeight))
+            if (std::abs(static_cast<int64_t>(saved.getX())) > beyondAnyDisplay || std::abs(static_cast<int64_t>(saved.getY())) > beyondAnyDisplay ||
+                saved.getWidth() > beyondAnyDisplay || saved.getHeight() > beyondAnyDisplay)
+            {
+                return {};
+            }
+            if (saved.isEmpty() || (saved.getWidth() >= minimumWindowWidth && saved.getHeight() >= minimumWindowHeight))
             {
                 return state;
             }
