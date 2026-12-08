@@ -1024,7 +1024,8 @@ set_source_files_properties(Database/Sqlite/sqlite3.c PROPERTIES
 # --- Post-Build Step: Copy Resources (Modern Approach) ---
 
 # Define a variable for the source directory for clarity
-set(THEMES_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/themes")
+# Themes, as Git has it: a case-sensitive file system does not find "themes" (#241). Copied to "themes" below.
+set(THEMES_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Themes")
 
 if(APPLE)
     # On macOS, the generator expression for the Resources directory is clean.
@@ -1146,8 +1147,9 @@ if(APPLE)
     install(TARGETS jucyaudio BUNDLE DESTINATION .)
 
     # Install themes to the bundle
-    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/themes"
-            DESTINATION "JucyAudio.app/Contents/Resources")
+    # The trailing slash copies the folder's contents, so the installed folder is "themes" as the app expects (#241).
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Themes/"
+            DESTINATION "JucyAudio.app/Contents/Resources/themes")
 
     # Install projectM community presets to the bundle
     if(projectm_presets_POPULATED)
@@ -1223,7 +1225,7 @@ elseif(WIN32)
     if(TARGET libglew_shared)
         install(TARGETS libglew_shared RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
-    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/themes" DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Themes/" DESTINATION ${CMAKE_INSTALL_BINDIR}/themes)
     if(projectm_presets_POPULATED)
         install(DIRECTORY "${PROJECTM_PRESETS_SOURCE_DIR}/" DESTINATION ${CMAKE_INSTALL_BINDIR}/presets
                 PATTERN ".git" EXCLUDE)
@@ -1236,7 +1238,7 @@ elseif(WIN32)
             DESTINATION ${CMAKE_INSTALL_BINDIR})
 else()
     install(TARGETS jucyaudio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/themes" DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/Themes/" DESTINATION ${CMAKE_INSTALL_BINDIR}/themes)
     if(projectm_presets_POPULATED)
         install(DIRECTORY "${PROJECTM_PRESETS_SOURCE_DIR}/" DESTINATION ${CMAKE_INSTALL_BINDIR}/presets
                 PATTERN ".git" EXCLUDE)
