@@ -7753,7 +7753,7 @@ namespace jucyaudio
                     stagedTracks += count;
                     int64_t rows = 0;
                     albumsView.getNumberOfRows(rows);
-                    for (RowIndex_t row = 0; row < rows; ++row)
+                    for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(rows); ++row)
                     {
                         const auto *album = albums->getAlbumInfoForRow(row);
                         if (album != nullptr && album->albumArtist == "SelfTest" && album->title == title)
@@ -8340,7 +8340,7 @@ namespace jucyaudio
                     }
                     const auto columns = static_cast<ColumnIndex_t>(node.getColumns().size());
                     spdlog::set_default_logger(capture);
-                    for (RowIndex_t row = 0; row < std::min<int64_t>(rows, 8); ++row)
+                    for (RowIndex_t row = 0; row < static_cast<RowIndex_t>(std::min<int64_t>(rows, 8)); ++row)
                     {
                         for (ColumnIndex_t column = 0; column < columns; ++column)
                         {
@@ -16487,9 +16487,9 @@ namespace jucyaudio
                 audio::MixProjectLoader engineLoader;
                 audio::MixPlaybackEngine engine;
                 constexpr int kBlock = 512;
-                constexpr double kRate = 44100.0;
+                static constexpr double kRate = 44100.0;
                 const auto blockMs = static_cast<int64_t>(kBlock * 1000.0 / kRate); // 11 ms, truncated as getPosition does
-                const auto samplesAt = [kRate](int64_t ms)
+                const auto samplesAt = [](int64_t ms)
                 {
                     return static_cast<juce::int64>((ms / 1000.0) * kRate);
                 };
@@ -19250,7 +19250,7 @@ namespace jucyaudio
                             frame = *frameSize;
                         }
                     }
-                    const auto area = display != nullptr ? display->userArea : juce::Rectangle<int>{};
+                    const auto area = display != nullptr ? display->userBounds.toNearestInt() : juce::Rectangle<int>{};
                     if (area.getWidth() < MainComponent::minimumWindowWidth + 320 || area.getHeight() < MainComponent::minimumWindowHeight + 100)
                     {
                         report.note(std::format("#180: the primary display's work area ({}) is too small for the real-window restore check, "
@@ -21131,9 +21131,9 @@ namespace jucyaudio
             // --- 15. The process start is measurable, for the startup log lines (#73) ---
             {
                 const auto first = millisecondsSinceProcessStart();
+#if JUCE_WINDOWS
                 std::this_thread::sleep_for(std::chrono::milliseconds{20});
                 const auto second = millisecondsSinceProcessStart();
-#if JUCE_WINDOWS
                 report.check(first.has_value() && second.has_value() && *first > 0 && *second >= *first + 15 && *second < 24LL * 3600 * 1000,
                     std::format("#73: the time since the process started is known and moves with the clock ({} ms, then {} ms)",
                         first.value_or(-1),

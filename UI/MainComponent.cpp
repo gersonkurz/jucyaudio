@@ -1335,7 +1335,7 @@ namespace jucyaudio
                 [](juce::Rectangle<int> outer)
                 {
                     const auto *display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(outer);
-                    return display != nullptr ? display->userArea : juce::Rectangle<int>{};
+                    return display != nullptr ? display->userBounds.toNearestInt() : juce::Rectangle<int>{};
                 });
             return fitted.isNotEmpty() && window.restoreWindowStateFromString(fitted);
         }
