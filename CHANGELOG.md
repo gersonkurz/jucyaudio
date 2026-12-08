@@ -5,73 +5,34 @@ All notable changes to JucyAudio will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.2.0] - Unreleased
+## [2.3.0] - Unreleased
 
 ### Added
 
-#### Windows on ARM
-- Native ARM64 build and MSI installer (`just build-arm64`, `just package-arm64`); `just build` and
-  `just package` follow the Developer shell's target architecture
-- The ARM64 build hosts VST3 plugins built for ARM64 only (x64 and ARM64EC-only plugins do not load);
-  the x64 build keeps x64 plugin compatibility under emulation
-
-#### VST3 Plugin Hosting
-- Master bus VST3 plugin chain with real-time audio processing
-- Plugin scanning with dead-man's pedal crash recovery
-- Plugin chain persistence to database (survives restarts)
-- Plugin editor windows (custom UI with generic fallback)
-- Per-plugin and global bypass with state persistence
-- Real-time CPU load monitoring
-- Configurable VST3 scan paths in Settings
-- Full VST processing in WAV and MP3 exports
-
-#### ProjectM Visualizer
-- Hardware-accelerated music visualization using projectM v4
-- Bundled "Cream of the Crop" preset collection (~9,800 presets)
-- Configurable visualizer placement (Bottom, Left, Right panels)
-- Automatic random preset switching on track change
-- Configurable preset rotation interval
-- Audio-to-visualizer bridge via lock-free FIFO
-
-#### Playback Improvements
-- Playlist queue with next/prev track navigation
-- Now-playing track highlight in library view
-- Shuffle and repeat mode persistence
-
 #### Build System
-- Offline build mode for airplane-safe development (`just build-offline`)
-- Consolidated build automation in justfile (removed legacy .cmd scripts)
-- Windows installer migrated from NSIS to a self-contained **MSI** built with the `msis` tool / WiX (`just package-x64`); ships the app-local MSVC runtime, so no VC++ redistributable is required
-- `cmake --install` now stages a clean payload (dependency install rules suppressed via `EXCLUDE_FROM_ALL`)
 - `just selftest-asan` runs the self test under AddressSanitizer on Windows x64, with the whole tree and its dependencies built with the sanitizer (`JUCYAUDIO_SANITIZER`); `just selftest` and `just selftest-asan` can run selected suites; on Windows, `just release-check` runs a fresh configure, the self test and a rehearsal installer for the shell's architecture (x64 or ARM64; x86 is refused), adds the AddressSanitizer self test on x64 only, and stops at the first step that fails (#165)
 - On macOS, `just selftest-tsan` and `just selftest-asan` run the self test under ThreadSanitizer and AddressSanitizer, and `just release-check` runs a fresh configure, the self test, both sanitizer self tests and a rehearsal disk image; a CI workflow builds and self-tests Windows x64 and macOS arm64 on every push to `main` and every pull request, with advisory sanitizer jobs (#165)
 - A library `dylibbundler` cannot find fails the macOS build instead of hanging it (#245)
 - Windows packaging stages into an empty install directory, so a file dropped from the install rules no longer stays in the MSI (#199)
 - CMake option `JUCYAUDIO_LOG_JUCE_ASSERTIONS` (off by default) compiles JUCE's assertions in and sends them to `juce::Logger`, for a self-test run that looks for them; it slows the build and is meant for a tree of its own (#193)
-
-#### Smart Automix
-- Energy-aware, intelligent transition point discovery
-- EnergyAnalyzer: full-track energy contour and phrase boundary detection
-- TransitionCalculator: optimal attach points with energy matching and phrase snapping
-- Lazy analysis at mix creation time with database caching
-- Automatic transition recalculation on track removal
-- Deterministic fallback when analysis data is unavailable
-- User preference toggle for smart transitions
+- macOS sanitizer builds (`-DJUCYAUDIO_SANITIZER=thread` or `address`) finish and start: dylibbundler gets the directory of clang's sanitizer runtime and copies it into the bundle instead of asking for it on stdin without end, and the duplicate rpaths it leaves behind are removed. The release build is unchanged
 
 #### Working Sets
 - A working set keeps its own track order (schema v33). Clicking a column header sorts the set by that column, as before; new sets start sorted by BPM ascending, and tracks added to a set go after the ones already in it
 - **Shuffle Selection** in the track context menu puts the selected tracks in random order among the rows they occupy; no other track moves
 
+#### Tools
+- `tools/doihave`, a command-line tool that answers "do I already have this artist or album?" from the library, read-only: every word typed has to be the start of a word in artist, album artist, album or track title, ignoring case and diacritics; `-a`, `-l` and `-t` limit that to artists, albums or track titles, `*` and `?` are wildcards and `-x` requires a whole field. It prints one row per track with its folder. Not part of the application or its installers
+
 ### Changed
+- Updated JUCE from 9.0.2 to 9.0.7, which fixes the reading of malformed FLAC, MP3, Vorbis, Opus and CAF files, invalid VST3 plug-in data and large-buffer overflows. Confirmation boxes keep the keys they had with 9.0.2, which 9.0.7 no longer sets by itself: Escape cancels every one; Return confirms an OK/Cancel box such as Confirm Removal or deleting a reverb preset, and does nothing in the box for deleting an EQ preset (#235)
 - The scan dialog has a "Back Up Database First" checkbox, ticked whenever "Remove Missing Files from DB" is; the scan does not start if the backup fails (#69)
 - The filter box in the toolbar takes the width the buttons leave, at least 200 px, instead of a fixed 200 px, and has a button that clears it and shows everything again (#71)
-- The export dialog can rename the mix, so renaming and exporting no longer need two dialogs. The track title, track number and output filename follow the new name unless you have edited them yourself
-- Updated JUCE from 9.0.0 to 9.0.7
 - Updated SQLite from 3.53.3 to 3.55.0, TagLib from 2.3.1 to 2.3.2, projectM from 4.1.7 to 4.1.8, toml++ from 3.4.0 to 3.5.1 and fkYAML to the 0.4.4 release (the vendored copy was an unreleased snapshot marked 0.4.2)
 - On Windows, path and name comparisons that ignore case and Unicode form answer plain-ASCII text directly instead of asking the operating system, about six times faster for such names, which most paths are; scans and folder sorting call this for every entry. Dates in the track list are formatted without building a stream per cell (#89)
 - Windows release builds link with `/OPT:REF /OPT:ICF`, which `/DEBUG` had switched off; the x64 executable shrinks from 27.9 MB to 14.2 MB. SQLite is compiled with `SQLITE_DEFAULT_MEMSTATUS=0` and `SQLITE_USE_ALLOCA`, so its allocations no longer take a global mutex for statistics nothing reads (#99)
 - Windows 10 version 1803 or later is required. JucyAudio reads the file names stored in the library as UTF-8, which the Windows C runtime supports from 1803; on an older system it now says so and does not start, instead of reading non-ASCII folder names in the ANSI code page (#192)
-- The main window has a minimum size of 800 x 500 (#176). Below about 510 px the toolbar's always-visible buttons overlapped the filter's clear and help buttons and took their clicks. A window state saved smaller than that by an earlier version grows in place on the first start and can end partly off its display (#180)
+- The main window has a minimum size of 800 x 500 (#176). Below about 510 px the toolbar's always-visible buttons overlapped the filter's clear and help buttons and took their clicks.
 - Startup no longer waits for album discovery (#73). Building the folder cache, which the main window waits for, counts tracks per folder with one grouped query, answered from an index, instead of reading every track, artist and album title; on a library of 1.5 million tracks that read was 0.92 s of the cache's 1.6 s. Album discovery runs on a worker thread once the main window is up, on the scan's thread at the end of every scan, and right after the library is reopened following a restore
 - A scan writes the tracks it reads 50 to a transaction instead of one per track (#134). A commit cost 1.06 ms per track at one track per transaction and 0.03 ms at 50. A batch that fails is written again one track at a time, so one track that cannot be written costs only itself and is reported by name
 - A scan reads five columns of the tracks it already knows instead of whole rows with their tags (#136): 1.8 s and 102 MB instead of 7.3 s and 844 MB on a library of 1.5 million tracks. A scan whose list of known tracks cannot be read is refused; it used to go on with a short or empty list, in which every track it missed looked like a new file
@@ -89,22 +50,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Energy analysis decodes a file 32,768 samples at a time instead of reading it whole into memory, about 120 MB for five minutes of stereo (#137). The limit of 200 million samples per file is gone; a file whose header states a sample rate outside 1,000 to 400,000 Hz, more than 16 channels or more than 8 hours is refused instead, and a waveform is not built if it would exceed 64 MiB (#194). The waveform task decodes on its own worker thread through the same analyzer (#193). A failed read, a header outside those limits or an exception during analysis leaves the track in the mix; only a failure that shows the audio is unusable removes it
 - Mix playback reads files on a read-ahead thread instead of the audio thread, and prepares only the tracks playing now and those starting within the next two seconds instead of every track of the mix (#151). The audio thread visits only the tracks around each block instead of every track of the mix, and pressing play no longer joins the MP3 seek-index warm-up threads. It waits at most 250 ms for the read-ahead window, also when a warm-up thread still holds a reader the window needs; that track is prepared once the thread lets it go
 - The mix editor's playhead, the marker ruler and the player's waveform repaint only when their playback line moves to another pixel, instead of at every timer tick (#146)
+- Startup shows the window sooner (#73). The splash screen's logo is a JPEG embedded in the executable, decoded in about 5 ms instead of 110-143 ms for the PNG, and the audio device, about 400 ms on the maintainer's system, opens after the main window has first painted instead of before it shows
+- The player's waveform repaints only the strip between the old and the new playhead, the VU meters repaint only when what they show changes, and the marker ruler repaints on a mouse move only when the hovered marker changes (#146)
+- Dragging a track, a cue or an attach point in the mix editor repaints only what moves, instead of every visible track's waveform on each mouse move (#150)
+- A gain or envelope edit in the mix editor reaches the playing mix without rebuilding its playback state (#217). On a 71-row MP3 mix each edit used to block the user interface for about 0.3 s and leave an audible gap. Playback adds a track at constant gain with a vector multiply-add instead of sample by sample
+- Field filters in the find box take quoted values with spaces, such as `artist:"the the"` or `album:"dark side of the moon"`; `*` is a wildcard inside and outside quotes and `\*` an asterisk; SQL's own `%` and `_` in a value are plain characters, where `artist:AC_DC` used to match AC/DC too. The help popup shows the forms. Ctrl+F (Cmd+F on macOS) puts the focus in the filter box, and a mix editor refresh after a waveform has loaded in the background no longer takes the focus from it. On Windows, Backspace in the track list no longer offers to delete files; only Delete does. On macOS Backspace still does, as it is the delete key there (#233)
+- A scan reads file tags on up to eight threads, in chunks of 128 files (#135). On SATA hard disks a file's tags took 17-21 ms read one at a time and take 7.6-10.5 ms with eight reads at once. Cancelling a scan waits for the chunk being read, a fraction of a second
+- Energy analysis for Smart Automix runs on up to four worker threads (#195). Six files took 0.94 s instead of 3.4 s, so a mix of twenty tracks never analyzed before waits about 3 s instead of 10
+- On Windows, SoundTouch is built with `/fp:fast`, as its own build intended; BPM analysis of 118 MP3s took 32 s instead of 38 s on x64, and no stored BPM changed (#156)
+- macOS Release builds use ThinLTO for C, C++, Objective-C and Objective-C++; SQLite, LAME, projectM's C parts and JUCE's Objective-C++ modules were compiled without link-time optimization (#157)
 
 ### Removed
 - The always-on background service and its BPM analysis task. No task had been registered with it since `02e67c1`, so it only woke every five seconds to find nothing to do; BPM analysis runs when started from the menu, as before (#91)
 
 ### Fixed
-- Fix shuffle and repeat mode persistence by saving to TOML backend
-- Fix virtual dispatch bug in VirtualFolderNode causing off-by-one errors
-- Fix visualizer FIFO tap point unification in PlaybackController
-- Folder track counts are refreshed by the scan itself rather than by the one caller that remembered to, so a scan that was cancelled or failed partway no longer leaves them stale
-- Windows now reads zlib-compressed ID3v2 metadata instead of leaving it empty
-- A scan no longer deletes or flags tracks under a library root it could not reach, such as one on a drive that is not plugged in; their files were never looked for, so their absence was never evidence
-- A scan now refuses when the folder cache it reads its scope from could not be built, instead of reporting success after examining only the part of the library that cache could still describe
-- Fix an MP3 export with a large ID3v2 tag writing stack memory into the file instead of the tag, and truncating the tag the user asked for
-- Fix exported MP3s carrying an unfinished LAME Info frame at the head and a duplicate at the end, which made duration and seeking unreliable in other players
-- Fix reading MP3 VBR files with padding after the ID3v2 header (via JUCE 9.0.2)
-- A truncated WAV whose data chunk claims more bytes than the file holds no longer reads as if the missing samples existed (via JUCE 9.0.1)
 - The report after BPM analysis lists the tracks it skipped in a scrollable, copyable window with the reason for each (file missing, skipped by the MP3 size/bitrate rule, no decoder, read error), instead of every filename in one alert box under a single wrong reason. Its Remove takes only the tracks that could not be read out of the working set the analysis ran on, rather than out of every working set. (The old dialog also said marked tracks are left out of later analysis and playback; that is true only of background BPM analysis.)
 - BPM analysis no longer marks playable MP3s as bad format (#77). An MP3 with padding after its ID3v2 tag that the tag does not declare now goes to the decoder, which reads it, instead of being rejected by the pre-check; the size and bitrate rules still skip a file but no longer mark it; and a successful analysis marks a track ok. Schema v34 resets every existing bad_format mark, so background analysis re-checks each of those tracks once
 - The MP3 pre-check no longer reads uninitialized memory on a file cut off inside its ID3v2 header (#79); such a file is left to the decoder
@@ -121,7 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A folder lookup that runs while the folder cache is being invalidated no longer reports the folder as missing (#36). The lookup reads under the same lock that confirmed the cache was valid, instead of releasing it and taking it again
 - The mix editor's timeline rebuilds itself when the mix's tracks are reloaded or changed by something other than the timeline, instead of showing the old tracks until the next edit is refused (#37)
 - Logging at `debug` no longer flushes the log file after every line; errors are flushed at once and everything else within a second. Choosing a log level no longer turns on the configuration loader's own diagnostics, and two places that built debug messages on every paint or settings load now only do so when debug logging is on (#60)
-- A track that was deleted from the library goes back into the mixes it belonged to when its file turns up again in a scan (#35), for every mix with a recovery record - each export writes one. It is matched by filename, size and folder against what the record says the mix held, gets its saved cue points, crossfade and volume envelope back, and goes back into the position it had, or after the nearest earlier track the mix still holds if that position has been taken, so later edits to the mix are kept. A mix still missing a recorded track - not in the mix, and its file not in the library - counts as damaged however it has been edited, so an export does not replace its record with one that has forgotten that track; this also covers a mix that lost only its last track (#83). A track you took out of a mix yourself is not put back, including one that was put back earlier; schema v35 adds `MixRecovery.restored_at` to remember when an entry was restored
+- A track that was deleted from the library goes back into the mixes it belonged to when its file turns up again in a scan (#35), for every mix that has a matching recovery record. A WAV or MP3 export tries to write one, an M3U export writes none, and a mix that was never exported has none. It is matched by filename, size and folder against what the record says the mix held, gets its saved cue points, crossfade and volume envelope back, and goes back into the position it had, or after the nearest earlier track the mix still holds if that position has been taken, so later edits to the mix are kept. A mix still missing a recorded track - not in the mix, and its file not in the library - counts as damaged however it has been edited, so an export does not replace its record with one that has forgotten that track; this also covers a mix that lost only its last track (#83). A track you took out of a mix yourself is not put back, including one that was put back earlier; schema v35 adds `MixRecovery.restored_at` to remember when an entry was restored
 - A mix that lost a track because the track was deleted from the library can be reordered again (#82). Its positions keep a gap where the track was, and moving a track was refused because the positions ran past the number of tracks
 - Remove All Following Tracks in the mix editor can be undone with Ctrl+Z (#85). It always could be, but the timeline lost keyboard focus when it was rebuilt, so the key never reached the editor. It now refreshes the way the editor does, which also updates the ruler's length
 - Changing the VST3 plugin chain, starting the audio device, or exporting no longer prepares or releases a plugin while the audio thread is inside its processBlock, and a plugin taken out of the chain is no longer destroyed on the audio thread (#97). The chain stops running the plugins, waits for the audio callback to leave them, and only then reconfigures them; the audio passes through unprocessed for that moment
@@ -147,7 +106,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dragging rows to a new place in a mix's track list moves those rows, as one block in their order (#111). The drag passed the rows' track ids, so in a mix holding a song twice the first occurrence moved whichever one was dragged, and several rows moved one at a time to positions that shifted under them
 - The visualizer asks OpenGL for errors only during its first 300 frames after starting, instead of on every frame for as long as it runs (#95). The limit meant to stop it only counted frames that had an error
 - Clicking or moving through the track list no longer recomputes the whole view's totals for the status line (#94). Only the selection's statistics are computed per selection change; the view's totals are recomputed when its data, filter or view changes
-- macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 - Removing a track in the mix editor stops playback only once the mix without it has been saved (#107). A refused save used to leave playback stopped, or restart the mix from the beginning
 - After a track is removed from a mix, the transitions that are recalculated are the new boundaries the removal created, also in a mix that repeats a pair of tracks, and each result is written to its own row (#120, #109)
 - BPM analysis counts a batch of results as saved only when its write committed (#114). A failed write used to be reported as "Successfully analyzed N / N tracks"; the completion now reports how many tracks could not be saved and why
@@ -188,6 +146,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, JucyAudio starts from a config directory whose name is not ASCII, such as one under `C:\Users\José` (#213). The path was read in the ANSI code page and then as UTF-8, and the process aborted
 - Album discovery checks a folder's first track too (#215). A two-track folder got an album from its second track alone, even when the first named another artist or had no album title
 - A stopped MP3 warm-up no longer marks its reader as fully indexed (#216)
+- On Windows, the comment of a marker shows in its tooltip as written, instead of garbled and possibly read past its end (#220)
+- An exported mix, or one the editor could not read, takes no marker edits; Alt+Click on the ruler added markers to it and clicking a marker offered Save and Delete (#222)
+- A mix that a batch or single export has exported becomes read-only in the editor and the tree is refreshed even when the progress window was closed before the export finished (#223)
+- A scheduled export to a playlist (`.m3u`) no longer marks the mix as exported, and a batch export whose exported state could not be saved keeps the mix scheduled instead of clearing it and reporting success (#224, #225). A mix that could not be taken off the schedule counts as failed, where the next batch used to render it again (#227), and removing a mix from the export queue logs a failed removal as such (#228)
+- Playback and export apply a track's volume envelope at the times the editor draws it. For a track with a cue start, the envelope heard and exported was shifted by the cue start (#229)
+- Playback follows an envelope point inside an audio block, as export does; a dip or peak shorter than a block, or a corner inside one, was flattened or lost (#230)
+- An envelope edit that cannot be saved is undone, instead of playing and showing an envelope that is gone when the mix is opened again (#231)
+- Field filters highlight folders in the folder tree: `artist:Autechre` failed there with "no such column" and highlighted nothing (#234)
+- The Remove Track dialog's "Remove from Both" and "Remove from Mix Only" buttons each did the other's job (#236). When the working set cannot be updated after "Remove from Both", a warning says so (#237)
+- Deleting an EQ preset asks Delete or Cancel, instead of showing Cancel twice
+- `bpm:` filters compare the BPM as shown: `bpm:>120` matched every track above 1.20 BPM, and the track details showed a tenth of the BPM (#239)
+- On a case-sensitive file system the build finds the themes folder, which Git names `Themes` (#241)
+- A main-window state saved below the minimum size by an earlier version opens on the display it was saved on, instead of growing in place and partly off it (#180). A saved state with a coordinate beyond 1,000,000 px, or one an integer cannot hold, is ignored and the window is centred (#242, #243)
+
+## [2.2.0] - 2026-09-19
+
+### Added
+
+#### Windows on ARM
+- Native ARM64 build and MSI installer (`just build-arm64`, `just package-arm64`); `just build` and
+  `just package` follow the Developer shell's target architecture
+- The ARM64 build hosts VST3 plugins built for ARM64 only (x64 and ARM64EC-only plugins do not load);
+  the x64 build keeps x64 plugin compatibility under emulation
+
+#### VST3 Plugin Hosting
+- Master bus VST3 plugin chain with real-time audio processing
+- Plugin scanning with dead-man's pedal crash recovery
+- Plugin chain persistence to database (survives restarts)
+- Plugin editor windows (custom UI with generic fallback)
+- Per-plugin and global bypass with state persistence
+- Real-time CPU load monitoring
+- Configurable VST3 scan paths in Settings
+- Full VST processing in WAV and MP3 exports
+
+#### ProjectM Visualizer
+- Hardware-accelerated music visualization using projectM v4
+- Bundled "Cream of the Crop" preset collection (~9,800 presets)
+- Configurable visualizer placement (Bottom, Left, Right panels)
+- Automatic random preset switching on track change
+- Configurable preset rotation interval
+- Audio-to-visualizer bridge via lock-free FIFO
+
+#### Playback Improvements
+- Playlist queue with next/prev track navigation
+- Now-playing track highlight in library view
+- Shuffle and repeat mode persistence
+
+#### Build System
+- Offline build mode for airplane-safe development (`just build-offline`)
+- Consolidated build automation in justfile (removed legacy .cmd scripts)
+- Windows installer migrated from NSIS to a self-contained **MSI** built with the `msis` tool / WiX (`just package-x64`); ships the app-local MSVC runtime, so no VC++ redistributable is required
+- `cmake --install` now stages a clean payload (dependency install rules suppressed via `EXCLUDE_FROM_ALL`)
+
+#### Smart Automix
+- Energy-aware, intelligent transition point discovery
+- EnergyAnalyzer: full-track energy contour and phrase boundary detection
+- TransitionCalculator: optimal attach points with energy matching and phrase snapping
+- Lazy analysis at mix creation time with database caching
+- Automatic transition recalculation on track removal
+- Deterministic fallback when analysis data is unavailable
+- User preference toggle for smart transitions
+
+### Changed
+- The export dialog can rename the mix, so renaming and exporting no longer need two dialogs. The track title, track number and output filename follow the new name unless you have edited them yourself
+- Updated JUCE from 9.0.0 to 9.0.2
+
+### Fixed
+- Fix shuffle and repeat mode persistence by saving to TOML backend
+- Fix virtual dispatch bug in VirtualFolderNode causing off-by-one errors
+- Fix visualizer FIFO tap point unification in PlaybackController
+- Folder track counts are refreshed by the scan itself rather than by the one caller that remembered to, so a scan that was cancelled or failed partway no longer leaves them stale
+- Windows now reads zlib-compressed ID3v2 metadata instead of leaving it empty
+- A scan no longer deletes or flags tracks under a library root it could not reach, such as one on a drive that is not plugged in; their files were never looked for, so their absence was never evidence
+- A scan now refuses when the folder cache it reads its scope from could not be built, instead of reporting success after examining only the part of the library that cache could still describe
+- Fix an MP3 export with a large ID3v2 tag writing stack memory into the file instead of the tag, and truncating the tag the user asked for
+- Fix exported MP3s carrying an unfinished LAME Info frame at the head and a duplicate at the end, which made duration and seeking unreliable in other players
+- Fix reading MP3 VBR files with padding after the ID3v2 header (via JUCE 9.0.2)
+- A truncated WAV whose data chunk claims more bytes than the file holds no longer reads as if the missing samples existed (via JUCE 9.0.1)
+- macOS builds link one zlib. JUCE now calls the system libz that TagLib already used for compressed ID3 frames, instead of compiling a second copy into the executable beside it, and the build fails if that ever comes back
 
 ---
 

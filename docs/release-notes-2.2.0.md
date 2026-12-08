@@ -153,7 +153,7 @@ safe way to try this release against a scratch copy of your library first.
 
 ### Under the hood
 
-- **JUCE 9.0.7** (from 8.0.x), **SQLite 3.55.0**, and a self test that demonstrates what the JUCE
+- **JUCE 9.0.2** (from 8.0.x), **SQLite 3.53.3**, and a self test that demonstrates what the JUCE
   upgrade fixes: MP3 VBR files with padding after the ID3v2 header now read correctly, and a truncated
   WAV whose data chunk claims more bytes than the file holds no longer reads as if the missing samples
   existed.
