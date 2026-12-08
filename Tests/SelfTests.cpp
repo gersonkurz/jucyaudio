@@ -7898,24 +7898,30 @@ namespace jucyaudio
                         haveTrack && connection.execute(std::format("UPDATE Tracks SET artist_name = 'Zorblaxfilter' WHERE track_id = {};", filterTrack));
                     const auto &tracks = theTrackLibrary.getTrackDatabase();
                     const auto byArtist = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter"});
-                    const auto byArtistAndText = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter selftest"});
+                    // The text matches through the artist the check has just set, which is part of the search content:
+                    // a word from the path would make the check depend on where the self-test root is (#244).
+                    const auto byArtistAndText = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter zorblaxfilter"});
                     const auto byArtistNoText = tracks.getFoldersContainingMatchingTracks({"artist:Zorblaxfilter zzqxjnomatchselftest"});
                     const auto byOtherArtist = tracks.getFoldersContainingMatchingTracks({"artist:Nosuchartistzq"});
+                    // The same text with an artist no track has: the text alone would find the track, so this is
+                    // what says the filter still applies when there is text.
+                    const auto byOtherArtistAndText = tracks.getFoldersContainingMatchingTracks({"artist:Nosuchartistzq zorblaxfilter"});
                     std::unordered_set<FolderId> expected{filterFolder};
                     for (const auto parent : theTrackLibrary.getFolderDatabase().getParentSet(filterFolder))
                     {
                         expected.insert(parent);
                     }
                     report.check(renamed && byArtist == expected && byArtistAndText == expected && byArtistNoText && byArtistNoText->empty() && byOtherArtist &&
-                                     byOtherArtist->empty(),
+                                     byOtherArtist->empty() && byOtherArtistAndText && byOtherArtistAndText->empty(),
                         std::format("#234: a folder search reads field filters: artist: finds the track's folder and its ancestors, with or without "
                                     "matching text, and no folder when nothing matches (artist {} of {} expected, with text {}, with other text {}, "
-                                    "other artist {})",
+                                    "other artist {}, other artist with the text {})",
                             sizeOf(byArtist),
                             expected.size(),
                             sizeOf(byArtistAndText),
                             sizeOf(byArtistNoText),
-                            sizeOf(byOtherArtist)));
+                            sizeOf(byOtherArtist),
+                            sizeOf(byOtherArtistAndText)));
 
                     // #234: the folder rows of a folder node follow a field-only search too. That search leaves the
                     // node no FTS terms, and the rows read those to decide whether a search is active.
