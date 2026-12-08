@@ -118,6 +118,7 @@
 #include <chrono>
 #include <clocale>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <format>
@@ -132,6 +133,7 @@
 #include <regex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -391,6 +393,26 @@ namespace jucyaudio
             }
 
             static void setBeforeWorkerStart(BpmAnalysisTask &task, std::function<void(size_t)> hook)
+            {
+                task.m_beforeWorkerStart = std::move(hook);
+            }
+        };
+
+        /// @brief Runs an EnergyAnalysisTask with an analysis, a worker count and worker starts the check chooses.
+        struct EnergyAnalysisTaskTestAccess
+        {
+            static void setAnalyze(EnergyAnalysisTask &task,
+                std::function<EnergyAnalysisResult(const std::filesystem::path &, std::vector<unsigned char> *, const std::atomic<bool> *)> analyze)
+            {
+                task.m_analyze = std::move(analyze);
+            }
+
+            static void setWorkerCount(EnergyAnalysisTask &task, unsigned int workers)
+            {
+                task.m_workerCount = workers;
+            }
+
+            static void setBeforeWorkerStart(EnergyAnalysisTask &task, std::function<void(size_t)> hook)
             {
                 task.m_beforeWorkerStart = std::move(hook);
             }
@@ -4442,6 +4464,314 @@ namespace jucyaudio
                                 message,
                                 analyzed,
                                 EnergyAnalyzer::hasValidCachedData(energyTrack())));
+                    }
+                }
+
+                // Several tracks at once (#195). The analysis is replaced, so that a check can see what
+                // ran when: a substitute that records how many ran at the same time, and whose result
+                // names the track it was given.
+                {
+                    using background_tasks::EnergyAnalysisResult;
+                    using background_tasks::EnergyAnalysisTaskTestAccess;
+
+                    std::vector<TrackInfo> pending;
+                    for (const auto &[name, track] : tracksUnder(db, rootFolderId))
+                    {
+                        if (!EnergyAnalyzer::hasValidCachedData(track) && pending.size() < 3)
+                        {
+                            pending.push_back(track);
+                        }
+                    }
+                    report.check(pending.size() == 3, std::format("#195: three tracks without energy data ({})", pending.size()));
+                    if (pending.size() == 3)
+                    {
+                        const auto positionOf = [&](const std::filesystem::path &path)
+                        {
+                            for (size_t i = 0; i < pending.size(); ++i)
+                            {
+                                if (pending[i].reconstructFullPath() == path)
+                                {
+                                    return i;
+                                }
+                            }
+                            return pending.size();
+                        };
+                        // The intro of the track at position p ends at (p + 1) seconds.
+                        const auto resultFor = [](size_t position)
+                        {
+                            EnergyAnalysisResult result;
+                            result.energyContour = {0.5f, 1.0f, 0.5f};
+                            result.introEnd = Duration_t{1000 * static_cast<int64_t>(position + 1)};
+                            result.outroStart = Duration_t{60'000};
+                            result.isValid = true;
+                            return result;
+                        };
+
+                        struct Overlap
+                        {
+                            std::mutex mutex;
+                            std::condition_variable changed;
+                            size_t running{0};
+                            size_t mostAtOnce{0};
+                            size_t finished{0};
+                            size_t calls{0};
+                        };
+
+                        using Analyze =
+                            std::function<EnergyAnalysisResult(const std::filesystem::path &, std::vector<unsigned char> *, const std::atomic<bool> *)>;
+                        // Runs the task on the three tracks. When cancelAtReport says so, a progress report cancels the
+                        // task; atCompletion runs inside its completion report.
+                        const auto runTask = [&](unsigned int workers,
+                                                 std::function<void(size_t)> beforeStart,
+                                                 Analyze analyze,
+                                                 bool &succeeded,
+                                                 std::string &message,
+                                                 std::function<bool()> cancelAtReport = [] { return false; },
+                                                 std::function<void()> atCompletion = [] {})
+                        {
+                            std::atomic<bool> cancel{false};
+                            auto *task = new EnergyAnalysisTask{pending};
+                            EnergyAnalysisTaskTestAccess::setWorkerCount(*task, workers);
+                            EnergyAnalysisTaskTestAccess::setBeforeWorkerStart(*task, std::move(beforeStart));
+                            EnergyAnalysisTaskTestAccess::setAnalyze(*task, std::move(analyze));
+                            task->run(
+                                [&cancel, &cancelAtReport](int, const std::string &)
+                                {
+                                    if (cancelAtReport())
+                                    {
+                                        cancel = true;
+                                    }
+                                },
+                                [&succeeded, &message, &atCompletion](bool success, const std::string &text)
+                                {
+                                    atCompletion();
+                                    succeeded = success;
+                                    message = text;
+                                },
+                                cancel);
+                            const auto analyzed = task->getTracksAnalyzedCount();
+                            task->release(REFCOUNT_DEBUG_ARGS);
+                            return analyzed;
+                        };
+                        const auto refuseThread = [](size_t refused)
+                        {
+                            return [refused](size_t worker)
+                            {
+                                if (worker >= refused)
+                                {
+                                    throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again), "selftest refuses this thread"};
+                                }
+                            };
+                        };
+                        // Counts the tracks it was given and stores nothing: an invalid result is a failed analysis.
+                        const auto countOnly = [](Overlap &overlap)
+                        {
+                            return [&overlap](const std::filesystem::path &, std::vector<unsigned char> *, const std::atomic<bool> *)
+                            {
+                                std::lock_guard lock{overlap.mutex};
+                                ++overlap.calls;
+                                return EnergyAnalysisResult{};
+                            };
+                        };
+
+                        // A worker that cannot start: the one that did analyzes every track.
+                        {
+                            Overlap overlap;
+                            bool succeeded{false};
+                            std::string message;
+                            runTask(2, refuseThread(1), countOnly(overlap), succeeded, message);
+                            report.check(succeeded && overlap.calls == 3,
+                                std::format("#195: when the second of two workers cannot start, the first analyzes every track (success {}, {} of 3 "
+                                            "analyzed, \"{}\")",
+                                    succeeded,
+                                    overlap.calls,
+                                    message));
+                        }
+                        // None: the task fails and says so, and nothing was analyzed.
+                        {
+                            Overlap overlap;
+                            bool succeeded{true};
+                            std::string message;
+                            runTask(2, refuseThread(0), countOnly(overlap), succeeded, message);
+                            report.check(!succeeded && overlap.calls == 0 && message.find("could not start") != std::string::npos,
+                                std::format("#195: when no worker can start, the task fails and says so (success {}, {} analyzed, \"{}\")",
+                                    succeeded,
+                                    overlap.calls,
+                                    message));
+                        }
+
+                        // The tracks have waveforms by now. Set aside, so that the task is asked for new ones,
+                        // and put back at the end.
+                        const auto pendingIds = std::format("{}, {}, {}", pending[0].trackId, pending[1].trackId, pending[2].trackId);
+                        SqliteDatabase side;
+                        const bool setAside = side.open(pathToString(theTrackLibrary.getDatabaseFilePath())) &&
+                                              side.execute("DROP TABLE IF EXISTS selftest_waveform_backup") &&
+                                              side.execute(std::format("CREATE TABLE selftest_waveform_backup AS "
+                                                                       "SELECT * FROM WaveformCache WHERE track_id IN ({})",
+                                                  pendingIds)) &&
+                                              side.execute(std::format("DELETE FROM WaveformCache WHERE track_id IN ({})", pendingIds));
+                        report.check(setAside, "#195: the three tracks' waveforms could be set aside");
+
+                        // Two workers, three tracks. Every analysis waits until two have been running at the
+                        // same time. The first track's then waits until the second has finished and gives the
+                        // third a second to start: it must not, because two tracks claimed and not yet stored
+                        // is as far as two workers may run ahead. So the results come in as 2nd, 1st, 3rd,
+                        // and are stored as 1st, 2nd, 3rd. Each wait gives up after five seconds: one worker
+                        // at a time still finishes then, and fails the check.
+                        {
+                            Overlap overlap;
+                            bool thirdStartedEarly{false};
+                            std::vector<bool> askedForWaveform(pending.size(), false);
+                            const auto analyze = [&](const std::filesystem::path &path, std::vector<unsigned char> *waveform, const std::atomic<bool> *)
+                            {
+                                const auto position = positionOf(path);
+                                std::unique_lock lock{overlap.mutex};
+                                ++overlap.calls;
+                                ++overlap.running;
+                                overlap.mostAtOnce = std::max(overlap.mostAtOnce, overlap.running);
+                                overlap.changed.notify_all();
+                                overlap.changed.wait_for(lock,
+                                    std::chrono::seconds{5},
+                                    [&]
+                                    {
+                                        return overlap.mostAtOnce >= 2 && (position != 0 || overlap.finished >= 1);
+                                    });
+                                if (position == 0)
+                                {
+                                    overlap.changed.wait_for(lock,
+                                        std::chrono::seconds{1},
+                                        [&]
+                                        {
+                                            return overlap.calls >= 3;
+                                        });
+                                    thirdStartedEarly = overlap.calls >= 3;
+                                }
+                                // A waveform that names its track, for the tracks that have none yet.
+                                if (waveform != nullptr && position < askedForWaveform.size())
+                                {
+                                    askedForWaveform[position] = true;
+                                    waveform->assign(16, static_cast<unsigned char>(position + 1));
+                                }
+                                --overlap.running;
+                                ++overlap.finished;
+                                overlap.changed.notify_all();
+                                return resultFor(position);
+                            };
+                            bool succeeded{false};
+                            std::string message;
+                            const auto analyzed = runTask(2, [](size_t) {}, analyze, succeeded, message);
+                            report.check(succeeded && analyzed == 3 && overlap.mostAtOnce == 2,
+                                std::format("#195: two workers analyze two tracks at the same time (success {}, {} analyzed, at most {} at once, \"{}\")",
+                                    succeeded,
+                                    analyzed,
+                                    overlap.mostAtOnce,
+                                    message));
+                            report.check(!thirdStartedEarly,
+                                std::format("#195: and the workers do not run further ahead of the writer than one track each (third track started "
+                                            "while the first was held back: {})",
+                                    thirdStartedEarly));
+
+                            // Each track holds the result of its own analysis, the first one included, and the
+                            // waveform it was given.
+                            const auto after = tracksUnder(db, rootFolderId);
+                            std::string stored;
+                            bool ownResults = true;
+                            for (size_t i = 0; i < pending.size(); ++i)
+                            {
+                                const auto found = after.find(pending[i].filename);
+                                const auto cached = found != after.end() ? EnergyAnalyzer::getCachedData(found->second) : std::nullopt;
+                                const auto introEnd = cached.has_value() && cached->isValid ? cached->introEnd.count() : int64_t{-1};
+                                ownResults = ownResults && introEnd == 1000 * static_cast<int64_t>(i + 1);
+                                stored += std::format("{}{}", i == 0 ? "" : " ", introEnd);
+                            }
+                            report.check(ownResults,
+                                std::format("#195: and each track stores its own result, in order (intro ends {} ms, want 1000 2000 3000)", stored));
+
+                            size_t asked{0};
+                            size_t ownWaveforms{0};
+                            for (size_t i = 0; i < pending.size(); ++i)
+                            {
+                                if (askedForWaveform[i])
+                                {
+                                    ++asked;
+                                    std::vector<unsigned char> blob;
+                                    const bool loaded = theTrackLibrary.loadWaveform(pending[i].trackId, blob).isOk();
+                                    ownWaveforms += (loaded && blob == std::vector<unsigned char>(16, static_cast<unsigned char>(i + 1))) ? 1 : 0;
+                                }
+                            }
+                            report.check(asked > 0 && ownWaveforms == asked,
+                                std::format("#195: and each track that had no waveform stores its own ({} of {} asked for)", ownWaveforms, asked));
+                        }
+
+                        // Cancelled while two analyses are under way, which take a while to notice: the task
+                        // says it is done only once both have returned. Once it says so the dialog can be
+                        // closed, which joins the task's thread on the message thread.
+                        {
+                            Overlap overlap;
+                            size_t runningAtCompletion{0};
+                            const auto analyze = [&](const std::filesystem::path &, std::vector<unsigned char> *, const std::atomic<bool> *cancel)
+                            {
+                                {
+                                    std::unique_lock lock{overlap.mutex};
+                                    ++overlap.calls;
+                                    ++overlap.running;
+                                    overlap.changed.notify_all();
+                                }
+                                for (int waited = 0; waited < 5000 && !cancel->load(); waited += 10)
+                                {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                                }
+                                std::this_thread::sleep_for(std::chrono::milliseconds{300}); // the decode's current block
+                                std::lock_guard lock{overlap.mutex};
+                                --overlap.running;
+                                return EnergyAnalysisResult{};
+                            };
+                            bool succeeded{true};
+                            std::string message;
+                            runTask(
+                                2,
+                                [](size_t) {},
+                                analyze,
+                                succeeded,
+                                message,
+                                [&]
+                                {
+                                    // Cancelled from the first report, once both analyses are under way.
+                                    std::unique_lock lock{overlap.mutex};
+                                    overlap.changed.wait_for(lock,
+                                        std::chrono::seconds{5},
+                                        [&]
+                                        {
+                                            return overlap.calls >= 2;
+                                        });
+                                    return true;
+                                },
+                                [&]
+                                {
+                                    std::lock_guard lock{overlap.mutex};
+                                    runningAtCompletion = overlap.running;
+                                });
+                            report.check(!succeeded && message == "Analysis cancelled" && overlap.calls == 2 && runningAtCompletion == 0,
+                                std::format("#195: a cancel is reported only after the analyses under way have returned (success {}, \"{}\", "
+                                            "{} still running when it was reported, {} started)",
+                                    succeeded,
+                                    message,
+                                    runningAtCompletion,
+                                    overlap.calls));
+                        }
+
+                        // The checks after this one build mixes from these tracks and work out their lengths
+                        // from tracks without energy data, which the transitions then do not use; and they
+                        // get the waveforms these tracks had, not the ones written above.
+                        const bool reset =
+                            setAside &&
+                            side.execute(std::format("UPDATE Tracks SET intro_end = NULL, outro_start = NULL, beat_locations_json = NULL "
+                                                     "WHERE track_id IN ({})",
+                                pendingIds)) &&
+                            side.execute(std::format("DELETE FROM WaveformCache WHERE track_id IN ({})", pendingIds)) &&
+                            side.execute("INSERT INTO WaveformCache SELECT * FROM selftest_waveform_backup") &&
+                            side.execute("DROP TABLE selftest_waveform_backup");
+                        report.check(reset, "#195: the three tracks are without energy data again, and have their own waveforms back");
                     }
                 }
             }

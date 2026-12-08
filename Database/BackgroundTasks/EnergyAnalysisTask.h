@@ -18,21 +18,33 @@
 
 #pragma once
 
+#include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/Includes/ILongRunningTask.h>
 #include <Database/Includes/TrackInfo.h>
+#include <atomic>
+#include <filesystem>
+#include <functional>
 #include <vector>
 
 namespace jucyaudio::database::background_tasks
 {
+    struct EnergyAnalysisTaskTestAccess;
+
     /**
      * @brief Long-running task that prepares track analysis caches before mix creation.
      *
      * This task ensures energy analysis data exists and opportunistically populates
      * waveform cache data so the mix editor avoids a second decode pass later.
      * It shows progress to the user and can be cancelled.
+     *
+     * Several tracks are analyzed at once, on up to four worker threads (#195). The database writes and
+     * the progress reports stay on the thread that runs the task, in the order of the tracks.
      */
     class EnergyAnalysisTask final : public database::ILongRunningTask
     {
+        // The self test replaces the analysis, sets the worker count, and makes a worker start fail.
+        friend struct EnergyAnalysisTaskTestAccess;
+
     public:
         /**
          * @brief Construct a task to prepare caches for the given tracks.
@@ -61,9 +73,20 @@ namespace jucyaudio::database::background_tasks
         bool wasSuccessful() const { return m_wasSuccessful; }
 
     private:
+        void runInternal(database::ProgressCallback progressCb, database::CompletionCallback completionCb, std::atomic<bool> &shouldCancel);
+
         std::vector<database::TrackInfo> m_tracks;
         int m_tracksAnalyzedCount = 0;
         bool m_wasSuccessful = false;
+
+        // What a worker calls for one track. Only the self test replaces it.
+        std::function<EnergyAnalysisResult(const std::filesystem::path &, std::vector<unsigned char> *, const std::atomic<bool> *)> m_analyze{
+            &EnergyAnalyzer::analyzeFile};
+        // Overrides the default worker count when non-zero. Only the self test sets it.
+        unsigned int m_workerCount{0};
+        // Called before each worker thread is started, with its index. Only the self test sets it, to make a
+        // start fail the way std::thread's constructor can.
+        std::function<void(size_t)> m_beforeWorkerStart{[](size_t) {}};
     };
 
 } // namespace jucyaudio::database::background_tasks

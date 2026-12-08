@@ -19,7 +19,15 @@
 #include <Database/BackgroundTasks/EnergyAnalysisTask.h>
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/TrackLibrary.h>
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <optional>
 #include <spdlog/spdlog.h>
+#include <system_error>
+#include <thread>
 
 namespace jucyaudio::database::background_tasks
 {
@@ -32,6 +40,24 @@ namespace jucyaudio::database::background_tasks
     void EnergyAnalysisTask::run(database::ProgressCallback progressCb,
                                   database::CompletionCallback completionCb,
                                   std::atomic<bool>& shouldCancel)
+    {
+        // An exception that left run() would leave the task's thread and end the application. The workers
+        // are stopped and joined while it unwinds out of runInternal.
+        try
+        {
+            runInternal(progressCb, completionCb, shouldCancel);
+        }
+        catch (const std::exception &e)
+        {
+            spdlog::error("EnergyAnalysisTask: Exception during analysis: {}", e.what());
+            m_wasSuccessful = false;
+            completionCb(false, std::string{"Analysis failed: "} + e.what());
+        }
+    }
+
+    void EnergyAnalysisTask::runInternal(database::ProgressCallback progressCb,
+                                          database::CompletionCallback completionCb,
+                                          std::atomic<bool>& shouldCancel)
     {
         struct WorkItem
         {
@@ -66,15 +92,134 @@ namespace jucyaudio::database::background_tasks
             return;
         }
 
-        spdlog::info("EnergyAnalysisTask: Need to process {} of {} tracks",
-                     tracksToProcess.size(), m_tracks.size());
-
         m_tracksAnalyzedCount = 0;
         int waveformsCachedCount = 0;
         const int totalToProcess = static_cast<int>(tracksToProcess.size());
 
+        // Measured in #195: six files took 3.4 s one after another, 0.94 s on four workers. Each worker
+        // decodes one file a block at a time, so four need four blocks of memory, not four files.
+        const unsigned int workersWanted = m_workerCount > 0 ? m_workerCount : std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+        const size_t workerCount = std::min<size_t>(workersWanted, tracksToProcess.size());
+        spdlog::info("EnergyAnalysisTask: Need to process {} of {} tracks, on {} worker thread(s)",
+                     tracksToProcess.size(), m_tracks.size(), workerCount);
+
+        // A worker fills the slot of the track it analyzed; this thread empties the slots in track order.
+        // A worker claims a track only while fewer than workerCount tracks are claimed and not yet stored,
+        // so a slow track holds back the others instead of letting every waveform of the selection pile
+        // up behind it: an eight-hour file has a waveform of about 10 MB.
+        struct Outcome
+        {
+            EnergyAnalysisResult result;
+            std::vector<unsigned char> waveform;
+        };
+        std::vector<std::optional<Outcome>> outcomes(tracksToProcess.size());
+        std::mutex outcomesMutex;
+        std::condition_variable changed; // a slot filled, a slot stored, or the workers told to stop
+        size_t nextTrack{0};             // the next track to claim; under outcomesMutex
+        size_t storedTracks{0};          // the slots this thread has taken; under outcomesMutex
+
+        // Reserved, so adding a worker never reallocates: a thread that started is in the vector before the
+        // next one is attempted.
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+
+        // The workers stop after their current track, which a cancel ends early, and are joined. Every
+        // report of the end calls this first: once the task says it is done, the dialog can be closed,
+        // and closing it joins the task's thread on the message thread, which must not then wait for a
+        // decode. The guard does the same for whatever else leaves this function - an exception - so that
+        // no joinable thread is destroyed, which calls std::terminate (#160).
+        std::atomic<bool> stopWorkers{false};
+        const auto stopAndJoinWorkers = [&]
+        {
+            stopWorkers = true;
+            changed.notify_all();
+            for (auto &thread : workers)
+            {
+                if (thread.joinable())
+                {
+                    thread.join();
+                }
+            }
+        };
+        struct JoinWorkersOnExit
+        {
+            const std::function<void()> stopAndJoin;
+            ~JoinWorkersOnExit()
+            {
+                stopAndJoin();
+            }
+        } joinWorkersOnExit{stopAndJoinWorkers};
+
+        for (size_t i = 0; i < workerCount; ++i)
+        {
+            try
+            {
+                m_beforeWorkerStart(i);
+                workers.emplace_back(
+                    [&]
+                    {
+                        while (true)
+                        {
+                            size_t index{0};
+                            {
+                                // The cancel flag is set without a notification, so the wait looks at it every 50 ms.
+                                std::unique_lock lock{outcomesMutex};
+                                while (nextTrack < tracksToProcess.size() && nextTrack >= storedTracks + workerCount && !shouldCancel && !stopWorkers)
+                                {
+                                    changed.wait_for(lock, std::chrono::milliseconds{50});
+                                }
+                                if (nextTrack >= tracksToProcess.size() || shouldCancel || stopWorkers)
+                                {
+                                    break;
+                                }
+                                index = nextTrack++;
+                            }
+                            const auto &item = tracksToProcess[index];
+
+                            // One pass over the file gives both the energy and the waveform. An exception
+                            // leaving a worker thread would end the application: it is a failed analysis.
+                            Outcome outcome;
+                            try
+                            {
+                                const auto filepath = item.track->reconstructFullPath();
+                                outcome.result = m_analyze(filepath, item.needsWaveform ? &outcome.waveform : nullptr, &shouldCancel);
+                            }
+                            catch (const std::exception &e)
+                            {
+                                spdlog::warn("EnergyAnalysisTask: Exception analyzing track {}: {}", item.track->trackId, e.what());
+                                outcome = Outcome{};
+                            }
+                            catch (...)
+                            {
+                                spdlog::warn("EnergyAnalysisTask: Unknown exception analyzing track {}", item.track->trackId);
+                                outcome = Outcome{};
+                            }
+
+                            {
+                                std::lock_guard lock{outcomesMutex};
+                                outcomes[index] = std::move(outcome);
+                            }
+                            changed.notify_all();
+                        }
+                    });
+            }
+            catch (const std::system_error &e)
+            {
+                // The workers share one list, so the ones that started still analyze every track.
+                spdlog::warn("EnergyAnalysisTask: started {} of {} worker threads: {}", workers.size(), workerCount, e.what());
+                break;
+            }
+        }
+        if (workers.empty())
+        {
+            m_wasSuccessful = false;
+            completionCb(false, "Energy analysis could not start a worker thread.");
+            return;
+        }
+
         const auto reportCancelled = [&]
         {
+            stopAndJoinWorkers();
             spdlog::info("EnergyAnalysisTask: Cancelled by user after {} tracks", m_tracksAnalyzedCount);
             m_wasSuccessful = false;
             completionCb(false, "Analysis cancelled");
@@ -94,10 +239,19 @@ namespace jucyaudio::database::background_tasks
 
             progressCb(progressPercent, "Processing: " + trackInfo.filename);
 
-            // One pass over the file gives both the energy and the waveform.
-            const auto filepath = trackInfo.reconstructFullPath();
-            std::vector<unsigned char> waveformBlob;
-            auto result = EnergyAnalyzer::analyzeFile(filepath, item.needsWaveform ? &waveformBlob : nullptr, &shouldCancel);
+            // The cancel flag is set without a notification, so the wait looks at it every 50 ms.
+            std::optional<Outcome> outcome;
+            {
+                std::unique_lock lock{outcomesMutex};
+                while (!outcomes[i].has_value() && !shouldCancel.load())
+                {
+                    changed.wait_for(lock, std::chrono::milliseconds{50});
+                }
+                outcome = std::move(outcomes[i]);
+                outcomes[i].reset();
+                storedTracks = i + 1;
+            }
+            changed.notify_all();
 
             // A cancel during this track: the analyzer stopped part-way, so what it returned is not a
             // failed analysis and nothing of it is stored.
@@ -106,6 +260,9 @@ namespace jucyaudio::database::background_tasks
                 reportCancelled();
                 return;
             }
+
+            const auto &result = outcome->result;
+            const auto &waveformBlob = outcome->waveform;
 
             if (item.needsEnergy)
             {
@@ -161,6 +318,7 @@ namespace jucyaudio::database::background_tasks
             }
         }
 
+        stopAndJoinWorkers(); // all tracks are stored, so the workers have nothing left to claim
         progressCb(100, "Processing complete");
 
         const std::string resultMsg =
