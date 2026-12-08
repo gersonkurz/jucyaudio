@@ -319,6 +319,13 @@ endif()
 # Fetch most dependencies with static linking
 FetchContent_MakeAvailable(JUCE nlohmann_json tabulate spdlog tomlplusplus taglib soundtouch lame projectm_presets)
 
+# SoundTouch's CMake hands its MSVC flags "/O2 /fp:fast" to target_compile_definitions, where they are not
+# compiler options, so an MSVC build got neither (#156). /O2 comes from the Release configuration anyway. With
+# /fp:fast, BPM analysis of 118 MP3s took 32 s instead of 38 s on x64, and no stored BPM changed.
+if(MSVC)
+    target_compile_options(SoundTouch PRIVATE $<$<CONFIG:Release,RelWithDebInfo>:/fp:fast>)
+endif()
+
 # Configure projectM options - shared library for LGPL compliance
 set(ENABLE_SDL_UI OFF CACHE BOOL "" FORCE)
 set(ENABLE_PLAYLIST ON CACHE BOOL "" FORCE)
