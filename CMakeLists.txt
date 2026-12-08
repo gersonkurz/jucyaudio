@@ -31,8 +31,21 @@ if(MSVC)
     set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG /OPT:REF /OPT:ICF")
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "/O2 /Zi /DNDEBUG")
     set(CMAKE_EXE_LINKER_FLAGS_RELWITHDEBINFO "/DEBUG")
+elseif(APPLE)
+    # ThinLTO for every language the app is built from (#157): C (sqlite3.c, LAME, projectM's C parts),
+    # C++, and Objective-C/C++ (the JUCE modules), not only C++. These variables are global, so the
+    # fetched dependencies pick them up too. The linker flags make each link run the LTO step for
+    # bitcode from all of them, the app and libprojectM-4.dylib alike.
+    set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -flto=thin")
+    foreach(lang C OBJC OBJCXX)
+        string(APPEND CMAKE_${lang}_FLAGS_RELEASE " -flto=thin")
+    endforeach()
+    string(APPEND CMAKE_EXE_LINKER_FLAGS_RELEASE " -flto=thin")
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS_RELEASE " -flto=thin")
+    set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g -DNDEBUG")
+    set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
 else()
-    # macOS/Linux: Enable optimized builds with debug info
+    # Linux: optimized builds; RelWithDebInfo and Debug carry debug info
     set(CMAKE_CXX_FLAGS_RELEASE "-O3 -DNDEBUG -flto")
     set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g -DNDEBUG")
     set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g")
