@@ -15,6 +15,15 @@ namespace jucyaudio
 
             ScannedFields Id3TagScanner::processTrack(TrackInfo &trackInfo, const std::filesystem::path &trackPath)
             {
+                std::vector<std::string> genreNames;
+                const auto established = readFile(trackInfo, trackPath, genreNames);
+                resolveGenres(trackInfo, genreNames, trackPath);
+                return established;
+            }
+
+            ScannedFields Id3TagScanner::readFile(TrackInfo &trackInfo, const std::filesystem::path &trackPath, std::vector<std::string> &genreNames)
+            {
+                genreNames.clear();
                 // TagLib uses C-style strings for paths, and often expects system native encoding.
                 // On macOS/Linux, filePath.string() (UTF-8 if locale is UTF-8) is usually fine.
                 // On Windows, TagLib might prefer wide strings or have specific UTF-8 path handling.
@@ -48,34 +57,11 @@ namespace jucyaudio
                 const auto genreFromTaglib = tag->genre();
                 if (!genreFromTaglib.isEmpty())
                 {
-                    const auto combinedGenreString = genreFromTaglib.to8Bit(true);
-                    const auto genreNames = splitString(combinedGenreString, ";,/|"); // Using your splitter idea
-                    for (const auto &genreNameWithSpaces : genreNames)
+                    for (const auto &genreNameWithSpaces : splitString(genreFromTaglib.to8Bit(true), ";,/|"))
                     {
-                        const auto genreName{trimToString(genreNameWithSpaces)};
-                        if (!genreName.empty())
+                        if (auto genreName{trimToString(genreNameWithSpaces)}; !genreName.empty())
                         {
-                            const auto tagId = m_tagManager.getOrCreateTagId(genreName, true /* create if missing */);
-                            if (tagId)
-                            {
-                                bool found = false;
-                                for (const auto existingId : trackInfo.tag_ids)
-                                {
-                                    if (existingId == *tagId)
-                                    {
-                                        found = true;
-                                        break;
-                                    }
-                                }
-                                if (!found)
-                                {
-                                    trackInfo.tag_ids.push_back(*tagId);
-                                }
-                            }
-                            else
-                            {
-                                spdlog::warn("Id3TagScanner: Could not get/create TagId for genre '{}' from file {}", genreName, pathToString(trackPath));
-                            }
+                            genreNames.push_back(std::move(genreName));
                         }
                     }
                 }
@@ -138,6 +124,22 @@ namespace jucyaudio
 
                 spdlog::debug("TagLib: Extracted tags for: {}", pathToString(trackPath));
                 return established;
+            }
+
+            void Id3TagScanner::resolveGenres(TrackInfo &trackInfo, const std::vector<std::string> &genreNames, const std::filesystem::path &trackPath)
+            {
+                for (const auto &genreName : genreNames)
+                {
+                    const auto tagId = m_tagManager.getOrCreateTagId(genreName, true /* create if missing */);
+                    if (!tagId)
+                    {
+                        spdlog::warn("Id3TagScanner: Could not get/create TagId for genre '{}' from file {}", genreName, pathToString(trackPath));
+                    }
+                    else if (std::ranges::find(trackInfo.tag_ids, *tagId) == trackInfo.tag_ids.end())
+                    {
+                        trackInfo.tag_ids.push_back(*tagId);
+                    }
+                }
             }
 
         } // namespace scanners

@@ -377,6 +377,29 @@ namespace jucyaudio
         /// that a count cannot see.
     } // namespace audio
 
+    namespace database
+    {
+        /// @brief Runs a TrackScanner with a file read, a reader count and reader starts the check chooses.
+        struct TrackScannerTestAccess
+        {
+            static void setReadFile(
+                TrackScanner &scanner, std::function<ScannedFields(TrackInfo &, const std::filesystem::path &, std::vector<std::string> &)> readFile)
+            {
+                scanner.m_readFile = std::move(readFile);
+            }
+
+            static void setReadThreads(TrackScanner &scanner, unsigned int threads)
+            {
+                scanner.m_readThreads = threads;
+            }
+
+            static void setBeforeReaderStart(TrackScanner &scanner, std::function<void(size_t)> hook)
+            {
+                scanner.m_beforeReaderStart = std::move(hook);
+            }
+        };
+    } // namespace database
+
     namespace database::background_tasks
     {
         /// @brief Runs a BpmAnalysisTask on a clock and with a worker count the check chooses.
@@ -10302,6 +10325,172 @@ namespace jucyaudio
                                     mixKept,
                                     goneRows,
                                     scanned));
+                        }
+                    }
+
+                    // Tags are read on several threads (#135). The read is replaced, so that a check can see
+                    // what ran when: it records how many reads ran at the same time, and gives each file a title
+                    // and a genre named after the file. Everything after the read - the genre's tag id, the row -
+                    // happens on the scan's thread, and each row has to end up with its own file's answer.
+                    {
+                        constexpr int parallelCount = 12;
+                        const auto stage = [&](const char *folder)
+                        {
+                            bool staged = std::filesystem::create_directories(batchRoot / folder, batchEc);
+                            for (int n = 1; n <= parallelCount; ++n)
+                            {
+                                staged = staged && writeSilentWav(file(n, folder), 8);
+                            }
+                            return staged ? batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / folder) : FolderId{-1};
+                        };
+                        struct Reads
+                        {
+                            std::mutex mutex;
+                            std::condition_variable changed;
+                            int running{0};
+                            int mostAtOnce{0};
+                            int calls{0};
+                        };
+                        // Waits, up to five seconds, until `together` reads have run at the same time.
+                        const auto readNamed = [](Reads &reads, int together)
+                        {
+                            return [&reads, together](TrackInfo &info, const std::filesystem::path &path, std::vector<std::string> &genres)
+                            {
+                                std::unique_lock lock{reads.mutex};
+                                ++reads.calls;
+                                ++reads.running;
+                                reads.mostAtOnce = std::max(reads.mostAtOnce, reads.running);
+                                reads.changed.notify_all();
+                                reads.changed.wait_for(lock,
+                                    std::chrono::seconds{5},
+                                    [&]
+                                    {
+                                        return reads.mostAtOnce >= together;
+                                    });
+                                --reads.running;
+                                const auto stem = pathToString(path.stem());
+                                info.title = "title-" + stem;
+                                genres = {"genre-" + stem};
+                                return ScannedFields::Tags;
+                            };
+                        };
+                        // Rows of the folder whose title, and whose genre, are their own file's.
+                        const auto ownAnswers = [&scalar](FolderId folder)
+                        {
+                            const auto titles = scalar(
+                                std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND title = 'title-' || replace(filename, '.wav', '')", folder));
+                            const auto genres = scalar(std::format("SELECT COUNT(*) FROM Tracks t JOIN TrackTags tt ON tt.track_id = t.track_id "
+                                                                   "JOIN Tags g ON g.tag_id = tt.tag_id "
+                                                                   "WHERE t.folder_id = {} AND g.name = 'genre-' || replace(t.filename, '.wav', '')",
+                                folder));
+                            return std::pair{titles, genres};
+                        };
+
+                        {
+                            const auto parallelRoot = stage("parallel");
+                            Reads reads;
+                            TrackScanner scanner{batchDb};
+                            TrackScannerTestAccess::setReadFile(scanner, readNamed(reads, 4));
+                            TrackScannerTestAccess::setReadThreads(scanner, 4);
+                            scanSucceeded = parallelRoot > 0 && scanner.scan({parallelRoot}, false, false, nullptr, nullptr, &neverCancel);
+                            const auto [titles, genres] = ownAnswers(parallelRoot);
+                            report.check(scanSucceeded && reads.calls == parallelCount && reads.mostAtOnce == 4,
+                                std::format("#135: a scan on four reader threads reads four files at the same time ({} of {} read, at most {} at once, "
+                                            "scan said {})",
+                                    reads.calls,
+                                    parallelCount,
+                                    reads.mostAtOnce,
+                                    scanSucceeded));
+                            report.check(titles == parallelCount && genres == parallelCount,
+                                std::format("#135: and each row has its own file's title and genre ({} and {} of {})", titles, genres, parallelCount));
+                        }
+
+                        // No reader thread can be started: the scan's own thread reads every file.
+                        {
+                            const auto refusedRoot = stage("refused-readers");
+                            Reads reads;
+                            TrackScanner scanner{batchDb};
+                            TrackScannerTestAccess::setReadFile(scanner, readNamed(reads, 1));
+                            TrackScannerTestAccess::setReadThreads(scanner, 4);
+                            TrackScannerTestAccess::setBeforeReaderStart(scanner,
+                                [](size_t)
+                                {
+                                    throw std::system_error{std::make_error_code(std::errc::resource_unavailable_try_again), "selftest refuses this thread"};
+                                });
+                            scanSucceeded = refusedRoot > 0 && scanner.scan({refusedRoot}, false, false, nullptr, nullptr, &neverCancel);
+                            const auto [titles, genres] = ownAnswers(refusedRoot);
+                            report.check(
+                                scanSucceeded && reads.calls == parallelCount && reads.mostAtOnce == 1 && titles == parallelCount && genres == parallelCount,
+                                std::format("#135: when no reader thread can start, the scan's thread reads every file ({} of {} read, at most {} at once, "
+                                            "{} own titles, {} own genres, scan said {})",
+                                    reads.calls,
+                                    parallelCount,
+                                    reads.mostAtOnce,
+                                    titles,
+                                    genres,
+                                    scanSucceeded));
+                        }
+
+                        // A read that throws after it has filled in a field: the new row is the file as the walk
+                        // found it, without that field.
+                        {
+                            std::error_code throwEc;
+                            const bool staged = std::filesystem::create_directories(batchRoot / "throwing", throwEc) && writeSilentWav(file(1, "throwing"), 8);
+                            const auto throwingRoot = staged ? batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "throwing") : FolderId{-1};
+                            TrackScanner scanner{batchDb};
+                            TrackScannerTestAccess::setReadFile(scanner,
+                                [](TrackInfo &info, const std::filesystem::path &, std::vector<std::string> &genres) -> ScannedFields
+                                {
+                                    info.title = "half-read";
+                                    genres = {"half-read"};
+                                    throw std::runtime_error{"selftest read fails halfway"};
+                                });
+                            scanSucceeded = throwingRoot > 0 && scanner.scan({throwingRoot}, false, false, nullptr, nullptr, &neverCancel);
+                            const auto rows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {}", throwingRoot));
+                            const auto halfRead = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND title = 'half-read'", throwingRoot));
+                            const auto halfGenre = scalar("SELECT COUNT(*) FROM Tags WHERE name = 'half-read'");
+                            report.check(scanSucceeded && rows == 1 && halfRead == 0 && halfGenre == 0,
+                                std::format("#135: a read that throws halfway leaves no half-read title or genre behind ({} row(s), {} half-read title(s), "
+                                            "{} half-read genre(s), scan said {})",
+                                    rows,
+                                    halfRead,
+                                    halfGenre,
+                                    scanSucceeded));
+                        }
+
+                        // A cancel that comes in while the last chunk is read stops the scan before it removes the
+                        // tracks whose files are gone: the new files are written, the gone one and its mix row stay.
+                        {
+                            std::error_code cancelEc;
+                            bool staged = std::filesystem::create_directories(batchRoot / "last-chunk", cancelEc) && writeSilentWav(file(1, "last-chunk"), 8);
+                            const auto lastRoot = staged ? batchDb.getFolderDatabase().findOrCreateFolderByPath(batchRoot / "last-chunk") : FolderId{-1};
+                            staged = staged && lastRoot > 0 && commitsOfScan({lastRoot}, false) >= 0 && scanSucceeded;
+                            const auto goneTrack = scalar(std::format("SELECT track_id FROM Tracks WHERE folder_id = {} AND filename = 't1.wav'", lastRoot));
+                            staged = staged && goneTrack > 0 && connection.execute("INSERT INTO Mixes (mix_id, name) VALUES (135, 'Last chunk 135');") &&
+                                     connection.execute(std::format(
+                                         "INSERT INTO MixTracks (mix_id, track_id, order_in_mix, mix_data) VALUES (135, {}, 0, '{{}}');", goneTrack)) &&
+                                     std::filesystem::remove(file(1, "last-chunk"), cancelEc) && writeSilentWav(file(2, "last-chunk"), 8) &&
+                                     writeSilentWav(file(3, "last-chunk"), 8);
+                            std::atomic<bool> cancel{false};
+                            TrackScanner scanner{batchDb};
+                            TrackScannerTestAccess::setReadFile(scanner,
+                                [&cancel](TrackInfo &info, const std::filesystem::path &path, std::vector<std::string> &)
+                                {
+                                    cancel = true;
+                                    info.title = "title-" + pathToString(path.stem());
+                                    return ScannedFields::Tags;
+                                });
+                            scanSucceeded = staged && scanner.scan({lastRoot}, false, true, nullptr, nullptr, &cancel);
+                            const auto newRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE folder_id = {} AND filename <> 't1.wav'", lastRoot));
+                            const auto goneRows = scalar(std::format("SELECT COUNT(*) FROM Tracks WHERE track_id = {}", goneTrack));
+                            const auto mixRows = scalar("SELECT COUNT(*) FROM MixTracks WHERE mix_id = 135");
+                            report.check(staged && !scanSucceeded && newRows == 2 && goneRows == 1 && mixRows == 1,
+                                std::format("#135: a cancel during the last chunk's reads keeps the gone track and its mix row, and writes the new files "
+                                            "({} new row(s), {} row(s) for the gone file, {} mix row(s), scan said {})",
+                                    newRows,
+                                    goneRows,
+                                    mixRows,
+                                    scanSucceeded));
                         }
                     }
                 }

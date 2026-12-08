@@ -2,8 +2,12 @@
 #include <Database/TrackScanner.h>
 #include <Utils/AssortedUtils.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <exception>
+#include <optional>
 #include <spdlog/spdlog.h>
 #include <set>
+#include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -13,9 +17,9 @@ namespace jucyaudio
     namespace database
     {
         TrackScanner::TrackScanner(ITrackDatabase &database)
-            : m_db{database}
+            : m_db{database},
+              m_tagScanner{m_db.getTagManager()}
         {
-            m_scanners.push_back(std::make_unique<scanners::Id3TagScanner>(m_db.getTagManager()));
         }
 
         bool TrackScanner::scan(const std::vector<FolderId> &folderIdsToScan,
@@ -264,7 +268,8 @@ namespace jucyaudio
             // Flushed when it is full, when the walk ends, and on every way out of the walk before that - a
             // cancellation, a root whose folders cannot be determined, a missing flag that cannot be cleared. So
             // everything that was read is in the database before anything below looks there, and a scan that
-            // stops early has written what it read, as it did when each track was written on the spot.
+            // stops early has written what it read, as it did when each track was written on the spot. The files
+            // the walk has found and not yet read (toRead, below) are read first on each of those ways out.
             //
             // Fifty, from two measurements: per track, a commit costs 1.06 ms alone and 0.03 ms shared among
             // fifty, and little less beyond that; and with the schema's triggers a batch holds the connection
@@ -288,6 +293,168 @@ namespace jucyaudio
                 pendingWrites.clear();
             };
 
+            // Files the walk has found and whose tags are not read yet (#135).
+            //
+            // Reading a file's tags is most of a first scan: on a hard disk 17 to 21 ms a file, one after
+            // another. Several reads at once are served faster, because the disk can order them, so the walk
+            // collects files and a few threads read them together. Everything else stays on this thread, in the
+            // order the walk found the files: the genres become tag ids here, through a tag manager whose cache
+            // is not locked, and so do the move detection and the batched writes.
+            //
+            // Read in chunks of 128 files: the walk stops while a chunk is read. A chunk walked is a chunk read,
+            // a cancelled or failed scan included, so that a scan that stops early has written every file it
+            // walked, as when each file was read on the spot. That makes a cancel wait for up to one chunk of
+            // reads: about 128 x 10 ms on eight threads, a sixth of a second.
+            // ponytail: walk and read take turns; a walk running alongside the reads would be the upgrade if
+            // walking ever costs as much as reading.
+            struct FileToRead final
+            {
+                TrackInfo info; ///< What the walk knows; the read adds the tags.
+                std::filesystem::path path;
+                std::string normalizedFilename;
+                std::vector<std::string> genreNames;     ///< Read from the file, resolved on this thread.
+                ScannedFields read{ScannedFields::None}; ///< What the read established.
+                std::exception_ptr failure;              ///< What the read threw, logged on this thread.
+            };
+            constexpr size_t readChunkSize{128};
+            std::vector<FileToRead> toRead;
+            toRead.reserve(readChunkSize);
+
+            // Reads every file in toRead, on up to m_readThreads threads with this one among them, so that a
+            // reader that cannot be started only makes it slower. Each file is read by one thread, and the vector
+            // does not change size until they are all joined.
+            const auto readTags = [this, &toRead]()
+            {
+                std::atomic<size_t> next{0};
+                const auto readSome = [this, &toRead, &next]()
+                {
+                    for (size_t i = next++; i < toRead.size(); i = next++)
+                    {
+                        auto &file = toRead[i];
+                        // Read into copies, taken on only when the read returns: a read that throws halfway has
+                        // filled in some fields, and the file is then left as the walk found it. The handler must
+                        // not throw - an exception leaving a reader thread ends the application - so it keeps the
+                        // exception for the scan's thread to log.
+                        try
+                        {
+                            auto info{file.info};
+                            std::vector<std::string> genreNames;
+                            file.read = m_readFile(info, file.path, genreNames);
+                            file.info = std::move(info);
+                            file.genreNames = std::move(genreNames);
+                        }
+                        catch (...)
+                        {
+                            file.failure = std::current_exception();
+                        }
+                    }
+                };
+
+                std::vector<std::thread> readers;
+                // Joined on every way out, an exception from a reader start included: destroying a joinable thread
+                // calls std::terminate (#160).
+                struct JoinOnExit final
+                {
+                    std::vector<std::thread> &threads;
+                    ~JoinOnExit()
+                    {
+                        for (auto &thread : threads)
+                        {
+                            if (thread.joinable())
+                            {
+                                thread.join();
+                            }
+                        }
+                    }
+                } joinOnExit{readers};
+                const size_t readerCount = std::min<size_t>(std::max(m_readThreads, 1u), toRead.size());
+                readers.reserve(readerCount);
+                for (size_t i = 1; i < readerCount; ++i)
+                {
+                    try
+                    {
+                        m_beforeReaderStart(i);
+                        readers.emplace_back(readSome);
+                    }
+                    catch (const std::system_error &e)
+                    {
+                        spdlog::warn("Started {} of {} tag reader threads: {}", readers.size(), readerCount - 1, e.what());
+                        break;
+                    }
+                }
+                readSome();
+            };
+
+            // Reads what the walk has collected and takes each file on as the walk used to right after reading it.
+            const auto readWalkedFiles = [this, &toRead, &readTags, &byNameAndSize, &possiblyMoved, &pendingWrites, &flushPendingWrites]()
+            {
+                if (toRead.empty())
+                {
+                    return;
+                }
+                readTags();
+                for (auto &file : toRead)
+                {
+                    if (file.failure)
+                    {
+                        try
+                        {
+                            std::rethrow_exception(file.failure);
+                        }
+                        catch (const std::exception &e)
+                        {
+                            spdlog::warn("Reading {} failed: {}", pathToString(file.path), e.what());
+                        }
+                        catch (...)
+                        {
+                            spdlog::warn("Reading {} failed with an unknown exception", pathToString(file.path));
+                        }
+                    }
+                    m_tagScanner.resolveGenres(file.info, file.genreNames, file.path);
+
+                    // What the scanner actually established, field group by field group.
+                    //
+                    // Not a yes-or-no: a file can give up its tags and defeat the audio property reader,
+                    // and the duration, samplerate, channels and bitrate are then zeroes that say
+                    // nothing about the file. Written over an existing row, those zeroes are not a scan
+                    // result - they are the erasure of one - so the write below is told exactly which
+                    // fields to believe.
+                    if (file.read == ScannedFields::None)
+                    {
+                        spdlog::warn("Nothing could be read from {}; its stored metadata is left as it is.", pathToString(file.path));
+                    }
+
+                    // Nothing under this name in this folder. Before inserting: is this a file that moved
+                    // here from somewhere else in scope? Decided after the walk - see possiblyMoved.
+                    if (file.info.trackId <= 0)
+                    {
+                        auto groupKey{std::format("{}|{}", file.normalizedFilename, file.info.filesize_bytes)};
+                        if (byNameAndSize.contains(groupKey))
+                        {
+                            // The key is carried along rather than rebuilt later. Two places composing the
+                            // same key is two places to get it wrong.
+                            possiblyMoved.push_back({std::move(file.info), std::move(groupKey), file.read});
+                            continue;
+                        }
+                    }
+
+                    // A new row, or - on a forced rescan - the row this file already has. Written with the batch.
+                    pendingWrites.push_back({std::move(file.info), file.read});
+                    if (pendingWrites.size() >= writeBatchSize)
+                    {
+                        flushPendingWrites();
+                    }
+                }
+                toRead.clear();
+            };
+
+            // On every way out of the walk: what it walked is read and written.
+            const auto finishWalked = [&readWalkedFiles, &flushPendingWrites]()
+            {
+                readWalkedFiles();
+                flushPendingWrites();
+            };
+
             // Every library root, to find the ones that lie below a root this scan walks. Refused without the
             // whole list: a root that is not in it is not protected below.
             std::vector<std::string> libraryRootPaths;
@@ -302,7 +469,7 @@ namespace jucyaudio
             {
                 if (m_pShouldCancel && *m_pShouldCancel)
                 {
-                    flushPendingWrites();
+                    finishWalked();
                     return false;
                 }
 
@@ -345,7 +512,7 @@ namespace jucyaudio
                 {
                     spdlog::error(
                         "Scan refused: the folders under root {} could not be determined - {}", pathToString(rootFolderPath), rootResult.errorMessage);
-                    flushPendingWrites();
+                    finishWalked();
                     return false;
                 }
 
@@ -378,7 +545,7 @@ namespace jucyaudio
                     if (const auto nestedResult = folderDatabase.getAllChildFolders({nestedId}, foldersInNested); !nestedResult.isOk())
                     {
                         spdlog::error("Scan refused: the folders under root {} could not be determined - {}", libraryRootPath, nestedResult.errorMessage);
-                        flushPendingWrites();
+                        finishWalked();
                         return false;
                     }
                     spdlog::warn("Root {}, which is below {}, is not there or cannot be listed ({}); nothing under it counts as looked at.",
@@ -408,7 +575,7 @@ namespace jucyaudio
                 {
                     if (m_pShouldCancel && *m_pShouldCancel)
                     {
-                        flushPendingWrites();
+                        finishWalked();
                         return false;
                     }
 
@@ -468,7 +635,7 @@ namespace jucyaudio
                                 if (!result.isOk())
                                 {
                                     spdlog::error("Failed to clear missing flag for track {} ({}): {}", existingTrackId, filename, result.errorMessage);
-                                    flushPendingWrites();
+                                    finishWalked();
                                     return false;
                                 }
                                 spdlog::info("Track {} ({}) is back on disk; cleared its missing flag.", existingTrackId, filename);
@@ -487,59 +654,34 @@ namespace jucyaudio
                         }
                     }
 
-                    TrackInfo currentTrackInfo;
-                    currentTrackInfo.trackId = existingTrackId;
-                    currentTrackInfo.filename = filename;
-                    currentTrackInfo.folderId = parentFolderId;
-                    currentTrackInfo.date_added = std::chrono::system_clock::now();
-                    currentTrackInfo.last_modified_fs = timestampFromInt64(file.getLastModificationTime().toMilliseconds());
-                    currentTrackInfo.filesize_bytes = file.getSize();
-                    assert(currentTrackInfo.is_missing == false);
-                    currentTrackInfo.last_scanned = std::chrono::system_clock::now();
-
-                    // What the scanners actually established, field group by field group.
-                    //
-                    // Not a yes-or-no: a file can give up its tags and defeat the audio property reader,
-                    // and the duration, samplerate, channels and bitrate are then zeroes that say
-                    // nothing about the file. Written over an existing row, those zeroes are not a scan
-                    // result - they are the erasure of one - so the write below is told exactly which
-                    // fields to believe.
-                    auto readFields = ScannedFields::None;
-                    for (const auto &scanner : m_scanners)
+                    FileToRead walked;
+                    walked.info.trackId = existingTrackId;
+                    walked.info.filename = filename;
+                    walked.info.folderId = parentFolderId;
+                    walked.info.date_added = std::chrono::system_clock::now();
+                    walked.info.last_modified_fs = timestampFromInt64(file.getLastModificationTime().toMilliseconds());
+                    walked.info.filesize_bytes = file.getSize();
+                    assert(walked.info.is_missing == false);
+                    walked.info.last_scanned = std::chrono::system_clock::now();
+                    walked.path = fullPath;
+                    walked.normalizedFilename = normalizedFilename;
+                    toRead.push_back(std::move(walked));
+                    if (toRead.size() >= readChunkSize)
                     {
-                        readFields |= scanner->processTrack(currentTrackInfo, fullPath);
-                    }
-
-                    if (readFields == ScannedFields::None)
-                    {
-                        spdlog::warn("Nothing could be read from {}; its stored metadata is left as it is.", pathToString(fullPath));
-                    }
-
-                    // Nothing under this name in this folder. Before inserting: is this a file that moved
-                    // here from somewhere else in scope? Decided after the walk - see possiblyMoved.
-                    if (existingTrackId <= 0)
-                    {
-                        auto groupKey{std::format("{}|{}", normalizedFilename, currentTrackInfo.filesize_bytes)};
-                        if (byNameAndSize.contains(groupKey))
-                        {
-                            // The key is carried along rather than rebuilt later. Two places composing the
-                            // same key is two places to get it wrong.
-                            possiblyMoved.push_back({std::move(currentTrackInfo), std::move(groupKey), readFields});
-                            continue;
-                        }
-                    }
-
-                    // A new row, or - on a forced rescan - the row this file already has. Written with the batch.
-                    pendingWrites.push_back({std::move(currentTrackInfo), readFields});
-                    if (pendingWrites.size() >= writeBatchSize)
-                    {
-                        flushPendingWrites();
+                        readWalkedFiles();
                     }
                 }
             }
 
             // Before the leftovers are looked at: the phases below read the database and write to it themselves.
-            flushPendingWrites();
+            finishWalked();
+
+            // The last chunk's reads take a moment, and a cancel that came in meanwhile has to stop the scan
+            // before the leftovers are marked missing or removed.
+            if (m_pShouldCancel && *m_pShouldCancel)
+            {
+                return false;
+            }
 
             // The walk is over, so the leftovers in existingTrackCache are exactly the tracks whose files
             // were not found. A held-back file matching one of those is a file that moved.
