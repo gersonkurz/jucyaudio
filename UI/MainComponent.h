@@ -58,9 +58,23 @@ namespace jucyaudio
             static constexpr int minimumWindowWidth = 800;
             static constexpr int minimumWindowHeight = 500;
 
-            /// @brief Gives a window the minimum size above as its resize limit. A window state saved below it, by a
-            ///        version that had no limit, is grown where it stood when it is restored (#180).
+            /// @brief Gives a window the minimum size above as its resize limit.
             static void applyMinimumWindowSize(juce::ResizableWindow &window);
+
+            /// @brief Restores a saved window state on a window that is on the desktop, through
+            ///        fitWindowStateToMinimum with the window's native frame and the real displays. False if the state
+            ///        cannot be used, as restoreWindowStateFromString.
+            static bool restoreWindowState(juce::ResizableWindow &window, const juce::String &state);
+
+            /// @brief A saved window state (getWindowStateAsString) grown to the minimum size and moved, if it has to
+            ///        be, to lie inside the display it was saved on (#180). A state saved below the minimum, by a
+            ///        version without one, would otherwise grow from where it stood and could end past the display's
+            ///        edge. Maximised states included: their rectangle is the size the window gets back when it is
+            ///        restored. Anything that is not four coordinates, or is already large enough, is returned as is.
+            /// @param frame The native frame around the saved area; the minimum includes it.
+            /// @param userAreaFor The usable area of the display a rectangle, frame included, is on.
+            static juce::String fitWindowStateToMinimum(
+                const juce::String &state, juce::BorderSize<int> frame, const std::function<juce::Rectangle<int>(juce::Rectangle<int>)> &userAreaFor);
 
             /// Opens the audio device. Posted by the first paint, not run from the constructor, so that the window
             /// does not wait for the device (#73). A second call does nothing.

@@ -1319,6 +1319,84 @@ namespace jucyaudio
             window.setResizeLimits(minimumWindowWidth, minimumWindowHeight, std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
         }
 
+        bool MainComponent::restoreWindowState(juce::ResizableWindow &window, const juce::String &state)
+        {
+            juce::BorderSize<int> frame;
+            if (auto *peer = window.getPeer())
+            {
+                if (const auto frameSize = peer->getFrameSizeIfPresent())
+                {
+                    frame = *frameSize;
+                }
+            }
+            const auto fitted = fitWindowStateToMinimum(state,
+                frame,
+                [](juce::Rectangle<int> outer)
+                {
+                    const auto *display = juce::Desktop::getInstance().getDisplays().getDisplayForRect(outer);
+                    return display != nullptr ? display->userArea : juce::Rectangle<int>{};
+                });
+            return fitted.isNotEmpty() && window.restoreWindowStateFromString(fitted);
+        }
+
+        juce::String MainComponent::fitWindowStateToMinimum(
+            const juce::String &state, juce::BorderSize<int> frame, const std::function<juce::Rectangle<int>(juce::Rectangle<int>)> &userAreaFor)
+        {
+            // Read as ResizableWindow::restoreWindowStateFromString reads it: an optional "fs", then x y w h, then
+            // whatever else, which is kept.
+            juce::StringArray tokens;
+            tokens.addTokens(state, false);
+            tokens.removeEmptyStrings();
+            tokens.trim();
+            const int first = tokens[0].startsWithIgnoreCase("fs") ? 1 : 0;
+            if (tokens.size() < first + 4)
+            {
+                return state;
+            }
+            const juce::Rectangle<int> saved{
+                tokens[first].getIntValue(), tokens[first + 1].getIntValue(), tokens[first + 2].getIntValue(), tokens[first + 3].getIntValue()};
+            // Before any arithmetic: adding the frame to the extreme values a damaged state can hold would overflow.
+            // An empty rectangle is refused by restoreWindowStateFromString, one at the minimum without its frame is
+            // at the minimum with it, and one that no display could hold is left to JUCE as it is.
+            constexpr int beyondAnyDisplay{1'000'000};
+            const bool extreme = std::abs(static_cast<int64_t>(saved.getX())) > beyondAnyDisplay ||
+                                 std::abs(static_cast<int64_t>(saved.getY())) > beyondAnyDisplay || saved.getWidth() > beyondAnyDisplay ||
+                                 saved.getHeight() > beyondAnyDisplay;
+            if (saved.isEmpty() || extreme || (saved.getWidth() >= minimumWindowWidth && saved.getHeight() >= minimumWindowHeight))
+            {
+                return state;
+            }
+            // The state holds the area inside the native frame; the minimum, as the resize limit applies it, is the
+            // size of the window with its frame, and that is what has to fit on the display.
+            const auto savedOuter = frame.addedTo(saved);
+            if (savedOuter.getWidth() >= minimumWindowWidth && savedOuter.getHeight() >= minimumWindowHeight)
+            {
+                return state;
+            }
+
+            // The display is chosen by the rectangle as saved: the grown one can overlap a neighbouring display more.
+            // The window is moved, never shrunk, and only along a dimension that fits: one wider or taller than the
+            // display keeps its position along it, as it was saved.
+            auto outer = savedOuter.withSize(std::max(savedOuter.getWidth(), minimumWindowWidth), std::max(savedOuter.getHeight(), minimumWindowHeight));
+            if (const auto area = userAreaFor(savedOuter); !area.isEmpty())
+            {
+                if (outer.getWidth() <= area.getWidth())
+                {
+                    outer.setX(std::clamp(outer.getX(), area.getX(), area.getRight() - outer.getWidth()));
+                }
+                if (outer.getHeight() <= area.getHeight())
+                {
+                    outer.setY(std::clamp(outer.getY(), area.getY(), area.getBottom() - outer.getHeight()));
+                }
+            }
+            const auto fitted = frame.subtractedFrom(outer);
+            tokens.set(first, juce::String{fitted.getX()});
+            tokens.set(first + 1, juce::String{fitted.getY()});
+            tokens.set(first + 2, juce::String{fitted.getWidth()});
+            tokens.set(first + 3, juce::String{fitted.getHeight()});
+            return tokens.joinIntoString(" ");
+        }
+
         void MainComponent::paint(juce::Graphics &g)
         {
             // Optionally fill the main background if child components don't

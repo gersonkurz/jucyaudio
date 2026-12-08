@@ -18664,6 +18664,110 @@ namespace jucyaudio
                     const int limitHeight = constrainer != nullptr ? constrainer->getMinimumHeight() : -1;
                     report.check(limitWidth == MainComponent::minimumWindowWidth && limitHeight == MainComponent::minimumWindowHeight,
                         std::format("#176: the main window's resize limit is its minimum size ({} x {})", limitWidth, limitHeight));
+
+                    // #180: a state saved below the minimum is grown inside the display it was saved on. Two displays
+                    // side by side, picked as Displays::getDisplayForRect does, by the largest overlap.
+                    const juce::Rectangle<int> left{0, 0, 1920, 1040};
+                    const juce::Rectangle<int> right{1920, 0, 1920, 1040};
+                    const auto userAreaFor = [&](juce::Rectangle<int> r)
+                    {
+                        return left.getIntersection(r).getWidth() * left.getIntersection(r).getHeight() >=
+                                       right.getIntersection(r).getWidth() * right.getIntersection(r).getHeight()
+                                   ? left
+                                   : right;
+                    };
+                    const auto expectFitted =
+                        [&](const juce::String &saved, const juce::String &expected, const std::string &what, juce::BorderSize<int> frame = {})
+                    {
+                        const auto got = MainComponent::fitWindowStateToMinimum(saved, frame, userAreaFor);
+                        report.check(got == expected,
+                            std::format("#180: {}: '{}' is restored as '{}' (got '{}')", what, saved.toStdString(), expected.toStdString(), got.toStdString()));
+                    };
+                    // 320 px flush with the right edge of the left display: grown to 800 x 500 and moved left, not
+                    // onto the right display, which the grown rectangle overlaps more (480 px against 320).
+                    expectFitted("1600 100 320 300", "1120 100 800 500", "a narrow window at a shared display edge stays on its display");
+                    expectFitted("fs 1600 100 320 300", "fs 1120 100 800 500", "a maximised one gets the same size back when restored");
+                    expectFitted("100 900 900 300", "100 540 900 500", "a short window at the bottom edge");
+                    expectFitted("2000 50 1000 700", "2000 50 1000 700", "a state at the minimum or above is unchanged");
+                    expectFitted("fs abc", "fs abc", "a malformed state is left to restoreWindowStateFromString");
+                    expectFitted("fs 0 0 2147483647 0",
+                        "fs 0 0 2147483647 0",
+                        "an empty rectangle is left to restoreWindowStateFromString before the frame is added",
+                        juce::BorderSize<int>{31, 8, 8, 8});
+                    expectFitted("0 0 2147483647 10",
+                        "0 0 2147483647 10",
+                        "a rectangle no display could hold is not given a frame",
+                        juce::BorderSize<int>{31, 8, 8, 8});
+                    // Moved, not shrunk: a window wider than its display keeps its width and its x, and only grows.
+                    expectFitted("100 100 2200 300", "100 100 2200 500", "a window spanning both displays keeps its width");
+                    // The minimum includes the native frame, as the resize limit applies it, and the frame stays on the
+                    // display too: 31 px of title bar and 8 px of border.
+                    const juce::BorderSize<int> nativeFrame{31, 8, 8, 8};
+                    expectFitted("100 100 784 461", "100 100 784 461", "a state at the minimum with its frame is unchanged", nativeFrame);
+                    expectFitted("1600 100 320 300", "1128 100 784 461", "a narrow state is grown and moved with its frame", nativeFrame);
+
+                    // The same through a real window with a native title bar, as the main window is restored: on the
+                    // desktop and hidden, then shown. Its outer bounds have to be at least the minimum and on the
+                    // display, for the state as saved and, maximised, once it is restored. Windows only: there
+                    // maximising and restoring are synchronous, while macOS animates both asynchronously. And only on a
+                    // display that can hold the minimum with its frame, so that a small one is not reported as a defect.
+#if JUCE_WINDOWS
+                    const auto *display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+                    juce::DocumentWindow native{"selftest-180", juce::Colours::black, juce::DocumentWindow::allButtons};
+                    native.setUsingNativeTitleBar(true);
+                    native.setResizable(true, true);
+                    MainComponent::applyMinimumWindowSize(native);
+                    juce::BorderSize<int> frame;
+                    if (auto *peer = native.getPeer())
+                    {
+                        if (const auto frameSize = peer->getFrameSizeIfPresent())
+                        {
+                            frame = *frameSize;
+                        }
+                    }
+                    const auto area = display != nullptr ? display->userArea : juce::Rectangle<int>{};
+                    if (area.getWidth() < MainComponent::minimumWindowWidth + 320 || area.getHeight() < MainComponent::minimumWindowHeight + 100)
+                    {
+                        report.note(std::format("#180: the primary display's work area ({}) is too small for the real-window restore check, "
+                                                "which was not run",
+                            area.toString().toStdString()));
+                    }
+                    else
+                    {
+                        for (const bool maximised : {false, true})
+                        {
+                            // 320 x 300 inside the frame, flush with the display's right edge, as a version without a
+                            // minimum could save it.
+                            const juce::Rectangle<int> saved{area.getRight() - 320 - frame.getRight(), area.getY() + 100, 320, 300};
+                            const auto state = juce::String{maximised ? "fs " : ""} + saved.toString();
+                            const bool restored = MainComponent::restoreWindowState(native, state);
+                            native.setVisible(true);
+                            const bool wasMaximised = native.isFullScreen();
+                            if (maximised)
+                            {
+                                native.setFullScreen(false);
+                            }
+                            const auto outer = frame.addedTo(native.getBounds());
+                            report.check(restored && wasMaximised == maximised && !native.isFullScreen() &&
+                                             outer.getWidth() >= MainComponent::minimumWindowWidth && outer.getHeight() >= MainComponent::minimumWindowHeight &&
+                                             area.contains(outer),
+                                std::format("#180: a real window restored from '{}'{} is at least the minimum and on its display "
+                                            "(maximised after restore: {}, window with frame {}, display area {}, frame {} {} {} {})",
+                                    state.toStdString(),
+                                    maximised ? " and then un-maximised" : "",
+                                    wasMaximised,
+                                    outer.toString().toStdString(),
+                                    area.toString().toStdString(),
+                                    frame.getTop(),
+                                    frame.getLeft(),
+                                    frame.getBottom(),
+                                    frame.getRight()));
+                            native.setVisible(false);
+                        }
+                    }
+#else
+                    report.note("#180: the real-window restore check runs on Windows only (macOS maximises asynchronously)");
+#endif
                 }
 
                 // #73: the splash decodes its logo from the embedded JPEG and takes the logo's size, 1024 x 800 as before

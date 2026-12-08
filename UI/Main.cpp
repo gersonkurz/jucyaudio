@@ -331,9 +331,9 @@ namespace jucyaudio
                 // returns false for a string it cannot use - an empty setting, a truncated one, a
                 // zero-sized rectangle - so a damaged config gives a centred window rather than an
                 // unusable one. A window saved on a monitor that is no longer attached is pulled
-                // back onto a real display by JUCE, not by us.
-                const auto savedWindowState{config::theSettings.uiSettings.windowState.get()};
-                if (savedWindowState.empty() || !mainWindow->restoreWindowStateFromString(savedWindowState))
+                // back onto a real display by JUCE, not by us. One saved below the minimum size is grown
+                // inside its display first (#180).
+                if (!jucyaudio::ui::MainComponent::restoreWindowState(*mainWindow, juce::String{config::theSettings.uiSettings.windowState.get()}))
                 {
                     mainWindow->centreWithSize(1200, 800);
                 }
