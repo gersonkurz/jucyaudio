@@ -1128,6 +1128,28 @@ if(APPLE)
     if(DYLIBBUNDLER)
         message(STATUS "Found dylibbundler: ${DYLIBBUNDLER}")
 
+        # A sanitizer build links clang's runtime (libclang_rt.tsan_osx_dynamic.dylib or the asan one)
+        # through @rpath. dylibbundler has to find it to copy it into the bundle, and a library it cannot
+        # find makes it ask for the directory on stdin, again and again, with no terminal to answer: the
+        # build never ends and its log grows without limit.
+        set(DYLIBBUNDLER_SANITIZER_SEARCH "")
+        if(JUCYAUDIO_SANITIZER)
+            if(JUCYAUDIO_SANITIZER STREQUAL "thread")
+                set(SANITIZER_RUNTIME "libclang_rt.tsan_osx_dynamic.dylib")
+            else()
+                set(SANITIZER_RUNTIME "libclang_rt.asan_osx_dynamic.dylib")
+            endif()
+            execute_process(
+                COMMAND ${CMAKE_CXX_COMPILER} -print-file-name=${SANITIZER_RUNTIME}
+                OUTPUT_VARIABLE SANITIZER_RUNTIME_PATH
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(NOT IS_ABSOLUTE "${SANITIZER_RUNTIME_PATH}" OR NOT EXISTS "${SANITIZER_RUNTIME_PATH}")
+                message(FATAL_ERROR "The compiler does not know where ${SANITIZER_RUNTIME} is ('${SANITIZER_RUNTIME_PATH}').")
+            endif()
+            get_filename_component(SANITIZER_RUNTIME_DIR "${SANITIZER_RUNTIME_PATH}" DIRECTORY)
+            set(DYLIBBUNDLER_SANITIZER_SEARCH -s "${SANITIZER_RUNTIME_DIR}")
+        endif()
+
         # Add custom command to bundle dependencies after build
         add_custom_command(TARGET jucyaudio POST_BUILD
             # Clean extended attributes that interfere with codesigning
@@ -1142,9 +1164,23 @@ if(APPLE)
                 -s "${CMAKE_BINARY_DIR}/$<CONFIG>"
                 -s "${CMAKE_BINARY_DIR}/${ARCH_DIR}-$<CONFIG>"
                 -s "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+                ${DYLIBBUNDLER_SANITIZER_SEARCH}
             COMMENT "Bundling dependencies into .app..."
             VERBATIM
         )
+        if(JUCYAUDIO_SANITIZER)
+            # dylibbundler turned clang's two sanitizer rpaths into copies of its own, in the executable and in
+            # libprojectM; dyld refuses those.
+            add_custom_command(TARGET jucyaudio POST_BUILD
+                COMMAND ${CMAKE_COMMAND}
+                    -DEXECUTABLE=$<TARGET_FILE:jucyaudio>
+                    -DLIBS_DIR=$<TARGET_BUNDLE_DIR:jucyaudio>/Contents/libs
+                    -DRPATH=@executable_path/../libs/
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/RemoveDuplicateRpaths.cmake"
+                COMMENT "Removing duplicate rpaths from the sanitizer build..."
+                VERBATIM
+            )
+        endif()
     else()
         message(WARNING "dylibbundler not found. Install with: brew install dylibbundler")
         message(WARNING "The .app will require Homebrew libraries to be installed.")
