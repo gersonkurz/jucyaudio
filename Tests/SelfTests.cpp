@@ -16581,7 +16581,7 @@ namespace jucyaudio
                 using Engine = audio::MixPlaybackEngineTestAccess;
                 constexpr int kRampFiles = 5;
                 constexpr int kRampSamples = 44100;
-                constexpr int kCueMs = 100;
+                static constexpr int kCueMs = 100;
                 constexpr int kSegmentMs = 900;
                 constexpr int kBlock = 512;
                 // Sample n of ramp k (1-based) holds base(k) + 4 * (n % 1000): a step of four, so a one-sample slip
