@@ -1,0 +1,98 @@
+# Build and headless self test on every push to main and on every pull request (#165, item 1).
+# The self test runs against a throwaway config root under the build directory; see `just selftest`.
+# The sanitizer jobs (#165, items 2 and 3) run on pushes to main and on demand, not on pull requests, and
+# are advisory: a failure there shows in the run but does not fail it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    # windows-2025 carries Visual Studio 2026, which CMakePresets.json pins as the generator.
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install just
+        run: choco install just --no-progress -y
+      - name: Build and self test
+        run: just selftest
+      - name: Keep the self test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-windows-x64
+          path: build-x64-release/selftest-root/*-results.txt
+          if-no-files-found: warn
+
+  macos-arm64:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install just and dylibbundler
+        # dylibbundler fills Contents/libs after the build (CMakeLists.txt); without it the app does not launch.
+        run: brew install just dylibbundler
+      - name: Build and self test
+        run: just selftest
+      - name: Keep the self test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-macos-arm64
+          path: build-arm64/selftest-root/*-results.txt
+          if-no-files-found: warn
+
+  windows-x64-asan:
+    if: github.event_name != 'pull_request'
+    continue-on-error: true
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install just
+        run: choco install just --no-progress -y
+      - name: AddressSanitizer self test
+        run: just selftest-asan
+      - name: Keep the self test results and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-windows-x64-asan
+          path: |
+            build-x64-asan/selftest-root/*-results.txt
+            build-x64-asan/selftest-root/asan.*
+          if-no-files-found: warn
+
+  macos-arm64-sanitizer:
+    if: github.event_name != 'pull_request'
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [tsan, asan]
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install just and dylibbundler
+        run: brew install just dylibbundler
+      - name: Sanitizer self test
+        run: just selftest-${{ matrix.sanitizer }}
+      - name: Keep the self test results and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selftest-macos-arm64-${{ matrix.sanitizer }}
+          path: |
+            build-arm64-${{ matrix.sanitizer }}/selftest-root/*-results.txt
+            build-arm64-${{ matrix.sanitizer }}/${{ matrix.sanitizer }}.*
+          if-no-files-found: warn

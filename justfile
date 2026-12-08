@@ -272,18 +272,84 @@ run config=default_build_type:
 # as JUCYAUDIO_SELFTEST_SUITES.
 [macos]
 selftest config=default_build_type $JUCYAUDIO_SELFTEST_SUITES="":
+    just build {{config}}
+    just _selftest-run-macos build-{{arch}} {{config}}
+
+# The self test under ThreadSanitizer (macOS), in a build tree of its own, build-<arch>-tsan: the whole
+# tree, dependencies included, built with -fsanitize=thread (RelWithDebInfo). A race report makes the
+# process exit with 66 when it ends, and the report is printed from build-<arch>-tsan/tsan.<pid>. The
+# first build compiles everything again. The parameter selects suites as it does for `just selftest`.
+[macos]
+selftest-tsan $JUCYAUDIO_SELFTEST_SUITES="":
+    just _selftest-sanitizer-macos thread tsan
+
+# The self test under AddressSanitizer (macOS), in build-<arch>-asan, as selftest-tsan. A report stops
+# the process with a non-zero exit code and is printed from build-<arch>-asan/asan.<pid>. Leak detection
+# is not available on macOS arm64.
+[macos]
+selftest-asan $JUCYAUDIO_SELFTEST_SUITES="":
+    just _selftest-sanitizer-macos address asan
+
+[macos]
+_selftest-sanitizer-macos sanitizer short fresh="":
+    cmake -B build-{{arch}}-{{short}} {{fresh}} -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_OSX_ARCHITECTURES={{native_arch}} -DJUCYAUDIO_SANITIZER={{sanitizer}}
+    cmake --build build-{{arch}}-{{short}} -j{{cpu_count}}
+    just _selftest-run-macos build-{{arch}}-{{short}} RelWithDebInfo
+
+# Runs the built app's self test in a tree. The sanitizers write their reports next to the self-test
+# root rather than into it: the root has to be empty when the self test starts, and the scan suite reads it.
+# abort_on_error=0: on macOS the sanitizers abort by default, which leaves a crash report and dialog for
+# every finding; with it a report ends the process with an exit code instead. The log path is quoted inside
+# the options, which split at spaces, commas and colons, so that a checkout path with any of them works.
+[macos]
+_selftest-run-macos tree config:
     #!/usr/bin/env bash
     set -euo pipefail
-    just build {{config}}
     # A config root whose name is not ASCII, as on Windows (#213).
-    conf="$PWD/build-{{arch}}/selftest-config-é"
-    root="$PWD/build-{{arch}}/selftest-root"
-    rm -rf "$conf" "$root" && mkdir -p "$conf" "$root"
+    conf="$PWD/{{tree}}/selftest-config-é"
+    root="$PWD/{{tree}}/selftest-root"
+    rm -rf "$conf" "$root" "$PWD/{{tree}}"/tsan.* "$PWD/{{tree}}"/asan.* && mkdir -p "$conf" "$root"
     code=0
-    JUCYAUDIO_CONFIG="$conf" JUCYAUDIO_SELFTEST_ROOT="$root" ./build-{{arch}}/jucyaudio_artefacts/{{config}}/JucyAudio.app/Contents/MacOS/JucyAudio --selftest-scan || code=$?
-    cat "$root"/*-results.txt
+    JUCYAUDIO_CONFIG="$conf" JUCYAUDIO_SELFTEST_ROOT="$root" TSAN_OPTIONS="log_path=\"$PWD/{{tree}}/tsan\":abort_on_error=0" ASAN_OPTIONS="log_path=\"$PWD/{{tree}}/asan\":abort_on_error=0" \
+        ./{{tree}}/jucyaudio_artefacts/{{config}}/JucyAudio.app/Contents/MacOS/JucyAudio --selftest-scan || code=$?
+    cat "$root"/*-results.txt || true
+    for report in "$PWD/{{tree}}"/tsan.* "$PWD/{{tree}}"/asan.*; do
+        [ -e "$report" ] || continue
+        echo "Sanitizer report: $report"
+        cat "$report"
+    done
     if [ "$code" -ne 0 ]; then echo "SELF TEST FAILED"; exit "$code"; fi
     echo "Self test passed."
+
+# The release gate (macOS), as on Windows: a fresh configure, build and self test of build-<arch>, a fresh
+# configure and self test of each sanitizer tree (ThreadSanitizer, AddressSanitizer), and a rehearsal
+# disk image from the same build-<arch> in build-<arch>/release-check, which leaves releases/ alone. <arch>
+# is the machine's own (arm64 or x86_64). All suites run, whatever JUCYAUDIO_SELFTEST_SUITES says. It
+# stops at the first step that fails with "release-check: FAILED at '<step>' with exit code <n>", or ends
+# with a PASSED line.
+[macos]
+release-check:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    export JUCYAUDIO_SELFTEST_SUITES=""
+    tree="build-{{native_arch}}"
+    step() {
+        local name="$1"; shift
+        echo "release-check: $name"
+        "$@"
+        local rc=$?
+        if [ "$rc" -ne 0 ]; then echo "release-check: FAILED at '$name' with exit code $rc"; exit "$rc"; fi
+    }
+    step "fresh configure" cmake -B "$tree" --fresh -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES={{native_arch}}
+    step "build" just _build-macos Release {{native_arch}}
+    step "self test" just _selftest-run-macos "$tree" Release
+    step "ThreadSanitizer fresh configure and self test" just _selftest-sanitizer-macos thread tsan --fresh
+    step "AddressSanitizer fresh configure and self test" just _selftest-sanitizer-macos address asan --fresh
+    rm -rf "$tree/release-check"
+    step "disk image" just _package-macos {{native_arch}} Release "$tree/release-check"
+    dmg=$(ls "$tree"/release-check/*.dmg 2>/dev/null | head -1)
+    if [ -z "$dmg" ]; then echo "release-check: FAILED at 'disk image' with exit code 1 - no .dmg in $tree/release-check"; exit 1; fi
+    echo "release-check: PASSED for {{native_arch}} - self test, ThreadSanitizer and AddressSanitizer self tests passed, disk image built: $dmg"
 
 # Record recovery data for every mix that has none, and write each a playlist (macOS).
 [macos]
@@ -343,13 +409,13 @@ package:
 # ============================================================================
 
 [macos]
-_package-macos arch_target config="Release":
+_package-macos arch_target config="Release" outdir="releases":
     @just _build-macos {{config}} {{arch_target}}
     @just _bundle-licenses-macos {{arch_target}} {{config}}
     cd build-{{arch_target}} && cpack -G DragNDrop
-    @mkdir -p releases
-    @mv build-{{arch_target}}/*.dmg releases/ 2>/dev/null || true
-    @echo "Package created in releases/"
+    @mkdir -p "{{outdir}}"
+    @mv build-{{arch_target}}/*.dmg "{{outdir}}/" 2>/dev/null || true
+    @echo "Package created in {{outdir}}/"
 
 [macos]
 _package-offline-macos arch_target config="Release":

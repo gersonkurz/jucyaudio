@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Windows installer migrated from NSIS to a self-contained **MSI** built with the `msis` tool / WiX (`just package-x64`); ships the app-local MSVC runtime, so no VC++ redistributable is required
 - `cmake --install` now stages a clean payload (dependency install rules suppressed via `EXCLUDE_FROM_ALL`)
 - `just selftest-asan` runs the self test under AddressSanitizer on Windows x64, with the whole tree and its dependencies built with the sanitizer (`JUCYAUDIO_SANITIZER`); `just selftest` and `just selftest-asan` can run selected suites; on Windows, `just release-check` runs a fresh configure, the self test and a rehearsal installer for the shell's architecture (x64 or ARM64; x86 is refused), adds the AddressSanitizer self test on x64 only, and stops at the first step that fails (#165)
+- On macOS, `just selftest-tsan` and `just selftest-asan` run the self test under ThreadSanitizer and AddressSanitizer, and `just release-check` runs a fresh configure, the self test, both sanitizer self tests and a rehearsal disk image; a CI workflow builds and self-tests Windows x64 and macOS arm64 on every push to `main` and every pull request, with advisory sanitizer jobs (#165)
+- A library `dylibbundler` cannot find fails the macOS build instead of hanging it (#245)
 - Windows packaging stages into an empty install directory, so a file dropped from the install rules no longer stays in the MSI (#199)
 - CMake option `JUCYAUDIO_LOG_JUCE_ASSERTIONS` (off by default) compiles JUCE's assertions in and sends them to `juce::Logger`, for a self-test run that looks for them; it slows the build and is meant for a tree of its own (#193)
 

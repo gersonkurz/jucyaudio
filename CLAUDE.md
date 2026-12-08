@@ -63,7 +63,24 @@ just release-check           # Fresh configure, selftest, selftest-asan (x64) an
 the whole tree, dependencies included, with `/fsanitize=address` and without optimization, then runs the
 same ten suites. A report stops the process with a non-zero exit code and is printed from
 `build-x64-asan/selftest-root/asan.<pid>`. The first build compiles everything again, which took seven to ten minutes here.
-`JUCYAUDIO_SANITIZER` also accepts `thread` for clang; there is no recipe for it yet (#165).
+
+**macOS-specific:**
+```bash
+just selftest-tsan           # The self test under ThreadSanitizer, in its own tree build-<arch>-tsan (RelWithDebInfo)
+just selftest-asan           # The self test under AddressSanitizer, in its own tree build-<arch>-asan (RelWithDebInfo)
+just release-check           # Fresh configure, selftest, both sanitizer self tests and a rehearsal DMG under build-<arch>/release-check
+```
+
+Both macOS sanitizer recipes build the whole tree with `-DJUCYAUDIO_SANITIZER=thread` or `=address` and
+run the same ten suites; the suite parameter works as for `just selftest`. A report makes the run fail
+(ThreadSanitizer exits with 66, AddressSanitizer with 1; `abort_on_error=0`, so macOS writes no crash
+report) and is printed from `build-<arch>-<tsan|asan>/<tsan|asan>.<pid>`, next to the self-test root
+rather than in it.
+
+CI (`.github/workflows/ci.yml`) builds and runs `just selftest` on Windows x64 and macOS arm64 on every
+push to `main` and every pull request; a green run is a gate for tagging 2.2. On pushes to `main` and on
+demand it also runs `just selftest-asan` (Windows x64) and `just selftest-tsan` / `just selftest-asan`
+(macOS arm64), as advisory jobs.
 
 All Windows build recipes drive the **CMake presets** in `CMakePresets.json` (which pin the
 `Visual Studio 18 2026` generator), so `just build`/`run` and Visual Studio share one configured

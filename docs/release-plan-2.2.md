@@ -22,8 +22,9 @@ What remains is the release gates in Section 3:
 
 - Bug fixes tracked in [GitHub issues](https://github.com/gersonkurz/jucyaudio/issues); the ones that
   must be fixed before tagging carry the `P1` label.
-- A macOS build and self-test of the current tree. The last recorded one is issue #31; every change
-  since has been verified on Windows only.
+- A green CI run (`.github/workflows/ci.yml`: build and `just selftest` on Windows x64 and macOS
+  arm64) on the commit to be tagged. Before CI, the last recorded macOS build and self-test was
+  issue #31.
 - Manual GUI QA (Section 3), and the tag decision in Section 4.
 
 **Completed MUST-HAVE Features:**
@@ -44,7 +45,8 @@ Reference: `docs/ROADMAP.md`
 ## 3. Release Gates (minimum)
 
 - Feature completeness: all MUST-HAVE items marked done.
-- Build health: successful non-GUI builds on Windows and macOS paths.
+- Build health: the CI workflow is green on Windows x64 and macOS arm64 for the commit to be tagged
+  (build plus the headless self test).
 - Packaging health: release artifacts generated for target architectures.
 - Manual QA: core GUI workflows smoke-tested by a human.
 - Documentation consistency: roadmap/changelog/features reflect shipped state.
@@ -132,8 +134,8 @@ that milestone, not for this release.
 
 - Risk: macOS drift. Fixes are being written and verified on Windows; the macOS build and self-test
   are run separately and less often, so a regression there is found late.
-- Mitigation: build and self-test macOS before the cut, and treat it as a gate in Section 3 rather
-  than as a check done when convenient.
+- Mitigation: CI builds and self-tests macOS on every push to `main` and every pull request, and a
+  green run is a gate in Section 3.
 
 ## 9. Cross-Agent Revision Protocol
 
@@ -207,3 +209,5 @@ Use this section for iterative revisions from each assistant. Keep entries short
   milestones from the original plan, which the shipping version has now overtaken - "Target 2.2" there
   means the second milestone after 2.0, not this release. Renumbering those is a product decision and
   was not taken here.
+- 2026-12-04: Owner decision (#165): a green CI run on Windows x64 and macOS arm64 is a hard gate
+  for tagging 2.2. It replaces the manual macOS build-and-self-test gate.
