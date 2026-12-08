@@ -637,6 +637,53 @@ namespace jucyaudio
                 return rows;
             }
 
+            /// @brief Each source of the current state as row:ready/placement/placed at/reads at/block buffered, for
+            /// the message of a failed check (#232). Reads atomics only; a snapshot, not a consistent one.
+            static std::string windowSnapshot(const MixPlaybackEngine &engine, int blockSamples)
+            {
+                struct Row
+                {
+                    size_t row;
+                    bool ready;
+                    bool toPlace;
+                    juce::int64 placedAt;
+                    juce::int64 readsAt;
+                    bool blockBuffered;
+                };
+                std::vector<Row> read;
+                const auto state = engine.m_currentPlaybackState.load();
+                if (state)
+                {
+                    read.reserve(state->trackSources.size());
+                    for (const auto &source : state->trackSources)
+                    {
+                        if (source)
+                        {
+                            const bool ready = source->bufferReady.load();
+                            read.push_back({source->mixTrackIndex,
+                                ready,
+                                source->needsPlacement.load(),
+                                source->currentPositionInSourceSamples.load(),
+                                ready && source->buffered ? source->buffered->getReadPosition() : -1,
+                                ready && source->buffered && source->buffered->isBuffered(blockSamples)});
+                        }
+                    }
+                }
+                std::string rows;
+                for (const auto &r : read)
+                {
+                    rows += std::format("{}{}:{}/{}/{}/{}/{}",
+                        rows.empty() ? "" : " ",
+                        r.row,
+                        r.ready ? "ready" : "not-ready",
+                        r.toPlace ? "to-place" : "placed",
+                        r.placedAt,
+                        r.readsAt,
+                        r.blockBuffered);
+                }
+                return rows.empty() ? std::string{"no state"} : rows;
+            }
+
             /// @brief Whether a state being built during playback waits to be published (#151). Takes no lock.
             static bool hasPending(const MixPlaybackEngine &engine)
             {
@@ -16459,6 +16506,8 @@ namespace jucyaudio
                             engine.setPaused(true);
                             engine.setPosition(target);
                             bool waitedOut = false;
+                            // The window as the resume left it, for the message when the check fails (#232).
+                            std::string windowAtResume;
                             {
                                 // Held in its turn until the resume has returned, so the wait gives up whatever the
                                 // timing. Released, and the hook cleared, when this scope ends - also by an exception -
@@ -16486,6 +16535,7 @@ namespace jucyaudio
                                 const auto timedOutBefore = Engine::windowWaitsTimedOut(engine);
                                 engine.setPaused(false);
                                 waitedOut = Engine::windowWaitsTimedOut(engine) != timedOutBefore;
+                                windowAtResume = Engine::windowSnapshot(engine, kBlock);
                             }
                             // The engine's own conversion, at the ramp mix's 44.1 kHz. The first block starts at the
                             // target, silent or not: samples that follow the clock would also match a seek ignored.
@@ -16510,36 +16560,44 @@ namespace jucyaudio
                             const bool fromTarget = firstFrom == targetClock;
                             const bool passed =
                                 fromTarget && (waitedOut ? tally.wrongSamples == 0 && tally.silentBlocks == silentFirst && silentFirst < 40 : tally.clean());
-                            return std::tuple{
-                                passed, waitedOut, silentFirst, std::format("first block at {}, target {}; {}", firstFrom, targetClock, tally.describe())};
+                            return std::tuple{passed,
+                                waitedOut,
+                                silentFirst,
+                                std::format("first block at {}, target {}; {}", firstFrom, targetClock, tally.describe()),
+                                std::format("; window at resume (row:ready/placement/placed at/reads at/block buffered): {}", windowAtResume)};
                         };
-                        const auto [resumedOk, resumedWaitedOut, resumedSilent, resumedText] = resumeAfterPausedSeek(Duration_t{kSegmentMs + 450}, false);
+                        // The window at resume is printed only when a check fails, whichever part of it failed (#232).
+                        const auto [resumedOk, resumedWaitedOut, resumedSilent, resumedText, resumedWindow] =
+                            resumeAfterPausedSeek(Duration_t{kSegmentMs + 450}, false);
                         report.check(resumedOk,
                             std::format("#151: starting playback after a seek while paused plays from the target at once, or after the fill if the "
-                                        "window wait gave up (gave up: {}, {} silent blocks first, {})",
+                                        "window wait gave up (gave up: {}, {} silent blocks first, {}{})",
                                 resumedWaitedOut,
                                 resumedSilent,
-                                resumedText));
-                        const auto [heldOk, heldWaitedOut, heldSilent, heldText] = resumeAfterPausedSeek(Duration_t{kSegmentMs + 150}, true);
+                                resumedText,
+                                resumedOk ? std::string{} : resumedWindow));
+                        const auto [heldOk, heldWaitedOut, heldSilent, heldText, heldWindow] = resumeAfterPausedSeek(Duration_t{kSegmentMs + 150}, true);
                         report.check(heldOk && heldWaitedOut,
                             std::format("#221: with the keeper held past the wait, the resume gives up, says so, and plays the target's samples once "
-                                        "they are filled (gave up: {}, {} silent blocks first, {})",
+                                        "they are filled (gave up: {}, {} silent blocks first, {}{})",
                                 heldWaitedOut,
                                 heldSilent,
-                                heldText));
+                                heldText,
+                                heldOk && heldWaitedOut ? std::string{} : heldWindow));
 
                         // Played on, paused, and moved back within the same source. Its buffer holds what follows the
                         // position it had read to, not the target: the keeper places it at the target and fills it
                         // there before playback starts - or, if the resume's wait gives up first (#226), after the fill.
                         std::ignore = playUntil(player, Engine::clock(engine) + 10 * kBlock);
-                        const auto [movedBackOk, movedBackWaitedOut, movedBackSilent, movedBackText] =
+                        const auto [movedBackOk, movedBackWaitedOut, movedBackSilent, movedBackText, movedBackWindow] =
                             resumeAfterPausedSeek(Duration_t{kSegmentMs + 150}, false);
                         report.check(movedBackOk,
                             std::format("#151: starting playback after a seek back within the same source while paused plays from the target at "
-                                        "once, or after the fill if the window wait gave up (gave up: {}, {} silent blocks first, {})",
+                                        "once, or after the fill if the window wait gave up (gave up: {}, {} silent blocks first, {}{})",
                                 movedBackWaitedOut,
                                 movedBackSilent,
-                                movedBackText));
+                                movedBackText,
+                                movedBackOk ? std::string{} : movedBackWindow));
 
                         // A state rebuilt during playback is filled before it is published, and the one it replaced
                         // is freed, with its buffers, once nothing holds it: at once, or by the keeper's next turn if
