@@ -55,12 +55,15 @@ mix that was never exported has none.
 | macOS Apple Silicon | `JucyAudio-2.3.0-macOS-arm64.dmg` |
 | macOS Intel | `JucyAudio-2.3.0-macOS-x86_64.dmg` |
 
-The Windows installers share 2.2.0's upgrade code, so installing 2.3.0 is expected to replace an
-installed 2.2.0 instead of adding a second copy. That upgrade has not been verified yet; it is checked
-before the release is published ([#247](https://github.com/gersonkurz/jucyaudio/issues/247)). The note from 2.2.0 still applies on
+Installing 2.3.0 replaces an installed 2.2.0 instead of adding a second copy; this was checked on x64
+and arm64. The note from 2.2.0 still applies on
 Windows on ARM: the arm64 build hosts only ARM64 VST3 plugins, and the x64 build keeps x64 plugins
 working under emulation. That emulation needs Windows 11 on ARM; Windows 10 on ARM cannot run x64
 applications, so there only the arm64 build runs.
+
+**The Intel DMG has not been run.** It is built on an Apple Silicon Mac, and no Intel Mac was available
+to test this release on. If it does not work for you, please
+[open an issue](https://github.com/gersonkurz/jucyaudio/issues).
 
 ---
 
