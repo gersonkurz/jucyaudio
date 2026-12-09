@@ -1,23 +1,29 @@
 # JucyAudio Development Roadmap
 
-## Current Working Reality (as of 2026-06-27)
+## Current Working Reality (as of 2026-12-09)
 
 - Active development happens on `main`. The 2.0 line (formerly `dev/2.0`) was consolidated onto
   `main` on 2026-06-27 and `dev/2.0` was deleted.
 - `release/1.x` is retained for 1.x hotfixes (done only if real user-reported issues require them).
-- No 2.x release has been tagged yet. The first one is **2.2.0** (decided 2026-09-18) — see
-  `docs/release-plan-2.2.md` for the remaining release gates.
+- Released: **2.2.0** on 2026-09-19 (tag `v2.2.0`, `4a8e52a`), the first 2.x release, and
+  **2.3.0** on 2026-12-09 (tag `v2.3.0`, `a496a51`). `CHANGELOG.md` lists what each contains.
+  Open work is in the [GitHub issues](https://github.com/gersonkurz/jucyaudio/issues).
 
 ## Release Criteria
 
-**The first 2.x release is feature-complete.** All remaining MUST HAVE *features* are DONE. The full
-Dedupe System was descoped (2026-06-07) — only the existing working-set metadata dedup ships. The
-**MSI installer** (via the `msis` tool) shipped on 2026-06-27. What remains is the release gates — a
-bug tail, a green CI run (Windows x64 and macOS arm64) on the commit to be tagged, and manual GUI
-QA; see the [GitHub issues](https://github.com/gersonkurz/jucyaudio/issues) and `docs/release-plan-2.2.md`.
+2.3.0 was tagged on `main` after a green CI run (Windows x64 and macOS arm64) on the tagged commit,
+`just release-check` on Windows x64, Windows arm64 and macOS arm64, an MSI upgrade over 2.2.0 on both
+Windows architectures (#247), and manual GUI QA. `just release-check` on macOS tests and packages only
+the host's native architecture, so the Intel DMG was cross-built on Apple Silicon and shipped without
+having been run; the release notes say so.
+
+The first 2.x release was gated on being feature-complete: all MUST HAVE *features* DONE, the full
+Dedupe System descoped (2026-06-07) so that only the existing working-set metadata dedup ships, and
+the **MSI installer** (via the `msis` tool), which shipped on 2026-06-27. `docs/release-plan-2.2.md`
+records how that release was planned and gated.
 
 > **The Target column below is planning milestones, not the shipping version.** It was written when
-> the first release was going to be 2.0, and the build version has since moved to 2.2.0 without those
+> the first release was going to be 2.0, and the first release shipped as 2.2.0 without those
 > milestones being renumbered — so "Target 2.1" means the milestone after 2.0, not a release that has
 > happened. Renumbering them is a product decision and has not been taken.
 
@@ -63,11 +69,10 @@ When a bug is fixed in `release/1.x`:
 3. **Resolve conflicts** if the 2.0 code has diverged — and first check whether the fix is already
    present in a different form (as the undo-deadlock fix was). Document adaptations in the message.
 
-### Remaining steps to cut 2.2
+### Releases from `main`
 
-1. Close out the release gates in `docs/release-plan-2.2.md` (stabilization, QA).
-2. Tag `v2.2.0` on `main`.
-3. Create `release/2.x` for future 2.2.x maintenance.
+2.2.0 and 2.3.0 were both tagged on `main`. There is no `release/2.x` branch, which was planned
+before 2.2.0 for 2.2.x maintenance.
 
 ---
 

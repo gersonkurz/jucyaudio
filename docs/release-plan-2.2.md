@@ -4,6 +4,13 @@ Date: 2026-03-07 (branch policy updated 2026-06-27; renumbered to 2.2 on 2026-09
 Branch baseline: `main` (the 2.0 line was consolidated from `dev/2.0` onto `main` on 2026-06-27; `dev/2.0` deleted)
 Scope: align and ship the first 2.x release with clear cross-agent review.
 
+**Status: released.** 2.2.0 was tagged on 2026-09-19 (`v2.2.0`, `4a8e52a`), and 2.3.0 followed on
+2026-12-09 (`v2.3.0`, `a496a51`). This plan is kept as the record of how 2.2 was planned and gated;
+the sentences below that speak of the release as pending describe the state before the tag, with one
+exception: the green-CI gate in Sections 2 and 3 was decided on 2026-12-04 (#165, see the decision
+log), after 2.2.0 was tagged, and the CI workflow was added in `1f54536`. It did not apply to 2.2.0,
+whose tree contains no CI workflow; it applied to 2.3.0.
+
 **This was `docs/release-plan-2.0.md`.** One unreleased line, renumbered twice and never tagged: the
 tree built `2.0.0`, then `2.1.0` from `0671b4d` (2026-08-08), and `2.2.0` from 2026-09-18. Nothing has
 shipped as any of them - the newest tag is `v1.1.0` - so this is still the same plan for the same
