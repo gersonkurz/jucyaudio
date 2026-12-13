@@ -34,7 +34,6 @@ namespace jucyaudio
               m_onConfiguredCallback{std::move(onConfiguredCallback)}
         {
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
-            setSize(dialogWidth, dialogHeight);
 
             addAndMakeVisible(m_titleLabel);
             m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
@@ -62,12 +61,14 @@ namespace jucyaudio
 
             populateInternalColumnList(); // Initialize m_dialogColumnStates
             m_columnsListBox.updateContent();
+
+            setSize(dialogWidth, dialogHeight);
         }
 
         ColumnConfigurationDialogComponent::~ColumnConfigurationDialogComponent()
         {
+            m_columnsListBox.setModel(nullptr);
             setLookAndFeel(nullptr);
-            // m_columnsListBox.setModel(nullptr); // Good practice
         }
 
         void ColumnConfigurationDialogComponent::populateInternalColumnList()
@@ -87,7 +88,7 @@ namespace jucyaudio
                 {
                     // Assume all columns are visible by default if no config
                     // You might have a DataColumn::defaultVisible property
-                    m_dialogColumnStates.emplace_back(&availableCol, true, availableCol.defaultWidth, defaultOrder++);
+                    m_dialogColumnStates.emplace_back(availableCol, true, availableCol.defaultWidth, defaultOrder++);
                 }
             }
             else
@@ -106,7 +107,7 @@ namespace jucyaudio
                         });
                     if (it != m_allAvailableColumns.end())
                     {
-                        m_dialogColumnStates.emplace_back(&(*it), true, configuredSection.columnWidth.get(), order++);
+                        m_dialogColumnStates.emplace_back(*it, true, configuredSection.columnWidth.get(), order++);
                     }
                 }
                 // 2. Add all other available (but not configured = not visible) columns at the end
@@ -115,7 +116,7 @@ namespace jucyaudio
                     bool alreadyAdded = false;
                     for (const auto &dialogStateCol : m_dialogColumnStates)
                     {
-                        if (dialogStateCol.originalDataColumn->name == availableCol.name)
+                        if (dialogStateCol.originalDataColumn.name == availableCol.name)
                         {
                             alreadyAdded = true;
                             break;
@@ -123,7 +124,7 @@ namespace jucyaudio
                     }
                     if (!alreadyAdded)
                     {
-                        m_dialogColumnStates.emplace_back(&availableCol, false, availableCol.defaultWidth, order++);
+                        m_dialogColumnStates.emplace_back(availableCol, false, availableCol.defaultWidth, order++);
                     }
                 }
             }
@@ -223,12 +224,17 @@ namespace jucyaudio
 
         void ColumnConfigurationDialogComponent::paintListBoxItem(int rowNumber, juce::Graphics &g, int width, int height, bool rowIsSelected)
         {
+            if (rowNumber < 0 || rowNumber >= static_cast<int>(m_dialogColumnStates.size()))
+            {
+                return;
+            }
+
             if (rowIsSelected)
             {
                 g.fillAll(getLookAndFeel().findColour(juce::ListBox::outlineColourId).withAlpha(0.4f)); // Or selectedItemBackgroundColourId
             }
 
-            const auto &colState = m_dialogColumnStates[rowNumber];
+            const auto &colState = m_dialogColumnStates[static_cast<size_t>(rowNumber)];
 
             // Checkbox for visibility
             juce::Rectangle<int> checkboxBounds(5, (height - 15) / 2, 15, 15);
@@ -245,7 +251,7 @@ namespace jucyaudio
 
             g.setColour(getLookAndFeel().findColour(juce::ListBox::textColourId));
             g.setFont(height * 0.7f);
-            g.drawText(colState.originalDataColumn->name,
+            g.drawText(juce::String::fromUTF8(colState.originalDataColumn.name.c_str()),
                 checkboxBounds.getRight() + 5,
                 0,
                 width - (checkboxBounds.getRight() + 10),
@@ -256,11 +262,16 @@ namespace jucyaudio
 
         void ColumnConfigurationDialogComponent::listBoxItemClicked(int rowNumber, const juce::MouseEvent &event)
         {
+            if (rowNumber < 0 || rowNumber >= static_cast<int>(m_dialogColumnStates.size()))
+            {
+                return;
+            }
+
             // Toggle visibility if checkbox area is clicked
             juce::Rectangle<int> checkboxBounds(5, (m_columnsListBox.getRowHeight() - 15) / 2, 15, 15);
             if (checkboxBounds.contains(event.x, event.y))
             {
-                m_dialogColumnStates[rowNumber].isVisible = !m_dialogColumnStates[rowNumber].isVisible;
+                m_dialogColumnStates[static_cast<size_t>(rowNumber)].isVisible = !m_dialogColumnStates[static_cast<size_t>(rowNumber)].isVisible;
                 m_columnsListBox.repaintRow(rowNumber); // Repaint to show changed checkmark
             }
             // Update enabled state of Up/Down buttons
@@ -279,7 +290,7 @@ namespace jucyaudio
                 if (colState.isVisible)
                 {
                     auto *newConfigSection = m_columnsConfigToModifyRef.addNew();
-                    newConfigSection->columnName.set(colState.originalDataColumn->name);
+                    newConfigSection->columnName.set(colState.originalDataColumn.name);
                     newConfigSection->columnWidth.set(colState.currentWidth); // Or get current width from table header if edited there
                 }
             }
@@ -299,7 +310,7 @@ namespace jucyaudio
             {
                 // Assuming a DataColumn has a defaultVisible flag or all are visible by default
                 bool isDefaultVisible = true; // Or availableCol.defaultIsVisible;
-                m_dialogColumnStates.emplace_back(&availableCol, isDefaultVisible, availableCol.defaultWidth, defaultOrder++);
+                m_dialogColumnStates.emplace_back(availableCol, isDefaultVisible, availableCol.defaultWidth, defaultOrder++);
             }
             m_columnsListBox.updateContent();
             m_columnsListBox.repaint();

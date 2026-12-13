@@ -600,12 +600,20 @@ namespace jucyaudio
                 {makeActionItem("Show Mix Editor", "Switch to mix editor view", DataAction::ShowMixEditor, '1', juce::ModifierKeys::commandModifier),
                     makeActionItem("Show Track Editor", "Switch to track editor view", DataAction::ShowTrackEditor, '2', juce::ModifierKeys::commandModifier),
                     {"-"},
-                    makeStaticItem("Configure Columns...",
+                    MenuItem{
+                        "Configure Columns...",
                         "Configure columns for the current view",
-                        [&]()
+                        [this]()
                         {
                             onShowConfigureColumnsDialog();
-                        }),
+                        },
+                        std::nullopt,
+                        false,
+                        {},
+                        [this]()
+                        {
+                            return m_currentMainView != MainViewType::MixEditor && m_dataViewComponent.getCurrentNode() != nullptr;
+                        }},
                     makeActionItem("Show Details", "Show detailed information", DataAction::ShowDetails, 'i', juce::ModifierKeys::commandModifier),
                     {"-"},
                     MenuItem{
@@ -4281,19 +4289,22 @@ namespace jucyaudio
 
             const auto &availableCols = currentNode->getColumns();
 
-            auto* columnDialog = new ColumnConfigurationDialogComponent{
-    currentNodeName,
-    availableCols,
-    *pConfigSection,
-    [this, currentNode](bool changesMade) { // Callback after ColumnConfigurationDialog closes via OK/Cancel
-        if (changesMade) {
-            spdlog::info("Column configuration changed. Refreshing DataView.");
-            config::TomlBackend backend{g_strConfigFilename};
-            theSettings.save(backend); // Save changes to config
-            m_dataViewComponent.setCurrentNode(currentNode, true); // Refresh the current node
-        }
-    }
-            };
+            auto *columnDialog = new ColumnConfigurationDialogComponent{currentNodeName,
+                availableCols,
+                *pConfigSection,
+                [this](bool changesMade)
+                {
+                    if (changesMade)
+                    {
+                        spdlog::info("Column configuration changed. Refreshing DataView.");
+                        config::TomlBackend backend{g_strConfigFilename};
+                        theSettings.save(backend); // Save changes to config
+                        if (auto *liveNode = m_dataViewComponent.getCurrentNode())
+                        {
+                            m_dataViewComponent.setCurrentNode(liveNode, true); // Refresh the current node
+                        }
+                    }
+                }};
             // Launch columnDialog modally
             juce::DialogWindow::LaunchOptions lo;
             lo.content.setOwned(columnDialog);

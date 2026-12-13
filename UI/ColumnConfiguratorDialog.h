@@ -41,17 +41,16 @@ namespace jucyaudio
             // Internal representation of a column being configured in the dialog
             struct ConfigurableColumn
             {
-                const database::DataColumn *originalDataColumn; // Pointer to the source DataColumn
+                database::DataColumn originalDataColumn; // Owned copy of the source DataColumn
                 bool isVisible;
                 int currentWidth; // Might not be edited here, but could be shown
                 int displayOrder; // Current order in this dialog's list
-                // No need for originalColumnIndex here, as sqlId is the key
 
-                ConfigurableColumn(const database::DataColumn *dc, bool vis, int width, int order)
-                    : originalDataColumn(dc),
-                      isVisible(vis),
-                      currentWidth(width),
-                      displayOrder(order)
+                ConfigurableColumn(database::DataColumn dc, bool vis, int width, int order)
+                    : originalDataColumn{std::move(dc)},
+                      isVisible{vis},
+                      currentWidth{width},
+                      displayOrder{order}
                 {
                 }
             };
@@ -71,7 +70,7 @@ namespace jucyaudio
             juce::LookAndFeel_V4 m_lookAndFeel; // Custom LookAndFeel instance
 
             const juce::String m_viewName;
-            const std::vector<database::DataColumn> &m_allAvailableColumns;                      // Reference
+            const std::vector<database::DataColumn> m_allAvailableColumns;                       // Owned copy
             config::TypedValueVector<config::DataViewColumnSection> &m_columnsConfigToModifyRef; // Reference to the actual config
             ColumnsConfiguredCallback m_onConfiguredCallback;
 
