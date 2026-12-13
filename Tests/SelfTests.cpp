@@ -10752,7 +10752,8 @@ namespace jucyaudio
                 }
 
                 report.check(text.starts_with("#EXTM3U\n"), "the companion starts with the standard header");
-                for (const auto *tag : {"#EXTMIX:", "#EXTMIXDURATION:", "#EXTINF:", "#JAALBUM:", "#JASTART:", "#JADURATION:", "#JASIZE:", "#JATRACKID:"})
+                for (const auto *tag :
+                    {"#EXTMIX:", "#EXTMIXDURATION:", "# Total Duration: ", "# Duration: ", ", From Start: ", "#EXTINF:", "#JAALBUM:", "#JASTART:", "#JADURATION:", "#JASIZE:", "#JATRACKID:"})
                 {
                     report.check(text.find(tag) != std::string::npos, std::format("the companion carries {}", tag));
                 }

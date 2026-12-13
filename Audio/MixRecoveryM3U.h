@@ -48,9 +48,11 @@ namespace jucyaudio
          * | `#EXTM3U`                           | standard header                          |
          * | `#EXTMIX:<name>`                    | mix name                                 |
          * | `#EXTMIXDURATION:<seconds>`         | total length, seconds; absent if unknown |
+         * | `# Total Duration: <H:MM:SS>`       | human-readable total length; absent if unknown |
          * | `#JAFORMAT:<n>`                     | which version of this layout wrote the file |
          * | `#EXTMIXINCOMPLETE:1`               | only when tracks are known to be missing |
          * | `# --- N track(s) missing here ---` | wherever the mix had tracks the record does not |
+         * | `# Duration: <MM:SS>, From Start: <H:MM:SS> - <desc>` | human-readable track length, mix offset, and artist/album/title |
          * | `#EXTINF:<seconds>,<artist> - <title>` | standard, seconds, rounded            |
          * | `#JAALBUM:<album>`                  | album                                    |
          * | `#JASTART:<milliseconds>`           | where this track starts within the mix; may be negative |
@@ -149,10 +151,11 @@ namespace jucyaudio
          *
          * It is here for the person opening one in ten years with no application to hand, who needs to
          * know which layout they are looking at. Version 1 had no marker and no missing-track
-         * annotations; version 2 has both. A stamp like this cannot be added retroactively to files
-         * already written, which is the whole reason to start now.
+         * annotations; version 2 has both; version 3 adds the human-readable `# Total Duration:` header
+         * comment and `# Duration: ..., From Start: ...` line before each track. A stamp like this cannot
+         * be added retroactively to files already written, which is the whole reason to start now.
          */
-        inline constexpr int kMixRecoveryM3UFormat = 2;
+        inline constexpr int kMixRecoveryM3UFormat = 3;
 
 
         /// @brief The companion m3u path for an exported audio file: same name, .m3u extension.

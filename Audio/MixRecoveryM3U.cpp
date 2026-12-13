@@ -116,6 +116,42 @@ namespace jucyaudio
                 }
                 return entry.filename;
             }
+
+            /// @brief "Artist - Album - Title" when album is present, otherwise describe(entry).
+            std::string describeWithAlbum(const MixRecoveryEntry &entry)
+            {
+                if (!entry.artistName.empty() && !entry.albumTitle.empty() && !entry.title.empty())
+                {
+                    return std::format("{} - {} - {}", entry.artistName, entry.albumTitle, entry.title);
+                }
+                return describe(entry);
+            }
+
+            /// @brief Format a track duration as MM:SS (or H:MM:SS when >= 1 hour).
+            std::string formatTrackDuration(Duration_t duration)
+            {
+                const auto totalSeconds = std::max<int64_t>(0, std::chrono::round<std::chrono::seconds>(duration).count());
+                const auto hours = totalSeconds / 3600;
+                const auto minutes = (totalSeconds % 3600) / 60;
+                const auto seconds = totalSeconds % 60;
+                if (hours > 0)
+                {
+                    return std::format("{}:{:02}:{:02}", hours, minutes, seconds);
+                }
+                return std::format("{:02}:{:02}", minutes, seconds);
+            }
+
+            /// @brief Format a mix offset or total duration as H:MM:SS (with leading '-' if negative).
+            std::string formatMixTime(Duration_t duration)
+            {
+                const auto roundedSeconds = std::chrono::round<std::chrono::seconds>(duration).count();
+                const bool negative = roundedSeconds < 0;
+                const auto absSeconds = negative ? -roundedSeconds : roundedSeconds;
+                const auto hours = absSeconds / 3600;
+                const auto minutes = (absSeconds % 3600) / 60;
+                const auto seconds = absSeconds % 60;
+                return std::format("{}{}:{:02}:{:02}", negative ? "-" : "", hours, minutes, seconds);
+            }
         } // namespace
 
         M3UTargetState mixRecoveryM3UTargetState(const std::filesystem::path &path)
@@ -284,6 +320,7 @@ namespace jucyaudio
                 if (totalDuration.has_value())
                 {
                     out << "#EXTMIXDURATION:" << std::chrono::duration_cast<std::chrono::seconds>(*totalDuration).count() << "\n";
+                    out << std::format("# Total Duration: {}\n", formatMixTime(*totalDuration));
                 }
 
                 // Said plainly, and before the tracks. This file exists to be read by someone piecing
@@ -332,6 +369,14 @@ namespace jucyaudio
                     // reading as 3 is worse than reading as 4. The exact value is on the #JADURATION
                     // line below, so nothing is lost by rounding this one.
                     const auto seconds = std::chrono::round<std::chrono::seconds>(entry.duration).count();
+
+                    // Human-readable summary line so a listener looking up a timestamp in a text editor
+                    // does not have to convert milliseconds from #JASTART/#JADURATION by hand.
+                    const auto fromStartText = starts[i].has_value() ? formatMixTime(*starts[i]) : std::string{"unknown"};
+                    out << std::format("# Duration: {}, From Start: {} - {}\n",
+                        formatTrackDuration(entry.duration),
+                        fromStartText,
+                        describeWithAlbum(entry));
 
                     out << std::format("#EXTINF:{},{}\n", seconds, describe(entry));
                     out << std::format("#JAALBUM:{}\n", entry.albumTitle);
