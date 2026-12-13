@@ -2,9 +2,9 @@
 
 #include <UI/ThemeManager.h>
 #include <functional>
+#include <juce_gui_basics/juce_gui_basics.h>
 #include <memory>
 #include <vector>
-#include <juce_gui_basics/juce_gui_basics.h>
 
 namespace jucyaudio
 {
@@ -12,8 +12,9 @@ namespace jucyaudio
     {
         // Theme picker. Lists the available themes split into Light and Dark columns, each row
         // showing the theme name plus its full 16-colour base16 swatch. Selecting a theme
-        // live-previews it (non-persisting); OK persists the choice; Cancel / Esc / closing the
-        // window restores the theme that was active when the dialog opened (also non-persisting).
+        // live-previews it (non-persisting) on both the main window and this dialog; OK persists
+        // the choice; Cancel / Esc / closing the window restores the theme that was active when
+        // the dialog opened (also non-persisting).
         class ThemeBrowserDialog final : public juce::Component
         {
         public:
@@ -28,6 +29,7 @@ namespace jucyaudio
                 RestoreFn onRestore);
             ~ThemeBrowserDialog() override;
 
+            void paint(juce::Graphics &g) override;
             void resized() override;
 
             // Builds the dialog and launches it asynchronously, centred on parent.
@@ -43,23 +45,32 @@ namespace jucyaudio
             class SwatchListModel final : public juce::ListBoxModel
             {
             public:
-                SwatchListModel(const std::vector<JucyTheme> &themes, std::vector<size_t> indices, std::function<void(int)> onSelect);
+                SwatchListModel(ThemeBrowserDialog &owner,
+                    const std::vector<JucyTheme> &themes,
+                    std::vector<size_t> indices,
+                    std::function<void(int)> onSelect,
+                    std::function<void(int)> onDoubleClick);
 
                 int getNumRows() override;
                 void paintListBoxItem(int rowNumber, juce::Graphics &g, int width, int height, bool rowIsSelected) override;
                 void selectedRowsChanged(int lastRowSelected) override;
+                void listBoxItemDoubleClicked(int row, const juce::MouseEvent &event) override;
 
                 size_t themeIndexForRow(int row) const;
                 int rowForThemeIndex(size_t themeIndex) const;
 
             private:
+                ThemeBrowserDialog &m_owner;
                 const std::vector<JucyTheme> &m_themes;
                 std::vector<size_t> m_indices;
                 std::function<void(int)> m_onSelect;
+                std::function<void(int)> m_onDoubleClick;
             };
 
+            void applyThemeToDialog(size_t themeIndex);
             void selectThemeFrom(juce::ListBox &source, SwatchListModel &model, juce::ListBox &other, int row);
             void close(bool commit);
+            juce::Colour resolveThemeColour(int customColourId, int fallbackColourId) const;
 
             const std::vector<JucyTheme> &m_themes;
             const size_t m_openingIndex;
@@ -70,6 +81,15 @@ namespace jucyaudio
             CommitFn m_onCommit;
             RestoreFn m_onRestore;
 
+            juce::LookAndFeel_V4 m_lookAndFeel;
+
+            // Cached layout bounds for card/frame painting
+            juce::Rectangle<int> m_previewCardBounds;
+            juce::Rectangle<int> m_lightFrameBounds;
+            juce::Rectangle<int> m_darkFrameBounds;
+
+            juce::Label m_titleLabel;
+            juce::Label m_subtitleLabel;
             juce::Label m_lightLabel;
             juce::Label m_darkLabel;
             juce::ListBox m_lightList;

@@ -31,17 +31,39 @@ namespace jucyaudio
             };
         } // namespace RootFolderTableColumns
 
+        namespace
+        {
+            constexpr int kDefaultWidth = 820;
+            constexpr int kDefaultHeight = 540;
+            constexpr int kMargin = 16;
+            constexpr int kSummaryHeight = 64;
+            constexpr int kButtonHeight = 30;
+            constexpr int kToolbarHeight = 28;
+            constexpr int kOptionsCardHeight = 66;
+        } // namespace
+
         LibraryRootsComponent::LibraryRootsComponent()
             : m_db{theTrackLibrary.getTrackDatabase()},
               m_rootManager{m_db.getLibraryRootManager()},
               m_rootFoldersTable{"rootFoldersTable", this},
-              m_titleLabel{"titleLabel", "Library Roots"}
+              m_titleLabel{"titleLabel", "Scan Folders"},
+              m_subtitleLabel{"subtitleLabel", "Add or select library folders to scan for audio tracks."}
         {
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
-            setSize(800, 500);
+
+            const auto muted = resolveThemeColour(disabledForegroundColourId, juce::Label::textColourId);
+
+            addAndMakeVisible(m_titleLabel);
+            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            m_titleLabel.setJustificationType(juce::Justification::centredLeft);
+
+            addAndMakeVisible(m_subtitleLabel);
+            m_subtitleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)});
+            m_subtitleLabel.setJustificationType(juce::Justification::centredLeft);
+            m_subtitleLabel.setColour(juce::Label::textColourId, muted);
 
             addAndMakeVisible(m_addRootButton);
-            m_addRootButton.setButtonText("Add Root...");
+            m_addRootButton.setButtonText("Add Folder...");
             m_addRootButton.addListener(this);
 
             addAndMakeVisible(m_relocateRootButton);
@@ -54,16 +76,21 @@ namespace jucyaudio
             m_removeRootButton.addListener(this);
             m_removeRootButton.setEnabled(false);
 
-            addAndMakeVisible(m_forceRescanCheckbox);
-            m_forceRescanCheckbox.setButtonText("Force Rescan All Files");
+            addAndMakeVisible(m_refreshStatusButton);
+            m_refreshStatusButton.addListener(this);
+            m_refreshStatusButton.setButtonText("Refresh Status");
+            m_refreshStatusButton.setTooltip("Check which library folders are currently online/offline");
 
-            m_removeMissingFilesToggle.setButtonText("Remove Missing Files from DB");
+            addAndMakeVisible(m_forceRescanCheckbox);
+            m_forceRescanCheckbox.setButtonText("Force rescan all files");
+
+            m_removeMissingFilesToggle.setButtonText("Remove missing files from database");
             m_removeMissingFilesToggle.setTooltip(
                 "If checked, any audio files that are in the database but not found on disk during this scan will be permanently deleted from the library.");
             addAndMakeVisible(m_removeMissingFilesToggle);
 
             // #69. Removing missing files deletes rows, so asking for that ticks this too; it can still be unticked.
-            m_backupFirstToggle.setButtonText("Back Up Database First");
+            m_backupFirstToggle.setButtonText("Back up database first");
             m_backupFirstToggle.setTooltip("If checked, a copy of the database is taken before the scan starts, and the scan does not start if the copy fails.");
             addAndMakeVisible(m_backupFirstToggle);
             m_removeMissingFilesToggle.onClick = [this]
@@ -80,34 +107,36 @@ namespace jucyaudio
             };
 
             addAndMakeVisible(m_rootFoldersTable);
-            m_rootFoldersTable.setHeaderHeight(25);
+            m_rootFoldersTable.setHeaderHeight(26);
+            m_rootFoldersTable.setRowHeight(28);
+            m_rootFoldersTable.setOutlineThickness(0);
             m_rootFoldersTable.getHeader().setSortColumnId(RootFolderTableColumns::Path, true);
-            m_rootFoldersTable.getHeader().addColumn("Status", RootFolderTableColumns::Status, 60, 50, 80);
-            m_rootFoldersTable.getHeader().addColumn("Library Root Path", RootFolderTableColumns::Path, 340, 50, 2000);
-            m_rootFoldersTable.getHeader().addColumn("Files", RootFolderTableColumns::FileCount, 80, 50, 120);
-            m_rootFoldersTable.getHeader().addColumn("Last Scanned", RootFolderTableColumns::LastScanned, 150, 100, 200);
+            m_rootFoldersTable.getHeader().addColumn("Status", RootFolderTableColumns::Status, 90, 70, 120);
+            m_rootFoldersTable.getHeader().addColumn("Folder Path", RootFolderTableColumns::Path, 430, 120, 2000);
+            m_rootFoldersTable.getHeader().addColumn("Files", RootFolderTableColumns::FileCount, 96, 60, 150);
+            m_rootFoldersTable.getHeader().addColumn("Last Scanned", RootFolderTableColumns::LastScanned, 150, 110, 220);
             m_rootFoldersTable.setMultipleSelectionEnabled(true);
 
             addAndMakeVisible(m_scanButton);
             m_scanButton.addListener(this);
-            m_scanButton.setButtonText("Scan Selected Roots");
+            m_scanButton.setButtonText("Scan Selected");
             m_scanButton.setEnabled(false);
 
-            addAndMakeVisible(m_refreshStatusButton);
-            m_refreshStatusButton.addListener(this);
-            m_refreshStatusButton.setButtonText("Refresh Status");
-            m_refreshStatusButton.setTooltip("Check which library roots are currently online/offline");
-
-            addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
-            m_titleLabel.setJustificationType(juce::Justification::left);
+            addAndMakeVisible(m_closeButton);
+            m_closeButton.addListener(this);
+            m_closeButton.setButtonText("Close");
 
             setWantsKeyboardFocus(true);
             loadRoots(); //-V1053
+            setSize(kDefaultWidth, kDefaultHeight);
         }
 
         LibraryRootsComponent::~LibraryRootsComponent()
         {
+            m_rootFoldersTable.setModel(nullptr);
+            m_forceRescanCheckbox.setLookAndFeel(nullptr);
+            m_removeMissingFilesToggle.setLookAndFeel(nullptr);
+            m_backupFirstToggle.setLookAndFeel(nullptr);
             setLookAndFeel(nullptr);
             if (onDialogClosed)
             {
@@ -115,45 +144,160 @@ namespace jucyaudio
             }
         }
 
+        juce::Colour LibraryRootsComponent::resolveThemeColour(int customColourId, int fallbackColourId) const
+        {
+            const auto &lf = getLookAndFeel();
+            if (lf.isColourSpecified(customColourId))
+            {
+                return lf.findColour(customColourId);
+            }
+            return lf.findColour(fallbackColourId);
+        }
+
         void LibraryRootsComponent::paint(juce::Graphics &g)
         {
-            g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
+            const auto bg = resolveThemeColour(mainBackgroundColourId, juce::ResizableWindow::backgroundColourId);
+            const auto altBg = resolveThemeColour(alternateBackgroundColourId, juce::ListBox::backgroundColourId);
+            const auto fg = resolveThemeColour(mainForegroundColourId, juce::Label::textColourId);
+            const auto muted = resolveThemeColour(disabledForegroundColourId, juce::Label::textColourId);
+            const auto accent = resolveThemeColour(accentColourId, juce::TextButton::buttonOnColourId);
+            const auto cardFill = altBg.interpolatedWith(bg, 0.25f);
+
+            g.fillAll(bg);
+
+            // Summary strip card (3 columns: Folders | Indexed Tracks | Selected)
+            if (!m_summaryBounds.isEmpty())
+            {
+                const auto cardBounds = m_summaryBounds.toFloat();
+                g.setColour(cardFill);
+                g.fillRoundedRectangle(cardBounds, 6.0f);
+                g.setColour(fg.withAlpha(0.12f));
+                g.drawRoundedRectangle(cardBounds.reduced(0.5f), 6.0f, 1.0f);
+
+                const int colWidth = m_summaryBounds.getWidth() / 3;
+                const auto drawStat = [&](int index, const juce::String &label, const juce::String &value, const juce::String &sub, bool emphasize)
+                {
+                    auto cell = juce::Rectangle<int>{m_summaryBounds.getX() + index * colWidth,
+                        m_summaryBounds.getY(),
+                        index == 2 ? m_summaryBounds.getWidth() - 2 * colWidth : colWidth,
+                        m_summaryBounds.getHeight()}
+                                    .reduced(12, 8);
+
+                    if (index > 0)
+                    {
+                        g.setColour(fg.withAlpha(0.08f));
+                        g.drawVerticalLine(m_summaryBounds.getX() + index * colWidth,
+                            static_cast<float>(m_summaryBounds.getY() + 10),
+                            static_cast<float>(m_summaryBounds.getBottom() - 10));
+                    }
+
+                    g.setColour(muted);
+                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                    g.drawText(label, cell.removeFromTop(15), juce::Justification::centredLeft, false);
+
+                    g.setColour(emphasize ? accent : fg);
+                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
+                    g.drawText(value, cell.removeFromTop(22), juce::Justification::centredLeft, true);
+
+                    if (sub.isNotEmpty())
+                    {
+                        g.setColour(muted);
+                        g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
+                        g.drawText(sub, cell, juce::Justification::centredLeft, true);
+                    }
+                };
+
+                const juce::String folderCountText = m_displayedRoots.size() == 1
+                    ? "1 folder"
+                    : juce::String{std::format("{} folders", m_displayedRoots.size())};
+                const juce::String folderStatusSub = m_displayedRoots.empty()
+                    ? "Click Add Folder to begin"
+                    : juce::String{std::format("{} online, {} offline", m_onlineCount, m_offlineCount)};
+
+                const juce::String tracksText = juce::String{std::format("{:L}", m_totalTracks)};
+                const int numSelected = m_rootFoldersTable.getNumSelectedRows();
+                const juce::String selectedText = numSelected == 1
+                    ? "1 folder"
+                    : juce::String{std::format("{} folders", numSelected)};
+                const juce::String selectedSub = numSelected > 0 ? "Ready to scan" : "Select rows to scan";
+
+                drawStat(0, "FOLDERS", folderCountText, folderStatusSub, !m_displayedRoots.empty());
+                drawStat(1, "INDEXED TRACKS", tracksText, "Across all library folders", false);
+                drawStat(2, "SELECTED", selectedText, selectedSub, numSelected > 0);
+            }
+
+            // Subtle frame around the table
+            if (!m_tableFrameBounds.isEmpty())
+            {
+                g.setColour(fg.withAlpha(0.14f));
+                g.drawRoundedRectangle(m_tableFrameBounds.toFloat().reduced(0.5f), 4.0f, 1.0f);
+            }
+
+            // Scan options card
+            if (!m_optionsCardBounds.isEmpty())
+            {
+                const auto f = m_optionsCardBounds.toFloat();
+                g.setColour(cardFill);
+                g.fillRoundedRectangle(f, 6.0f);
+                g.setColour(fg.withAlpha(0.12f));
+                g.drawRoundedRectangle(f.reduced(0.5f), 6.0f, 1.0f);
+
+                g.setColour(muted);
+                g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                g.drawText("SCAN OPTIONS",
+                    m_optionsCardBounds.getX() + 14,
+                    m_optionsCardBounds.getY() + 8,
+                    m_optionsCardBounds.getWidth() - 28,
+                    15,
+                    juce::Justification::centredLeft,
+                    false);
+            }
         }
 
         void LibraryRootsComponent::resized()
         {
-            juce::Rectangle<int> area = getLocalBounds().reduced(10);
+            auto area = getLocalBounds().reduced(kMargin);
 
-            m_titleLabel.setBounds(area.removeFromTop(30));
-            area.removeFromTop(10);
+            // Header
+            m_titleLabel.setBounds(area.removeFromTop(26));
+            m_subtitleLabel.setBounds(area.removeFromTop(18));
+            area.removeFromTop(12);
 
-            // Tall enough for three checkbox rows at a readable 20 px each (#69); the buttons keep their 30 px.
-            juce::Rectangle<int> bottomPanel = area.removeFromBottom(60);
-            juce::Rectangle<int> leftPanel = area.removeFromLeft(150);
-            area.removeFromLeft(10);
-            m_rootFoldersTable.setBounds(area);
+            // Summary strip
+            m_summaryBounds = area.removeFromTop(kSummaryHeight);
+            area.removeFromTop(12);
 
-            int buttonHeight = 25;
-            int vMargin = 5;
-            m_addRootButton.setBounds(leftPanel.removeFromTop(buttonHeight));
-            leftPanel.removeFromTop(vMargin);
-            m_relocateRootButton.setBounds(leftPanel.removeFromTop(buttonHeight));
-            leftPanel.removeFromTop(vMargin);
-            m_removeRootButton.setBounds(leftPanel.removeFromTop(buttonHeight));
+            // Toolbar above table
+            auto toolbar = area.removeFromTop(kToolbarHeight);
+            m_addRootButton.setBounds(toolbar.removeFromLeft(110));
+            toolbar.removeFromLeft(8);
+            m_relocateRootButton.setBounds(toolbar.removeFromLeft(96));
+            toolbar.removeFromLeft(8);
+            m_removeRootButton.setBounds(toolbar.removeFromLeft(84));
+            m_refreshStatusButton.setBounds(toolbar.removeFromRight(116));
+            area.removeFromTop(8);
 
-            // Create a panel on the left side of the bottom bar for our toggles.
-            juce::Rectangle<int> togglesPanel = bottomPanel.removeFromLeft(180);
+            // Footer buttons
+            auto footer = area.removeFromBottom(kButtonHeight);
+            area.removeFromBottom(10);
+            m_closeButton.setBounds(footer.removeFromRight(96));
+            footer.removeFromRight(10);
+            m_scanButton.setBounds(footer.removeFromRight(130));
 
-            // Split that panel into three rows for the toggles.
-            const int toggleHeight = togglesPanel.getHeight() / 3;
-            m_forceRescanCheckbox.setBounds(togglesPanel.removeFromTop(toggleHeight));
-            m_removeMissingFilesToggle.setBounds(togglesPanel.removeFromTop(toggleHeight));
-            m_backupFirstToggle.setBounds(togglesPanel); // Takes the remaining third
-            // --- END MODIFIED SECTION ---
+            // Options card
+            m_optionsCardBounds = area.removeFromBottom(kOptionsCardHeight);
+            area.removeFromBottom(10);
 
-            m_scanButton.setBounds(bottomPanel.removeFromRight(150).reduced(0, 15));
-            bottomPanel.removeFromRight(5);
-            m_refreshStatusButton.setBounds(bottomPanel.removeFromRight(120).reduced(0, 15));
+            auto optInner = m_optionsCardBounds.reduced(14, 8);
+            optInner.removeFromTop(18); // heading
+            const int optColWidth = optInner.getWidth() / 3;
+            m_forceRescanCheckbox.setBounds(optInner.removeFromLeft(optColWidth).reduced(0, 2));
+            m_removeMissingFilesToggle.setBounds(optInner.removeFromLeft(optColWidth + 24).reduced(0, 2));
+            m_backupFirstToggle.setBounds(optInner.reduced(0, 2));
+
+            // Table fills the remaining center area
+            m_tableFrameBounds = area;
+            m_rootFoldersTable.setBounds(m_tableFrameBounds.reduced(1));
         }
         
         void LibraryRootsComponent::parentHierarchyChanged()
@@ -195,6 +339,13 @@ namespace jucyaudio
                 removeSelectedRoots();
             else if (button == &m_scanButton)
                 scanSelectedRoots();
+            else if (button == &m_closeButton)
+            {
+                if (auto *dw = findParentComponentOfClass<juce::DialogWindow>())
+                {
+                    dw->exitModalState(0);
+                }
+            }
             else if (button == &m_refreshStatusButton)
             {
                 // Refresh the online/offline status of all roots
@@ -226,9 +377,13 @@ namespace jucyaudio
             spdlog::info("LibraryRootsComponent::loadRoots called");
             m_displayedRoots = m_rootManager.getAllRoots();
 
-            // Populate folder info for each root
-            auto& folderDb = m_db.getFolderDatabase();
-            for (auto& root : m_displayedRoots)
+            // Populate folder info and summary totals for each root
+            m_onlineCount = 0;
+            m_offlineCount = 0;
+            m_totalTracks = 0;
+
+            auto &folderDb = m_db.getFolderDatabase();
+            for (auto &root : m_displayedRoots)
             {
                 // Get the folder ID for this root path
                 const auto folderId = folderDb.findOrCreateFolderByPath(libraryRootFolderPath(root.path));
@@ -242,6 +397,16 @@ namespace jucyaudio
                     }
                 }
 
+                if (root.isOnline)
+                {
+                    ++m_onlineCount;
+                }
+                else
+                {
+                    ++m_offlineCount;
+                }
+                m_totalTracks += root.folderInfo.trackCount;
+
                 spdlog::info("  Root ID {} ({}): isOnline = {}, trackCount = {}",
                             root.id, root.path, root.isOnline, root.folderInfo.trackCount);
             }
@@ -250,6 +415,7 @@ namespace jucyaudio
             m_rootFoldersTable.updateContent();
             m_rootFoldersTable.repaint();
             selectedRowsChanged(-1);
+            repaint();
         }
 
         void LibraryRootsComponent::addLibraryRoot()
@@ -304,62 +470,71 @@ namespace jucyaudio
             return static_cast<int>(m_displayedRoots.size());
         }
 
-        void LibraryRootsComponent::paintRowBackground(juce::Graphics &g, int, int, int, bool rowIsSelected)
+        void LibraryRootsComponent::paintRowBackground(juce::Graphics &g, int rowNumber, int width, int height, bool rowIsSelected)
         {
+            const auto bg = resolveThemeColour(mainBackgroundColourId, juce::ListBox::backgroundColourId);
+            const auto altBg = resolveThemeColour(alternateBackgroundColourId, juce::ListBox::backgroundColourId);
+            const auto fg = resolveThemeColour(mainForegroundColourId, juce::ListBox::textColourId);
+            const auto accent = resolveThemeColour(accentColourId, juce::TextButton::buttonOnColourId);
+
             if (rowIsSelected)
-                g.fillAll(getLookAndFeel().findColour(juce::TextEditor::highlightColourId).withAlpha(0.4f));
+            {
+                g.setColour(accent.withAlpha(0.18f));
+                g.fillRect(0, 0, width, height);
+                g.setColour(accent);
+                g.fillRect(0, 0, 3, height);
+            }
+            else if (rowNumber % 2 == 1)
+            {
+                g.setColour(altBg.interpolatedWith(bg, 0.45f));
+                g.fillRect(0, 0, width, height);
+            }
+            else
+            {
+                g.setColour(bg);
+                g.fillRect(0, 0, width, height);
+            }
+
+            g.setColour(fg.withAlpha(0.07f));
+            g.drawHorizontalLine(height - 1, 0.0f, static_cast<float>(width));
         }
 
         void LibraryRootsComponent::paintCell(juce::Graphics &g, int rowNumber, int columnId, int width, int height, bool)
         {
             if (rowNumber < 0 || static_cast<size_t>(rowNumber) >= m_displayedRoots.size())
+            {
                 return;
-
-            const auto &rootInfo = m_displayedRoots[rowNumber];
-            
-            // Use different text color based on online/offline status
-            const auto textColour = rootInfo.isOnline 
-                ? getLookAndFeel().findColour(ui::folderOnlineTextColourId)
-                : getLookAndFeel().findColour(ui::folderOfflineTextColourId);
-            g.setColour(textColour);
-            
-            // Log what we're painting
-            if (columnId == RootFolderTableColumns::Status)
-            {
-                spdlog::debug("LibraryRootsComponent painting row {}: {} (ID {}) -> isOnline = {}", 
-                             rowNumber, rootInfo.path, rootInfo.id, rootInfo.isOnline);
             }
-            
+
+            const auto &rootInfo = m_displayedRoots[static_cast<size_t>(rowNumber)];
+
+            // Use different text color based on online/offline status
+            const auto textColour = rootInfo.isOnline
+                ? resolveThemeColour(folderOnlineTextColourId, juce::ListBox::textColourId)
+                : resolveThemeColour(folderOfflineTextColourId, juce::ListBox::textColourId);
+            g.setColour(textColour);
+            g.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)});
+
             if (columnId == RootFolderTableColumns::Status)
             {
-                // Draw a status indicator
-                const auto indicatorSize = juce::jmin(width, height) * 0.4f;
-                const auto x = (width - indicatorSize) * 0.5f;
-                const auto y = (height - indicatorSize) * 0.5f;
-                
-                if (rootInfo.isOnline)
-                {
-                    // Green circle for online
-                    g.setColour(juce::Colours::limegreen);
-                    g.fillEllipse(x, y, indicatorSize, indicatorSize);
-                }
-                else
-                {
-                    // Gray circle for offline
-                    g.setColour(juce::Colours::grey);
-                    g.fillEllipse(x, y, indicatorSize, indicatorSize);
-                }
-                // Restore text color for other columns
+                const float dotSize = 8.0f;
+                const float dotX = 10.0f;
+                const float dotY = (static_cast<float>(height) - dotSize) * 0.5f;
+
+                g.setColour(rootInfo.isOnline ? juce::Colour::fromRGB(76, 187, 102) : resolveThemeColour(disabledForegroundColourId, juce::ListBox::textColourId));
+                g.fillEllipse(dotX, dotY, dotSize, dotSize);
+
                 g.setColour(textColour);
+                g.drawText(rootInfo.isOnline ? "Online" : "Offline", 24, 0, width - 28, height, juce::Justification::centredLeft, true);
             }
             else if (columnId == RootFolderTableColumns::Path)
             {
-                g.drawText(jucePathFromFs(rootInfo.path), 2, 0, width - 4, height, juce::Justification::centredLeft, true);
+                g.drawText(jucePathFromFs(rootInfo.path), 6, 0, width - 12, height, juce::Justification::centredLeft, true);
             }
             else if (columnId == RootFolderTableColumns::FileCount)
             {
                 const auto fileCountStr = std::format("{:L}", rootInfo.folderInfo.trackCount);
-                g.drawText(fileCountStr, 2, 0, width - 4, height, juce::Justification::centredRight, true);
+                g.drawText(fileCountStr, 6, 0, width - 12, height, juce::Justification::centredRight, true);
             }
             else if (columnId == RootFolderTableColumns::LastScanned)
             {
@@ -367,11 +542,16 @@ namespace jucyaudio
                 if (rootInfo.lastScanned.has_value())
                 {
                     const auto time = std::chrono::system_clock::to_time_t(rootInfo.lastScanned.value());
-                    const auto* tm = std::localtime(&time);
-                    if (tm != nullptr)
+                    std::tm localTm{};
+#ifdef _MSC_VER
+                    const bool ok = localtime_s(&localTm, &time) == 0;
+#else
+                    const bool ok = localtime_r(&time, &localTm) != nullptr;
+#endif
+                    if (ok)
                     {
                         char buffer[100];
-                        std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", tm);
+                        std::strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M", &localTm);
                         lastScannedStr = buffer;
                     }
                     else
@@ -379,7 +559,7 @@ namespace jucyaudio
                         lastScannedStr = "Invalid Date";
                     }
                 }
-                g.drawText(lastScannedStr, 2, 0, width - 4, height, juce::Justification::centredLeft, true);
+                g.drawText(lastScannedStr, 6, 0, width - 12, height, juce::Justification::centredLeft, true);
             }
         }
 
@@ -431,6 +611,7 @@ namespace jucyaudio
             m_removeRootButton.setEnabled(numSelected > 0);
             m_scanButton.setEnabled(numSelected > 0);
             m_relocateRootButton.setEnabled(numSelected == 1);
+            repaint();
         }
 
         void LibraryRootsComponent::relocateSelectedRoot()

@@ -162,11 +162,22 @@ namespace jucyaudio
 
             friend struct LibraryRootsTestAccess;
             void loadRoots();
+            juce::Colour resolveThemeColour(int customColourId, int fallbackColourId) const;
 
             database::ITrackDatabase &m_db;
             database::ILibraryRootManager &m_rootManager;
 
             juce::LookAndFeel_V4 m_lookAndFeel;
+
+            // Cached layout bounds for card/frame painting
+            juce::Rectangle<int> m_summaryBounds;
+            juce::Rectangle<int> m_tableFrameBounds;
+            juce::Rectangle<int> m_optionsCardBounds;
+
+            // Summary metrics updated in loadRoots() / selectedRowsChanged()
+            size_t m_onlineCount{0};
+            size_t m_offlineCount{0};
+            int64_t m_totalTracks{0};
 
             // UI Elements
             juce::TextButton m_addRootButton;
@@ -178,7 +189,9 @@ namespace jucyaudio
             juce::TableListBox m_rootFoldersTable;
             juce::TextButton m_scanButton;
             juce::TextButton m_refreshStatusButton;
+            juce::TextButton m_closeButton;
             juce::Label m_titleLabel;
+            juce::Label m_subtitleLabel;
 
             // CORRECTED: The data source is simply a vector of the root info objects.
             std::vector<database::LibraryRootInfo> m_displayedRoots;

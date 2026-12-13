@@ -228,7 +228,7 @@ namespace jucyaudio
             reverbSettings.isActive = m_reverbEnabled;
             m_playbackController.updateMasterReverb(reverbSettings);
 
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
+            theThemeManager.applyCurrentTheme(m_lookAndFeel, this, true);
 
             // Register audio formats
             m_audioFormatManager.registerBasicFormats();
@@ -4211,7 +4211,7 @@ namespace jucyaudio
 
             juce::DialogWindow::LaunchOptions launchOptions;
             launchOptions.content.setOwned(scanDialog);
-            launchOptions.dialogTitle = "Manage Library Folders & Scan";
+            launchOptions.dialogTitle = "Scan Folders";
             launchOptions.escapeKeyTriggersCloseButton = true;
             launchOptions.resizable = true;
             scanDialog->onDialogClosed = [this]()
@@ -4242,7 +4242,7 @@ namespace jucyaudio
             launchOptions.dialogTitle = "About JucyAudio";
             launchOptions.componentToCentreAround = this;
             launchOptions.escapeKeyTriggersCloseButton = true;
-            launchOptions.resizable = false;
+            launchOptions.resizable = true;
             launchOptions.launchAsync();
 
             return true;
@@ -4329,7 +4329,7 @@ namespace jucyaudio
         {
             // Apply a theme to the whole UI WITHOUT persisting it — used for live preview as well
             // as the persisting path below. Returns the applied theme's name.
-            const auto selectedThemeName = theThemeManager.applyTheme(m_lookAndFeel, themeIndex, this);
+            const auto selectedThemeName = theThemeManager.applyTheme(m_lookAndFeel, themeIndex, this, true);
             m_navigationPanel.sendLookAndFeelChange();
             m_dataViewComponent.sendLookAndFeelChange();
             m_mixEditorComponent.sendLookAndFeelChange();

@@ -133,7 +133,7 @@ namespace jucyaudio
                     setTopLeftPosition(-100, -100); // Position off-screen
                     
                     setUsingNativeTitleBar(true);
-                    theThemeManager.applyCurrentTheme(lookAndFeel, this);
+                    theThemeManager.applyCurrentTheme(lookAndFeel, this, true);
                     m_pMainComponent = new jucyaudio::ui::MainComponent{commandManager}; // Create MainComponent
                     setContentOwned(m_pMainComponent, true);                             // Set as content
                     setMenuBar(m_pMainComponent);

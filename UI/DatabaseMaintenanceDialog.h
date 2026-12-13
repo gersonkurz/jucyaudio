@@ -1,9 +1,10 @@
 #pragma once
 
-#include <juce_gui_basics/juce_gui_basics.h>
+#include <cstdint>
 #include <filesystem>
-#include <vector>
 #include <functional>
+#include <juce_gui_basics/juce_gui_basics.h>
+#include <vector>
 
 namespace jucyaudio
 {
@@ -24,7 +25,7 @@ namespace jucyaudio
             struct BackupEntry
             {
                 std::filesystem::path path;
-                std::string displayName;  // e.g., "01-2025-12-20"
+                std::string displayName; // e.g., "01-2025-12-20.sqlite"
             };
 
             struct Options
@@ -35,42 +36,49 @@ namespace jucyaudio
                 bool runPerformanceOperations{true};
             };
 
-            using CompletionCallback = std::function<void(bool accepted, const Options& options)>;
+            using CompletionCallback = std::function<void(bool accepted, const Options &options)>;
 
-            DatabaseMaintenanceDialog(const std::vector<BackupEntry>& availableBackups,
-                                      CompletionCallback onComplete);
-            ~DatabaseMaintenanceDialog() override = default;
+            DatabaseMaintenanceDialog(const std::vector<BackupEntry> &availableBackups, CompletionCallback onComplete);
+            ~DatabaseMaintenanceDialog() override;
 
-            void paint(juce::Graphics& g) override;
+            void paint(juce::Graphics &g) override;
             void resized() override;
-            void buttonClicked(juce::Button* button) override;
+            void parentHierarchyChanged() override;
+            void buttonClicked(juce::Button *button) override;
 
-            static void show(juce::Component* parent, CompletionCallback onComplete);
+            static void show(juce::Component *parent, CompletionCallback onComplete);
 
         private:
             void closeDialog(bool accepted);
             void updateControlStates();
+            juce::Colour resolveThemeColour(int customColourId, int fallbackColourId) const;
 
             std::vector<BackupEntry> m_backups;
             CompletionCallback m_onComplete;
+            uint64_t m_databaseSizeBytes{0};
+            bool m_hasDatabaseSize{false};
+
+            // Cached card bounds for paint()
+            juce::Rectangle<int> m_summaryBounds;
+            juce::Rectangle<int> m_maintenanceCardBounds;
+            juce::Rectangle<int> m_restoreCardBounds;
 
             // UI Components
             juce::Label m_titleLabel;
+            juce::Label m_subtitleLabel;
 
             juce::ToggleButton m_backupCheckbox;
-            juce::Label m_backupLabel;
+            juce::ToggleButton m_performanceCheckbox;
 
             juce::ToggleButton m_restoreCheckbox;
-            juce::Label m_restoreLabel;
             juce::ComboBox m_restoreComboBox;
-
-            juce::ToggleButton m_performanceCheckbox;
-            juce::Label m_performanceLabel;
 
             juce::Label m_noteLabel;
 
-            juce::TextButton m_okButton{"OK"};
+            juce::TextButton m_okButton{"Run Maintenance"};
             juce::TextButton m_cancelButton{"Cancel"};
+
+            juce::LookAndFeel_V4 m_lookAndFeel;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DatabaseMaintenanceDialog)
         };

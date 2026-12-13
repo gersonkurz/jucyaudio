@@ -363,7 +363,7 @@ namespace jucyaudio
             }
         }
 
-        std::string ThemeManager::applyTheme(juce::LookAndFeel_V4 &lookAndFeel, size_t themeIndex, juce::Component *pComponent)
+        std::string ThemeManager::applyTheme(juce::LookAndFeel_V4 &lookAndFeel, size_t themeIndex, juce::Component *pComponent, bool setAsDefault)
         {
             // TODO: rework logging here
             if (themeIndex < m_availableThemes.size())
@@ -400,8 +400,13 @@ namespace jucyaudio
                 if (pComponent)
                 {
                     pComponent->setLookAndFeel(&lookAndFeel);
-                    // Also set as default so dialogs get it too
-                    juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel);
+                    // Only the application's long-lived LookAndFeel should be installed as the global
+                    // default; dialog-local LookAndFeel instances are destroyed when the dialog closes,
+                    // which would reset the default LookAndFeel to nullptr (JUCE's built-in dark theme).
+                    if (setAsDefault)
+                    {
+                        juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel);
+                    }
                     // Force all child components to update their colors
                     pComponent->sendLookAndFeelChange();
                 }
