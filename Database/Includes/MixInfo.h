@@ -211,6 +211,8 @@ namespace jucyaudio
                 spdlog::info("[ENVELOPE-SCALE] Starting with {} envelope points", envelopePoints.size());
 
                 int fadeInCount = 0, fadeOutCount = 0, middleCount = 0;
+                std::vector<size_t> collapsedFadeInIndices;
+                std::vector<size_t> collapsedFadeOutIndices;
 
                 for (size_t i = 0; i < envelopePoints.size(); ++i)
                 {
@@ -234,9 +236,7 @@ namespace jucyaudio
                         }
                         else
                         {
-                            // Collapsed region - all points go to the boundary
-                            point.time = newAttachFrom;
-                            spdlog::info("[ENVELOPE-SCALE]   Collapsed to boundary: newTime={}ms", point.time.count());
+                            collapsedFadeInIndices.push_back(i);
                         }
                     }
                     // Scale fade-out points (between attachTo and cueEndActual)
@@ -257,9 +257,7 @@ namespace jucyaudio
                         }
                         else
                         {
-                            // Collapsed region - all points go to the boundary
-                            point.time = newAttachTo;
-                            spdlog::info("[ENVELOPE-SCALE]   Collapsed to boundary: newTime={}ms", point.time.count());
+                            collapsedFadeOutIndices.push_back(i);
                         }
                     }
                     else
@@ -271,8 +269,195 @@ namespace jucyaudio
                     }
                 }
 
+                // Distribute any previously-collapsed fade-in/fade-out points across the reopened region
+                // instead of piling them all onto the attach point (where the attach marker blocks clicking them).
+                if (!collapsedFadeInIndices.empty())
+                {
+                    const auto newFadeInRange = newAttachFrom - cueStart;
+                    const size_t count = collapsedFadeInIndices.size();
+                    for (size_t k = 0; k < count; ++k)
+                    {
+                        auto &point = envelopePoints[collapsedFadeInIndices[k]];
+                        if (count > 1 && newFadeInRange.count() > 0)
+                        {
+                            const double ratio = static_cast<double>(k) / static_cast<double>(count - 1);
+                            point.time = cueStart + Duration_t{static_cast<int64_t>(ratio * newFadeInRange.count())};
+                        }
+                        else
+                        {
+                            point.time = newAttachFrom;
+                        }
+                    }
+                }
+
+                if (!collapsedFadeOutIndices.empty())
+                {
+                    const auto newFadeOutRange = cueEndActual - newAttachTo;
+                    const size_t count = collapsedFadeOutIndices.size();
+                    for (size_t k = 0; k < count; ++k)
+                    {
+                        auto &point = envelopePoints[collapsedFadeOutIndices[k]];
+                        if (count > 1 && newFadeOutRange.count() > 0)
+                        {
+                            const double ratio = static_cast<double>(k) / static_cast<double>(count - 1);
+                            point.time = newAttachTo + Duration_t{static_cast<int64_t>(ratio * newFadeOutRange.count())};
+                        }
+                        else
+                        {
+                            point.time = newAttachTo;
+                        }
+                    }
+                }
+
                 spdlog::info("[ENVELOPE-SCALE] === Scaling complete: {} fade-in, {} middle, {} fade-out ===",
                            fadeInCount, middleCount, fadeOutCount);
+            }
+
+            /**
+             * @brief Keeps attach points and envelope points usable after a cueStart/cueEnd edit.
+             *
+             * - Shortening cueEnd inside [attachTo, oldEnd] scales the fade-out envelope points into
+             *   [attachTo, newEnd] so they stay separated and editable.
+             * - Shortening cueEnd past attachTo pulls attachTo inside newEnd (preserving the previous
+             *   fade-out length, with a 3 s minimum when room allows) and maps the fade-out envelope
+             *   points across [attachTo, newEnd] so neither attachTo nor the envelope handles collapse
+             *   onto the right edge.
+             * - Shortening cueStart behaves symmetrically for attachFrom and the fade-in points.
+             * - Lengthening leaves existing attach and envelope points untouched.
+             * - Finally clamps all attach and envelope points into [cueStart, newEnd] and preserves
+             *   chronological order.
+             */
+            void adjustForCueChange(Duration_t oldCueStart, Duration_t oldCueEnd, Duration_t trackDuration)
+            {
+                const auto oldStart = oldCueStart;
+                const auto oldEnd = trackDuration + oldCueEnd;
+                const auto newStart = cueStart;
+                const auto newEnd = getCueEndActual(trackDuration);
+                if (newStart >= newEnd)
+                {
+                    return;
+                }
+
+                constexpr Duration_t kMinFadeMargin{3000};
+
+                const auto mapRange = [&](const std::vector<size_t> &indices, Duration_t srcLo, Duration_t srcHi, Duration_t dstLo, Duration_t dstHi)
+                {
+                    const auto srcSpan = srcHi - srcLo;
+                    const auto dstSpan = dstHi - dstLo;
+                    const size_t count = indices.size();
+                    for (size_t k = 0; k < count; ++k)
+                    {
+                        auto &point = envelopePoints[indices[k]];
+                        if (srcSpan.count() > 0)
+                        {
+                            const double ratio = std::clamp(
+                                static_cast<double>((point.time - srcLo).count()) / static_cast<double>(srcSpan.count()),
+                                0.0,
+                                1.0);
+                            point.time = dstLo + Duration_t{static_cast<int64_t>(ratio * static_cast<double>(dstSpan.count()))};
+                        }
+                        else if (count > 1 && dstSpan.count() > 0)
+                        {
+                            const double ratio = static_cast<double>(k) / static_cast<double>(count - 1);
+                            point.time = dstLo + Duration_t{static_cast<int64_t>(ratio * static_cast<double>(dstSpan.count()))};
+                        }
+                        else
+                        {
+                            point.time = dstHi;
+                        }
+                    }
+                };
+
+                // --- Shortening the end (cueEnd moved left) ---
+                if (newEnd < oldEnd)
+                {
+                    const auto oldAttachTo = attachTo;
+                    std::vector<size_t> fadeOutIndices;
+                    for (size_t i = 0; i < envelopePoints.size(); ++i)
+                    {
+                        if (envelopePoints[i].time >= oldAttachTo || envelopePoints[i].time > newEnd)
+                        {
+                            fadeOutIndices.push_back(i);
+                        }
+                    }
+
+                    if (newEnd > oldAttachTo)
+                    {
+                        if (!fadeOutIndices.empty())
+                        {
+                            mapRange(fadeOutIndices, oldAttachTo, oldEnd, oldAttachTo, newEnd);
+                        }
+                    }
+                    else
+                    {
+                        if (!fadeOutIndices.empty())
+                        {
+                            const auto oldFadeOut = std::max(Duration_t{0}, oldEnd - oldAttachTo);
+                            const auto lowerBound = std::clamp(attachFrom, newStart, newEnd);
+                            const auto maxFadeOut = std::max(Duration_t{0}, newEnd - lowerBound);
+                            const auto desiredFadeOut = std::min(std::max(oldFadeOut, kMinFadeMargin), maxFadeOut);
+                            attachTo = newEnd - desiredFadeOut;
+                            mapRange(fadeOutIndices, oldAttachTo, oldEnd, attachTo, newEnd);
+                        }
+                        else
+                        {
+                            attachTo = newEnd;
+                        }
+                    }
+                }
+
+                // --- Shortening the start (cueStart moved right) ---
+                if (newStart > oldStart)
+                {
+                    const auto oldAttachFrom = attachFrom;
+                    std::vector<size_t> fadeInIndices;
+                    for (size_t i = 0; i < envelopePoints.size(); ++i)
+                    {
+                        if (envelopePoints[i].time <= oldAttachFrom || envelopePoints[i].time < newStart)
+                        {
+                            fadeInIndices.push_back(i);
+                        }
+                    }
+
+                    if (newStart < oldAttachFrom)
+                    {
+                        if (!fadeInIndices.empty())
+                        {
+                            mapRange(fadeInIndices, oldStart, oldAttachFrom, newStart, oldAttachFrom);
+                        }
+                    }
+                    else
+                    {
+                        if (!fadeInIndices.empty())
+                        {
+                            const auto oldFadeIn = std::max(Duration_t{0}, oldAttachFrom - oldStart);
+                            const auto upperBound = std::clamp(attachTo, newStart, newEnd);
+                            const auto maxFadeIn = std::max(Duration_t{0}, upperBound - newStart);
+                            const auto desiredFadeIn = std::min(std::max(oldFadeIn, kMinFadeMargin), maxFadeIn);
+                            attachFrom = newStart + desiredFadeIn;
+                            mapRange(fadeInIndices, oldStart, oldAttachFrom, newStart, attachFrom);
+                        }
+                        else
+                        {
+                            attachFrom = newStart;
+                        }
+                    }
+                }
+
+                // Final safety clamp: attach points and envelope points always lie within [newStart, newEnd]
+                attachFrom = std::clamp(attachFrom, newStart, newEnd);
+                attachTo = std::clamp(attachTo, newStart, newEnd);
+                for (auto &point : envelopePoints)
+                {
+                    point.time = std::clamp(point.time, newStart, newEnd);
+                }
+                for (size_t i = 1; i < envelopePoints.size(); ++i)
+                {
+                    if (envelopePoints[i].time < envelopePoints[i - 1].time)
+                    {
+                        envelopePoints[i].time = envelopePoints[i - 1].time;
+                    }
+                }
             }
         };
 

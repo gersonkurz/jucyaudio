@@ -949,20 +949,20 @@ namespace jucyaudio
                         }
                     }
 
+                    const auto oldCueStart = track.cueStart;
+                    const auto oldCueEnd = track.cueEnd;
+
                     track.cueStart = updatedTrack.cueStart;
                     track.cueEnd = updatedTrack.cueEnd;
                     track.attachFrom = updatedTrack.attachFrom;
                     track.attachTo = updatedTrack.attachTo;
 
-                    // A trim past an attach point carries the point to the new bound. The points have to lie within
-                    // the segment (MixInfo.h); outside it, a point's marker cannot be grabbed while the point still
-                    // places the track (#210). Only for a cue edit, which reloads the mix if it is the one loaded; an
-                    // attach drop clamps its own point and leaves the other alone.
+                    // Keep attach points and envelope points inside the segment and individually grabbable after
+                    // a cue edit (MixInfo.h, #210). Only for a cue edit, which reloads the mix if it is the one
+                    // loaded; an attach drop clamps its own point and leaves the other alone.
                     if (cueChanged && loadedInfo != nullptr)
                     {
-                        const auto segmentEnd = track.getCueEndActual(loadedInfo->duration);
-                        track.attachFrom = std::clamp(track.attachFrom, track.cueStart, segmentEnd);
-                        track.attachTo = std::clamp(track.attachTo, track.cueStart, segmentEnd);
+                        track.adjustForCueChange(oldCueStart, oldCueEnd, loadedInfo->duration);
                     }
 
                     spdlog::info("[EDIT-CALLBACK]   After update: CueStart={}ms, CueEnd={}ms, AttachFrom={}ms, AttachTo={}ms",
@@ -1038,8 +1038,14 @@ namespace jucyaudio
             {
                 if (track.orderInMix == orderInMix)
                 {
+                    const auto oldCueStart = track.cueStart;
+                    const auto oldCueEnd = track.cueEnd;
                     track.cueStart = cueStart;
                     track.cueEnd = cueEnd;
+                    if (const auto *loadedInfo = m_node->getMixProjectLoader().getTrackInfoForId(track.trackId); loadedInfo != nullptr)
+                    {
+                        track.adjustForCueChange(oldCueStart, oldCueEnd, loadedInfo->duration);
+                    }
 
                     // Save changes to database
                     if (theTrackLibrary.getMixManager().updateMixTrack(m_node->getMixProjectLoader().getMixId(), track))

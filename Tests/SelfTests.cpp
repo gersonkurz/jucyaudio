@@ -20579,6 +20579,126 @@ namespace jucyaudio
                 }
             }
 
+            // --- 14e. Shortening a track via cue points keeps attach + envelope points separated and editable ---
+            {
+                MixId envTrimMixId{0};
+                Duration_t trackLength{0};
+                {
+                    const auto tracks = tracksUnder(theTrackLibrary.getTrackDatabase(), rootFolderId);
+                    MixInfo envMix{};
+                    envMix.name = "SelfTest Trim Clamps Envelope";
+                    if (!tracks.empty())
+                    {
+                        trackLength = tracks.begin()->second.duration;
+                        MixTrack row{};
+                        row.trackId = tracks.begin()->second.trackId;
+                        row.attachFrom = Duration_t{200};
+                        row.attachTo = trackLength - Duration_t{400};
+                        row.envelopePoints = {
+                            {Duration_t{0}, Volume_t{0}},
+                            {Duration_t{200}, VOLUME_NORMALIZATION},
+                            {trackLength - Duration_t{400}, VOLUME_NORMALIZATION},
+                            {trackLength - Duration_t{200}, VOLUME_NORMALIZATION / 2},
+                            {trackLength, Volume_t{0}}
+                        };
+                        std::vector<MixTrack> rows{row};
+                        if (theTrackLibrary.getMixManager().createOrUpdateMix(envMix, rows))
+                        {
+                            envTrimMixId = envMix.mixId;
+                        }
+                    }
+                }
+                report.check(envTrimMixId > 0 && trackLength > Duration_t{1000}, "cue-trim envelope test: mix created");
+                if (envTrimMixId > 0 && trackLength > Duration_t{1000})
+                {
+                    auto *node = new MixNode{nullptr, theTrackLibrary.getMixManager().getMix(envTrimMixId)};
+                    EnsureNodeIsReleased releaseNode{node};
+                    {
+                        ui::MixEditorComponent editor;
+                        editor.setSize(1200, 600);
+                        ui::MixEditorTestAccess::loadMixNow(editor, node);
+                        auto &loader = node->getMixProjectLoader();
+                        const bool hasRow = loader.getMixTracks().size() == 1 && loader.getTrackInfoForRow(0) != nullptr;
+                        if (hasRow)
+                        {
+                            const auto edit = [&](const std::function<void(MixTrack &)> &change)
+                            {
+                                auto edited = loader.getMixTracks().front();
+                                change(edited);
+                                ui::MixEditorTestAccess::timeline(editor).onCueAttachChanged(edited.orderInMix, edited);
+                                return loader.getMixTracks().front();
+                            };
+
+                            // 1) Shorten cueEnd inside [attachTo, oldEnd]: attachTo stays put, fade-out scales cleanly.
+                            const auto scaledEnd = trackLength - Duration_t{200};
+                            const auto afterPartialEndTrim = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueEnd = Duration_t{-200};
+                                });
+                            const bool endScaled = afterPartialEndTrim.attachTo == trackLength - Duration_t{400} &&
+                                                   afterPartialEndTrim.envelopePoints.size() == 5 &&
+                                                   afterPartialEndTrim.envelopePoints[2].time == trackLength - Duration_t{400} &&
+                                                   afterPartialEndTrim.envelopePoints[3].time == trackLength - Duration_t{300} &&
+                                                   afterPartialEndTrim.envelopePoints[4].time == scaledEnd;
+                            report.check(endScaled,
+                                "cue-trim envelope test: shortening cueEnd inside fade-out scales fade-out points proportionally");
+
+                            // 2) Shorten cueEnd past attachTo: attachTo pulls inside newEnd and fade-out points stay separated.
+                            const auto deepEnd = trackLength - Duration_t{600};
+                            const auto afterDeepEndTrim = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueEnd = Duration_t{-600};
+                                });
+                            const bool deepEndSeparated = afterDeepEndTrim.attachTo < deepEnd &&
+                                                          afterDeepEndTrim.attachTo >= afterDeepEndTrim.attachFrom &&
+                                                          afterDeepEndTrim.envelopePoints.size() == 5 &&
+                                                          afterDeepEndTrim.envelopePoints[2].time == afterDeepEndTrim.attachTo &&
+                                                          afterDeepEndTrim.envelopePoints[3].time > afterDeepEndTrim.attachTo &&
+                                                          afterDeepEndTrim.envelopePoints[3].time < deepEnd &&
+                                                          afterDeepEndTrim.envelopePoints[4].time == deepEnd;
+                            report.check(deepEndSeparated,
+                                "cue-trim envelope test: shortening cueEnd past attachTo keeps attachTo inset and fade-out points separated");
+
+                            // 3) Lengthening leaves attach and envelope points untouched and persisted.
+                            const auto afterExtend = edit(
+                                [](MixTrack &t)
+                                {
+                                    t.cueStart = Duration_t{0};
+                                    t.cueEnd = Duration_t{0};
+                                });
+                            const bool extendUntouched = afterExtend.envelopePoints == afterDeepEndTrim.envelopePoints;
+                            const auto storedRows = theTrackLibrary.getMixManager().getMixTracks(envTrimMixId);
+                            const bool persisted = storedRows.size() == 1 && storedRows.front().envelopePoints == afterExtend.envelopePoints;
+                            report.check(extendUntouched && persisted,
+                                "cue-trim envelope test: lengthening leaves envelope points untouched and changes persist to DB");
+
+                            // 4) Collapsed-region unstacking: dragging attachTo left from cueEndActual spreads collapsed points.
+                            MixTrack collapsed{};
+                            collapsed.cueStart = Duration_t{0};
+                            collapsed.cueEnd = Duration_t{0};
+                            collapsed.attachFrom = Duration_t{0};
+                            collapsed.attachTo = Duration_t{10000};
+                            collapsed.envelopePoints = {
+                                {Duration_t{0}, Volume_t{0}},
+                                {Duration_t{10000}, VOLUME_NORMALIZATION},
+                                {Duration_t{10000}, VOLUME_NORMALIZATION / 2},
+                                {Duration_t{10000}, Volume_t{0}}
+                            };
+                            collapsed.scaleEnvelopePointsForAttachChange(
+                                Duration_t{0}, Duration_t{0}, Duration_t{10000}, Duration_t{4000}, Duration_t{10000});
+                            const bool unstacked = collapsed.envelopePoints[1].time == Duration_t{4000} &&
+                                                   collapsed.envelopePoints[2].time == Duration_t{7000} &&
+                                                   collapsed.envelopePoints[3].time == Duration_t{10000};
+                            report.check(unstacked,
+                                "cue-trim envelope test: dragging attachTo left from a collapsed end spreads fade-out points evenly");
+                        }
+                    }
+                    theTrackLibrary.getMixManager().removeMix(envTrimMixId);
+                }
+            }
+
             // --- 14e. An exported mix takes no marker edits (#222) ---
             //
             // Its timeline was read-only, but Alt+Click on the ruler added a marker, and clicking one offered Save and
