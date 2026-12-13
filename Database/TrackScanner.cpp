@@ -31,6 +31,7 @@ namespace jucyaudio
             std::unordered_set<FolderId> *scannedRoots)
         {
             m_progressCb = progressCb;
+            m_scanStartTime = std::chrono::steady_clock::now();
             m_completionCb = completionCb;
             m_pShouldCancel = shouldCancel;
             m_forceRescanAll = forceRescanAllFiles;
@@ -585,7 +586,32 @@ namespace jucyaudio
                     filesProcessedThisSession++;
                     if (m_progressCb && (filesProcessedThisSession % 100 == 0))
                     {
-                        m_progressCb(-1.0f, std::format("Scanned {:L} files...", filesProcessedThisSession));
+                        const double elapsedSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_scanStartTime).count();
+                        if (elapsedSec >= 0.25)
+                        {
+                            const double songsPerSec = static_cast<double>(filesProcessedThisSession) / elapsedSec;
+                            const auto songsPerMin = static_cast<int64_t>(std::llround(songsPerSec * 60.0));
+                            if (songsPerSec >= 10.0)
+                            {
+                                m_progressCb(-1.0f,
+                                    std::format("Scanned {:L} files ({:.0f} songs/s, {:L} songs/min)...",
+                                        filesProcessedThisSession,
+                                        songsPerSec,
+                                        songsPerMin));
+                            }
+                            else
+                            {
+                                m_progressCb(-1.0f,
+                                    std::format("Scanned {:L} files ({:.1f} songs/s, {:L} songs/min)...",
+                                        filesProcessedThisSession,
+                                        songsPerSec,
+                                        songsPerMin));
+                            }
+                        }
+                        else
+                        {
+                            m_progressCb(-1.0f, std::format("Scanned {:L} files...", filesProcessedThisSession));
+                        }
                     }
 
                     // we're getting filenames, not folders

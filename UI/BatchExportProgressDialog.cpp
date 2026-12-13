@@ -2,6 +2,7 @@
 
 #include <Database/TrackLibrary.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <UI/ThemeManager.h>
 #include <Utils/AssortedUtils.h>
 #include <algorithm>
@@ -136,7 +137,7 @@ namespace jucyaudio
             const auto muted = resolveThemeColour(disabledForegroundColourId, juce::Label::textColourId);
 
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             m_titleLabel.setColour(juce::Label::textColourId, fg);
 
@@ -261,17 +262,17 @@ namespace jucyaudio
                     }
 
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                     g.drawText(label, cell.removeFromTop(15), juce::Justification::centredLeft, false);
 
                     g.setColour(emphasize ? accent : fg);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(17.0f, juce::Font::bold));
                     g.drawText(value, cell.removeFromTop(22), juce::Justification::centredLeft, true);
 
                     if (sub.isNotEmpty())
                     {
                         g.setColour(muted);
-                        g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
+                        g.setFont(dialogStyle::uiFont(11.0f));
                         g.drawText(sub, cell, juce::Justification::centredLeft, true);
                     }
                 };
@@ -830,12 +831,12 @@ namespace jucyaudio
             g.setColour(accent.withAlpha(0.16f));
             g.fillRoundedRectangle(badgeRect, 4.0f);
             g.setColour(fg);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(10.5f)}.boldened());
+            g.setFont(dialogStyle::uiFont(10.5f, juce::Font::bold));
             g.drawText(item.formatBadge, badgeArea, juce::Justification::centred, false);
 
             // Duration
             g.setColour(muted);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(12.0f)});
+            g.setFont(dialogStyle::uiFont(12.0f));
             g.drawText(item.durationText, durationArea, juce::Justification::centredRight, true);
 
             // Status pill
@@ -879,12 +880,12 @@ namespace jucyaudio
             g.setColour(statusColour.withAlpha(0.55f));
             g.drawRoundedRectangle(pillRect.reduced(0.5f), 4.0f, 1.0f);
             g.setColour(statusColour);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+            g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
             g.drawText(statusText, statusArea, juce::Justification::centred, true);
 
             // Left side: row index + mix name (+ optional failure detail)
             g.setColour(isActive ? fg : (item.state == ItemState::Queued ? muted : fg));
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)}.withStyle(isActive ? juce::Font::bold : juce::Font::plain));
+            g.setFont(dialogStyle::uiFont(13.0f, isActive ? juce::Font::bold : juce::Font::plain));
             juce::String leftText = juce::String{std::format("{}. ", rowNumber + 1)} + item.mixName;
             if (item.state == ItemState::Failed && item.detailText.isNotEmpty())
             {

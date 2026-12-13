@@ -13,7 +13,7 @@ namespace jucyaudio
 
             // Title label
             m_titleLabel.setText("Marker", juce::dontSendNotification);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_titleLabel);
 

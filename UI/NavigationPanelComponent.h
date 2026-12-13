@@ -25,6 +25,7 @@ namespace jucyaudio
             // @brief This method is called by the TreeView to determine if this item
             // might have sub-items. It should return true if the item can expand.
             bool mightContainSubItems() override;
+            int getItemHeight() const override;
 
             void paintItem(juce::Graphics &g, int width, int height) override;
             void itemOpennessChanged(bool isNowOpen) override;

@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -114,6 +115,48 @@ namespace jucyaudio
         };
 
         /**
+         * @brief Tab for configuring UI, Header, and Monospace fonts
+         */
+        class FontSettingsTab : public juce::Component
+        {
+        public:
+            FontSettingsTab();
+            ~FontSettingsTab() override = default;
+
+            void paint(juce::Graphics &g) override;
+            void resized() override;
+            void loadSettings();
+            void saveSettings();
+
+        private:
+            juce::String selectedFontName(const juce::ComboBox &box) const;
+            void selectFontInBox(juce::ComboBox &box, const std::string &fontName);
+            int selectedScalePercent(const juce::ComboBox &box, int minPct, int maxPct) const;
+            void selectScaleInBox(juce::ComboBox &box, int percent, int minPct, int maxPct);
+
+            juce::Label m_headerLabel{"header", "Font & Display Scale"};
+            juce::Label m_globalScaleLabel{"globalScaleLabel", "Global UI Scale:"};
+            juce::ComboBox m_globalScaleCombo;
+            juce::Label m_globalScaleHint{"globalScaleHint", "Scales windows, controls & fonts proportionally (for HiDPI / 8K)"};
+            juce::Label m_uiFontLabel{"uiFontLabel", "Regular (UI):"};
+            juce::ComboBox m_uiFontCombo;
+            juce::ComboBox m_uiFontScaleCombo;
+            juce::Label m_headerFontLabel{"headerFontLabel", "Headers:"};
+            juce::ComboBox m_headerFontCombo;
+            juce::ComboBox m_headerFontScaleCombo;
+            juce::Label m_monoFontLabel{"monoFontLabel", "Monospace:"};
+            juce::ComboBox m_monoFontCombo;
+            juce::ComboBox m_monoFontScaleCombo;
+            juce::TextButton m_resetButton{"Reset to Defaults"};
+            juce::Label m_noteLabel{"noteLabel", "Changes apply immediately when you click Save."};
+
+            juce::Rectangle<int> m_pickerCardBounds;
+            juce::Rectangle<int> m_previewCardBounds;
+
+            JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FontSettingsTab)
+        };
+
+        /**
          * @brief Multi-tab settings dialog for JucyAudio
          */
         class SettingsDialog : public SingletonDialog<SettingsDialog>
@@ -122,15 +165,15 @@ namespace jucyaudio
             SettingsDialog();
             ~SettingsDialog() override = default;
 
-            void initializeContent();
+            void initializeContent(std::function<void()> onSettingsSaved = nullptr);
 
-            static void showSettingsDialog(juce::Component *centreAroundComponent = nullptr);
+            static void showSettingsDialog(juce::Component *centreAroundComponent = nullptr, std::function<void()> onSettingsSaved = nullptr);
 
         private:
             class SettingsComponent : public juce::Component
             {
             public:
-                SettingsComponent();
+                explicit SettingsComponent(std::function<void()> onSettingsSaved = nullptr);
                 ~SettingsComponent() override;
 
                 void paint(juce::Graphics &g) override;
@@ -138,10 +181,12 @@ namespace jucyaudio
                 void saveAllSettings();
 
             private:
-                juce::LookAndFeel_V4 m_lookAndFeel;
+                JucyLookAndFeel m_lookAndFeel;
                 juce::TabbedComponent m_tabbedComponent{juce::TabbedButtonBar::TabsAtTop};
+                std::function<void()> m_onSettingsSaved;
 
                 std::unique_ptr<GeneralSettingsTab> m_generalTab;
+                std::unique_ptr<FontSettingsTab> m_fontTab;
                 std::unique_ptr<ExportSettingsTab> m_exportTab;
                 std::unique_ptr<PluginSettingsTab> m_pluginTab;
 

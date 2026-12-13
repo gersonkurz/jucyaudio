@@ -42,7 +42,7 @@ namespace jucyaudio
 
             // Title
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::left);
 
             // Export folder selection (MUST come before file selection)

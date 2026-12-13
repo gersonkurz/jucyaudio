@@ -119,7 +119,7 @@ namespace jucyaudio
 
             // UI Element Setup (addAndMakeVisible, fonts, justifications)
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
 
             addAndMakeVisible(m_statusLabel);
@@ -243,22 +243,38 @@ namespace jucyaudio
                     progressSub = "In progress";
                 }
 
-                juce::String etaVal = juce::String::fromUTF8("\xe2\x80\x94");
-                juce::String etaSub;
-                if (m_taskHasCompleted.load())
+                juce::String thirdLabel = "REMAINING";
+                juce::String thirdVal = juce::String::fromUTF8("\xe2\x80\x94");
+                juce::String thirdSub;
+                if (m_speedPrimaryText.isNotEmpty() && !m_isProgressBarDeterminate)
                 {
-                    etaVal = "Done";
+                    thirdLabel = "SPEED";
+                    thirdVal = m_speedPrimaryText;
+                    thirdSub = m_speedSecondaryText;
+                }
+                else if (m_taskHasCompleted.load())
+                {
+                    if (m_speedPrimaryText.isNotEmpty())
+                    {
+                        thirdLabel = "AVG SPEED";
+                        thirdVal = m_speedPrimaryText;
+                        thirdSub = m_speedSecondaryText;
+                    }
+                    else
+                    {
+                        thirdVal = "Done";
+                    }
                 }
                 else if (m_isProgressBarDeterminate && m_progressValue >= 0.02 && elapsedSec >= 2.0)
                 {
                     const double remaining = elapsedSec * (1.0 - m_progressValue) / m_progressValue;
-                    etaVal = "~" + formatTaskClock(remaining);
-                    etaSub = "live estimate";
+                    thirdVal = "~" + formatTaskClock(remaining);
+                    thirdSub = "live estimate";
                 }
 
                 dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 0, 3, "PROGRESS", progressVal, progressSub, true);
                 dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 1, 3, "ELAPSED", formatTaskClock(elapsedSec), "wall clock", false);
-                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 2, 3, "REMAINING", etaVal, etaSub, false);
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 2, 3, thirdLabel, thirdVal, thirdSub, false);
             }
 
             if (!m_progressCardBounds.isEmpty())
@@ -425,6 +441,21 @@ namespace jucyaudio
                 return;
 
             m_statusLabel.setText(juce::String::fromUTF8(statusMessage.data()), juce::dontSendNotification);
+
+            // Extract optional throughput rate formatted by TrackScanner: "(X songs/s, Y songs/min)"
+            const auto openParen = statusMessage.find('(');
+            const auto secTag = statusMessage.find(" songs/s");
+            if (openParen != std::string::npos && secTag != std::string::npos && secTag > openParen)
+            {
+                m_speedPrimaryText = juce::String::fromUTF8(statusMessage.substr(openParen + 1, secTag - openParen - 1).c_str()) + " /s";
+                const auto comma = statusMessage.find(", ", secTag);
+                const auto minTag = statusMessage.find(" songs/min", secTag);
+                if (comma != std::string::npos && minTag != std::string::npos && minTag > comma + 2)
+                {
+                    m_speedSecondaryText = juce::String::fromUTF8(statusMessage.substr(comma + 2, minTag - (comma + 2)).c_str()) + " /min";
+                }
+            }
+
             if (progressPercent < 0)
             {
                 if (m_isProgressBarDeterminate)

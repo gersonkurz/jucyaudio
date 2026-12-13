@@ -1,4 +1,6 @@
 #include "JucyLookAndFeel.h"
+#include <UI/DialogStyle.h>
+#include <cmath>
 #include <spdlog/spdlog.h>
 
 namespace jucyaudio
@@ -15,8 +17,9 @@ namespace jucyaudio
                 spdlog::debug("JucyLookAndFeel::drawToggleButton called for: {}", button.getButtonText().toStdString());
             }
 
-            const auto fontSize = juce::jmin(15.0f, button.getHeight() * 0.75f);
-            const auto tickWidth = fontSize * 1.1f;
+            const auto scale = dialogStyle::uiFontScale();
+            const auto fontSize = juce::jmin(15.0f * scale, button.getHeight() * 0.85f);
+            const auto tickWidth = juce::jmin(fontSize * 1.05f, button.getHeight() * 0.72f);
 
             // Draw checkbox outline using the text color for proper theme support
             juce::Rectangle<float> tickBounds(4.0f, (button.getHeight() - tickWidth) * 0.5f, tickWidth, tickWidth);
@@ -50,6 +53,113 @@ namespace jucyaudio
 
             g.drawFittedText(
                 button.getButtonText(), static_cast<int>(textX), 0, static_cast<int>(textWidth), button.getHeight(), juce::Justification::centredLeft, 2);
+        }
+
+        juce::Font JucyLookAndFeel::getLabelFont(juce::Label &label)
+        {
+            const auto f = label.getFont();
+            if (label.getProperties().contains("jucyFontScaled"))
+            {
+                return f;
+            }
+            return dialogStyle::uiFont(f.getHeight(), f.getStyleFlags());
+        }
+
+        juce::Font JucyLookAndFeel::getTextButtonFont(juce::TextButton &, int buttonHeight)
+        {
+            const float scale = dialogStyle::uiFontScale();
+            const float baseHeight = juce::jmin(15.0f, static_cast<float>(buttonHeight) * 0.78f / scale);
+            return dialogStyle::uiFont(baseHeight);
+        }
+
+        juce::Font JucyLookAndFeel::getComboBoxFont(juce::ComboBox &box)
+        {
+            const float scale = dialogStyle::uiFontScale();
+            const float baseHeight = juce::jmin(15.0f, static_cast<float>(box.getHeight()) * 0.85f / scale);
+            return dialogStyle::uiFont(baseHeight);
+        }
+
+        juce::Font JucyLookAndFeel::getPopupMenuFont()
+        {
+            return dialogStyle::uiFont(16.0f);
+        }
+
+        juce::Font JucyLookAndFeel::getMenuBarFont(juce::MenuBarComponent &menuBar, int, const juce::String &)
+        {
+            const float scale = dialogStyle::uiFontScale();
+            const float baseHeight = juce::jmin(15.0f, static_cast<float>(menuBar.getHeight()) * 0.82f / scale);
+            return dialogStyle::uiFont(baseHeight);
+        }
+
+        juce::Font JucyLookAndFeel::getTabButtonFont(juce::TabBarButton &, float height)
+        {
+            const float scale = dialogStyle::uiFontScale();
+            const float baseHeight = juce::jmin(14.0f, height * 0.78f / scale);
+            return dialogStyle::uiFont(baseHeight);
+        }
+
+        int JucyLookAndFeel::getTabButtonBestWidth(juce::TabBarButton &button, int /*tabDepth*/)
+        {
+            const auto font = dialogStyle::uiFont(13.5f, juce::Font::bold);
+            juce::GlyphArrangement glyphs;
+            glyphs.addLineOfText(font, button.getButtonText().trim(), 0.0f, 0.0f);
+            const int textWidth = static_cast<int>(std::ceil(glyphs.getBoundingBox(0, -1, true).getWidth()));
+            return std::max(72, textWidth + 28);
+        }
+
+        void JucyLookAndFeel::drawTabButton(juce::TabBarButton &button, juce::Graphics &g, bool isMouseOver, bool isMouseDown)
+        {
+            const auto activeArea = button.getActiveArea();
+            const bool isFront = button.getToggleState();
+
+            const auto bg = button.getTabBackgroundColour();
+            const auto fg = dialogStyle::foregroundColour(button);
+            const auto accent = dialogStyle::accentColour(button);
+
+            auto fillCol = isFront ? bg : bg.darker(0.15f);
+            if (isMouseDown)
+            {
+                fillCol = fillCol.brighter(0.08f);
+            }
+            else if (isMouseOver && !isFront)
+            {
+                fillCol = fillCol.brighter(0.05f);
+            }
+
+            g.setColour(fillCol);
+            g.fillRect(activeArea);
+
+            // Subtle bottom border or active accent indicator
+            if (isFront)
+            {
+                g.setColour(accent);
+                g.fillRect(activeArea.getX(), activeArea.getBottom() - 2, activeArea.getWidth(), 2);
+            }
+            else
+            {
+                g.setColour(fg.withAlpha(0.12f));
+                g.fillRect(activeArea.getX(), activeArea.getBottom() - 1, activeArea.getWidth(), 1);
+            }
+
+            const auto textCol = isFront ? fg : fg.withAlpha(0.72f);
+            g.setColour(textCol);
+            g.setFont(dialogStyle::uiFont(13.5f, isFront ? juce::Font::bold : juce::Font::plain));
+            g.drawText(button.getButtonText().trim(), button.getTextArea(), juce::Justification::centred, true);
+        }
+
+        juce::Font JucyLookAndFeel::getAlertWindowTitleFont()
+        {
+            return dialogStyle::headerFont(18.0f);
+        }
+
+        juce::Font JucyLookAndFeel::getAlertWindowMessageFont()
+        {
+            return dialogStyle::uiFont(15.0f);
+        }
+
+        juce::Font JucyLookAndFeel::getAlertWindowFont()
+        {
+            return dialogStyle::uiFont(14.0f);
         }
     } // namespace ui
 } // namespace jucyaudio

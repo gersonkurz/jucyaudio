@@ -74,7 +74,7 @@ namespace jucyaudio
             m_listEditor.setScrollbarsShown(true);
             m_listEditor.setCaretVisible(false);
             m_listEditor.setPopupMenuEnabled(true); // so the list can be copied out
-            m_listEditor.setFont(juce::Font{juce::FontOptions{juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain}});
+            m_listEditor.setFont(dialogStyle::monoFont(13.0f));
             m_listEditor.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
             m_listEditor.setText(text, false);
             addAndMakeVisible(m_listEditor);

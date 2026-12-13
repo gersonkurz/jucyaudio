@@ -1,4 +1,5 @@
 #include <UI/CustomColourIds.h>
+#include <UI/Settings.h>
 #include <UI/ThemeManager.h>
 #include <spdlog/spdlog.h>
 #include <toml++/toml.h> // Include the parser implementation here
@@ -397,6 +398,11 @@ namespace jucyaudio
                         // spdlog::info("Set colour '{}' to '#{}'", nameOfColour, colorToSet.toString().toStdString());
                     }
                 }
+                // Apply configured UI sans-serif font (empty = system default)
+                const auto configuredUiFont = config::theSettings.uiSettings.uiFontName.get();
+                lookAndFeel.setDefaultSansSerifTypefaceName(
+                    configuredUiFont.empty() ? juce::String{} : juce::String::fromUTF8(configuredUiFont.c_str()));
+
                 if (pComponent)
                 {
                     pComponent->setLookAndFeel(&lookAndFeel);

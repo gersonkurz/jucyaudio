@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 
 #include <cstdint>
 #include <filesystem>
@@ -78,7 +79,7 @@ namespace jucyaudio
             juce::TextButton m_okButton{"Run Maintenance"};
             juce::TextButton m_cancelButton{"Cancel"};
 
-            juce::LookAndFeel_V4 m_lookAndFeel;
+            JucyLookAndFeel m_lookAndFeel;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(DatabaseMaintenanceDialog)
         };

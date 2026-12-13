@@ -3,6 +3,7 @@
 #include <Database/Nodes/VirtualFolderNode.h>
 #include <Database/Nodes/VirtualFoldersOverview.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <UI/MainComponent.h>
 #include <UI/NavigationPanelComponent.h>
 #include <Utils/AssortedUtils.h>
@@ -54,6 +55,11 @@ namespace jucyaudio
                 return m_node->canExpand();
             }
             return false;
+        }
+
+        int NavTreeViewItem::getItemHeight() const
+        {
+            return static_cast<int>(std::round(22.0f * dialogStyle::uiFontScale()));
         }
 
         void NavTreeViewItem::paintItem(juce::Graphics &g, int width, int height)

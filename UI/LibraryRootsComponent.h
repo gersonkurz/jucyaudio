@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/LibraryRootInfo.h> // Corrected include
 #include <Database/TrackLibrary.h>
@@ -22,13 +23,15 @@ namespace jucyaudio
                 std::vector<database::LibraryRootId> rootIds,
                 bool forceRescan,
                 bool removeMissingFiles,
-                std::function<void()> onComplete)
+                std::function<void()> onComplete,
+                std::shared_ptr<std::unordered_set<database::LibraryRootId>> scannedRootIdsOut = nullptr)
                 : database::ILongRunningTask{"Scanning Library Roots", false},
                   m_idsToScan{std::move(ids)},
                   m_rootIdsToScan{std::move(rootIds)},
                   m_bForceRescan{forceRescan},
                   m_bRemoveMissingFiles{removeMissingFiles},
-                  m_onComplete{std::move(onComplete)}
+                  m_onComplete{std::move(onComplete)},
+                  m_scannedRootIdsOut{std::move(scannedRootIdsOut)}
             {
             }
 
@@ -87,6 +90,11 @@ namespace jucyaudio
                                     continue;
                                 }
 
+                                if (m_scannedRootIdsOut != nullptr)
+                                {
+                                    m_scannedRootIdsOut->insert(rootId);
+                                }
+
                                 // Get the folder info which now has the correct recursive track count
                                 const auto folderInfo = folderDb.getFolderById(folderId);
                                 if (folderInfo.has_value())
@@ -118,6 +126,7 @@ namespace jucyaudio
             bool m_bForceRescan;
             bool m_bRemoveMissingFiles;
             std::function<void()> m_onComplete;
+            std::shared_ptr<std::unordered_set<database::LibraryRootId>> m_scannedRootIdsOut;
         };
 
         class LibraryRootsComponent : public juce::Component, public juce::Button::Listener, public juce::TableListBoxModel
@@ -167,7 +176,7 @@ namespace jucyaudio
             database::ITrackDatabase &m_db;
             database::ILibraryRootManager &m_rootManager;
 
-            juce::LookAndFeel_V4 m_lookAndFeel;
+            JucyLookAndFeel m_lookAndFeel;
 
             // Cached layout bounds for card/frame painting
             juce::Rectangle<int> m_summaryBounds;
@@ -195,6 +204,9 @@ namespace jucyaudio
 
             // CORRECTED: The data source is simply a vector of the root info objects.
             std::vector<database::LibraryRootInfo> m_displayedRoots;
+
+            // Session-only delta (post-scan trackCount - pre-scan trackCount) populated only after a scan runs.
+            std::unordered_map<database::LibraryRootId, int64_t> m_scanDeltas;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LibraryRootsComponent)
         };

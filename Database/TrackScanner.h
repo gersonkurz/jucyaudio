@@ -98,6 +98,7 @@ namespace jucyaudio
             ProgressCallback m_progressCb{nullptr};
             CompletionCallback m_completionCb{nullptr};
             std::atomic<bool> *m_pShouldCancel{nullptr};
+            std::chrono::steady_clock::time_point m_scanStartTime{};
             bool m_forceRescanAll{false};
             bool m_removeMissingFiles{false};
         };

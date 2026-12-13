@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/MixInfo.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -176,7 +177,7 @@ namespace jucyaudio
             juce::TextButton m_exportButton;
             juce::TextButton m_cancelButton;
             
-            juce::LookAndFeel_V4 m_lookAndFeel;
+            JucyLookAndFeel m_lookAndFeel;
             
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(ExportMixDialog)
         };

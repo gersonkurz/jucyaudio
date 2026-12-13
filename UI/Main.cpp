@@ -1,4 +1,6 @@
 #include <Config/toml_backend.h>
+#include <UI/DialogStyle.h>
+#include <UI/JucyLookAndFeel.h>
 #include <UI/MainComponent.h>
 #include <UI/Settings.h>
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -114,7 +116,7 @@ namespace jucyaudio
                 // the other instance's command-line arguments were.
             }
 
-            juce::LookAndFeel_V4 m_lookAndFeel; // Custom LookAndFeel for the app
+            JucyLookAndFeel m_lookAndFeel; // Custom LookAndFeel for the app
 
             //==============================================================================
             /*
@@ -124,7 +126,7 @@ namespace jucyaudio
             class MainWindow : public juce::DocumentWindow
             { // Or whatever your main window class is
             public:
-                MainWindow(const juce::String &name, juce::ApplicationCommandManager &commandManager, juce::LookAndFeel_V4 &lookAndFeel)
+                MainWindow(const juce::String &name, juce::ApplicationCommandManager &commandManager, JucyLookAndFeel &lookAndFeel)
                     : DocumentWindow(name, lookAndFeel.findColour(ResizableWindow::backgroundColourId), DocumentWindow::allButtons)
                 {
                     // Start with window hidden and small
@@ -136,7 +138,7 @@ namespace jucyaudio
                     theThemeManager.applyCurrentTheme(lookAndFeel, this, true);
                     m_pMainComponent = new jucyaudio::ui::MainComponent{commandManager}; // Create MainComponent
                     setContentOwned(m_pMainComponent, true);                             // Set as content
-                    setMenuBar(m_pMainComponent);
+                    setMenuBar(m_pMainComponent, static_cast<int>(std::round(24.0f * dialogStyle::uiFontScale())));
                     theThemeManager.applyCurrentTheme(lookAndFeel, getMenuBarComponent());
                     // Apply theme to MainComponent after creation so all child components get the accent color
                     theThemeManager.applyCurrentTheme(lookAndFeel, m_pMainComponent);
@@ -292,6 +294,13 @@ namespace jucyaudio
                 // Load settings first to get backup configuration
                 config::TomlBackend backend{g_strConfigFilename};
                 config::theSettings.load(backend);
+
+                // Apply configured global UI scale (for HiDPI / 8K displays) before creating windows
+                const float globalScale = dialogStyle::globalUiScale();
+                if (std::abs(globalScale - 1.0f) > 0.001f)
+                {
+                    juce::Desktop::getInstance().setGlobalScaleFactor(globalScale);
+                }
 
                 audio::thePluginManagerService.initialize(m_configRoot);
 

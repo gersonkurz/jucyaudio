@@ -41,7 +41,7 @@ namespace jucyaudio
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
 
             addAndMakeVisible(m_subtitleLabel);
@@ -306,7 +306,7 @@ namespace jucyaudio
                 false); // isMouseDown
 
             g.setColour(colState.isVisible ? fg : muted);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(13.5f)}.withStyle(colState.isVisible ? juce::Font::plain : juce::Font::italic));
+            g.setFont(dialogStyle::uiFont(13.5f, colState.isVisible ? juce::Font::plain : juce::Font::italic));
             g.drawText(juce::String::fromUTF8(colState.originalDataColumn.name.c_str()),
                 checkboxBounds.getRight() + 10,
                 0,

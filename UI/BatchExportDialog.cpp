@@ -1,6 +1,7 @@
 #include <UI/BatchExportDialog.h>
 #include <Database/TrackLibrary.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <UI/ThemeManager.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
@@ -194,7 +195,7 @@ namespace jucyaudio
         {
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_titleLabel);
 
@@ -286,18 +287,18 @@ namespace jucyaudio
                     }
 
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                     g.drawText(label, cell.removeFromTop(15), juce::Justification::centredLeft, false);
 
                     g.setColour(emphasize ? accent : fg);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(17.0f, juce::Font::bold));
                     const auto valueArea = cell.removeFromTop(22);
                     g.drawText(value, valueArea, juce::Justification::centredLeft, true);
 
                     if (sub.isNotEmpty())
                     {
                         g.setColour(muted);
-                        g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
+                        g.setFont(dialogStyle::uiFont(11.0f));
                         g.drawText(sub, cell, juce::Justification::centredLeft, true);
                     }
                 };
@@ -340,7 +341,7 @@ namespace jucyaudio
                 {
                     auto emptyArea = m_listFrameBounds.reduced(24);
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(14.0f)});
+                    g.setFont(dialogStyle::uiFont(14.0f));
                     g.drawFittedText(
                         "No mixes are currently scheduled for export.\n\nUse \"Export Mix\" and enable \"Schedule for batch export\" to queue mixes here.",
                         emptyArea,
@@ -672,7 +673,7 @@ namespace jucyaudio
             g.setColour(accent.withAlpha(0.55f));
             g.drawRoundedRectangle(pillRect.reduced(0.5f), 4.0f, 1.0f);
             g.setColour(fg);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+            g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
             g.drawText(row.formatBadge, badgeArea, juce::Justification::centred, false);
 
             // Aligned stat columns
@@ -700,12 +701,12 @@ namespace jucyaudio
                 g.setColour(warnColour.withAlpha(0.65f));
                 g.drawRoundedRectangle(existsRect.reduced(0.5f), 3.0f, 1.0f);
                 g.setColour(warnColour);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(10.5f)}.boldened());
+                g.setFont(dialogStyle::uiFont(10.5f, juce::Font::bold));
                 g.drawText("exists", existsArea, juce::Justification::centred, false);
             }
 
             g.setColour(fg);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(14.5f)}.boldened());
+            g.setFont(dialogStyle::uiFont(14.5f, juce::Font::bold));
             g.drawText(row.mixName, topRow, juce::Justification::centredLeft, true);
 
             // Bottom row: export folder tag + destination path
@@ -720,7 +721,7 @@ namespace jucyaudio
             }
 
             g.setColour(muted);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(12.0f)});
+            g.setFont(dialogStyle::uiFont(12.0f));
             g.drawText(destinationLine, bottomRow, juce::Justification::centredLeft, true);
         }
 

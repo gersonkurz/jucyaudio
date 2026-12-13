@@ -3,6 +3,7 @@
 #include <Database/TrackLibrary.h>
 #include <UI/CheckboxLookAndFeel.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <UI/ThemeManager.h>
 #include <Utils/AssortedUtils.h>
 #include <algorithm>
@@ -70,7 +71,7 @@ namespace jucyaudio
             const auto muted = resolveThemeColour(disabledForegroundColourId, juce::Label::textColourId);
 
             // Header
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_titleLabel);
 
@@ -204,17 +205,17 @@ namespace jucyaudio
                     }
 
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                     g.drawText(label, cell.removeFromTop(15), juce::Justification::centredLeft, false);
 
                     g.setColour(emphasize ? accent : fg);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(17.0f, juce::Font::bold));
                     g.drawText(value, cell.removeFromTop(22), juce::Justification::centredLeft, true);
 
                     if (sub.isNotEmpty())
                     {
                         g.setColour(muted);
-                        g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
+                        g.setFont(dialogStyle::uiFont(11.0f));
                         g.drawText(sub, cell, juce::Justification::centredLeft, true);
                     }
                 };
@@ -246,7 +247,7 @@ namespace jucyaudio
                 g.drawRoundedRectangle(f.reduced(0.5f), 6.0f, 1.0f);
 
                 g.setColour(muted);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                 g.drawText(heading, bounds.getX() + 14, bounds.getY() + 10, bounds.getWidth() - 28, 16, juce::Justification::centredLeft, false);
             };
 

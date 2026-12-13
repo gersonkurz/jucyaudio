@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 
 #include <Audio/Includes/ActiveExportSettings.h>
 #include <Database/Includes/IMixManager.h>
@@ -103,7 +104,7 @@ namespace jucyaudio
             juce::TextButton m_exportAllButton{"Export All"};
             juce::TextButton m_cancelButton{"Close"};
 
-            juce::LookAndFeel_V4 m_lookAndFeel;
+            JucyLookAndFeel m_lookAndFeel;
 
             JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BatchExportDialog)
         };

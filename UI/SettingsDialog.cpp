@@ -363,18 +363,323 @@ namespace jucyaudio
         // SettingsComponent Implementation
         // ===========================================================================
 
-        SettingsDialog::SettingsComponent::SettingsComponent()
+        // ===========================================================================
+        // FontSettingsTab Implementation
+        // ===========================================================================
+
+        FontSettingsTab::FontSettingsTab()
+        {
+            dialogStyle::applyHeaderFont(m_headerLabel, 18.0f);
+            m_headerLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(m_headerLabel);
+
+            for (auto *label : {&m_globalScaleLabel, &m_uiFontLabel, &m_headerFontLabel, &m_monoFontLabel})
+            {
+                label->setJustificationType(juce::Justification::centredRight);
+                addAndMakeVisible(label);
+            }
+
+            constexpr int kGlobalScaleSteps[] = {75, 85, 90, 95, 100, 110, 125, 150, 175, 200};
+            for (const int pct : kGlobalScaleSteps)
+            {
+                m_globalScaleCombo.addItem(juce::String{pct} + "%", pct);
+            }
+            m_globalScaleCombo.setTooltip("Overall UI scale factor for HiDPI / 8K displays");
+            addAndMakeVisible(m_globalScaleCombo);
+
+            m_globalScaleHint.setFont(juce::Font{juce::FontOptions{}.withHeight(11.5f)});
+            m_globalScaleHint.setColour(juce::Label::textColourId, dialogStyle::mutedForegroundColour(*this));
+            m_globalScaleHint.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(m_globalScaleHint);
+
+            auto fontNames = juce::Font::findAllTypefaceNames();
+            fontNames.sortNatural();
+
+            const auto populate = [&fontNames](juce::ComboBox &box, const juce::String &defaultLabel)
+            {
+                box.addItem(defaultLabel, 1);
+                int id = 2;
+                for (const auto &name : fontNames)
+                {
+                    if (name.isNotEmpty())
+                    {
+                        box.addItem(name, id++);
+                    }
+                }
+            };
+
+            populate(m_uiFontCombo, "(System Default)");
+            populate(m_headerFontCombo, "(Same as Regular Font)");
+            populate(m_monoFontCombo, "(System Default)");
+
+            constexpr int kFineScaleSteps[] = {80, 85, 90, 95, 100, 105, 110, 115, 120, 125, 130};
+            for (auto *scaleBox : {&m_uiFontScaleCombo, &m_headerFontScaleCombo, &m_monoFontScaleCombo})
+            {
+                for (const int pct : kFineScaleSteps)
+                {
+                    scaleBox->addItem(juce::String{pct} + "%", pct);
+                }
+                scaleBox->setTooltip("Fine-tune font size (80% - 130%)");
+            }
+
+            for (auto *box : {&m_uiFontCombo, &m_headerFontCombo, &m_monoFontCombo, &m_uiFontScaleCombo, &m_headerFontScaleCombo, &m_monoFontScaleCombo})
+            {
+                box->onChange = [this]()
+                {
+                    repaint(m_previewCardBounds);
+                };
+                addAndMakeVisible(box);
+            }
+
+            m_resetButton.onClick = [this]()
+            {
+                m_globalScaleCombo.setSelectedId(100, juce::dontSendNotification);
+                m_uiFontCombo.setSelectedId(1, juce::dontSendNotification);
+                m_headerFontCombo.setSelectedId(1, juce::dontSendNotification);
+                m_monoFontCombo.setSelectedId(1, juce::dontSendNotification);
+                m_uiFontScaleCombo.setSelectedId(100, juce::dontSendNotification);
+                m_headerFontScaleCombo.setSelectedId(100, juce::dontSendNotification);
+                m_monoFontScaleCombo.setSelectedId(100, juce::dontSendNotification);
+                repaint(m_previewCardBounds);
+            };
+            addAndMakeVisible(m_resetButton);
+
+            m_noteLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(12.0f)});
+            m_noteLabel.setColour(juce::Label::textColourId, dialogStyle::mutedForegroundColour(*this));
+            m_noteLabel.setJustificationType(juce::Justification::centredLeft);
+            addAndMakeVisible(m_noteLabel);
+
+            loadSettings();
+        }
+
+        juce::String FontSettingsTab::selectedFontName(const juce::ComboBox &box) const
+        {
+            if (box.getSelectedId() <= 1)
+            {
+                return {};
+            }
+            return box.getText();
+        }
+
+        void FontSettingsTab::selectFontInBox(juce::ComboBox &box, const std::string &fontName)
+        {
+            if (fontName.empty())
+            {
+                box.setSelectedId(1, juce::dontSendNotification);
+                return;
+            }
+            const auto target = juce::String::fromUTF8(fontName.c_str());
+            for (int i = 1; i < box.getNumItems(); ++i)
+            {
+                if (box.getItemText(i) == target)
+                {
+                    box.setSelectedItemIndex(i, juce::dontSendNotification);
+                    return;
+                }
+            }
+            box.setSelectedId(1, juce::dontSendNotification);
+        }
+
+        int FontSettingsTab::selectedScalePercent(const juce::ComboBox &box, int minPct, int maxPct) const
+        {
+            const int id = box.getSelectedId();
+            return (id >= minPct && id <= maxPct) ? id : 100;
+        }
+
+        void FontSettingsTab::selectScaleInBox(juce::ComboBox &box, int percent, int minPct, int maxPct)
+        {
+            const int clamped = std::clamp(percent, minPct, maxPct);
+            if (box.indexOfItemId(clamped) >= 0)
+            {
+                box.setSelectedId(clamped, juce::dontSendNotification);
+                return;
+            }
+            // Pick closest preset step if user hand-edited the TOML
+            int bestId = 100;
+            int bestDiff = 1000;
+            for (int i = 0; i < box.getNumItems(); ++i)
+            {
+                const int itemId = box.getItemId(i);
+                const int diff = std::abs(itemId - clamped);
+                if (diff < bestDiff)
+                {
+                    bestDiff = diff;
+                    bestId = itemId;
+                }
+            }
+            box.setSelectedId(bestId, juce::dontSendNotification);
+        }
+
+        void FontSettingsTab::paint(juce::Graphics &g)
+        {
+            dialogStyle::drawCard(g, *this, m_pickerCardBounds, "DISPLAY SCALE & TYPEFACES");
+
+            if (!m_previewCardBounds.isEmpty())
+            {
+                dialogStyle::drawCard(g, *this, m_previewCardBounds);
+
+                auto inner = m_previewCardBounds.reduced(14, 10);
+
+                const auto uiName = selectedFontName(m_uiFontCombo);
+                const auto headerName = selectedFontName(m_headerFontCombo).isNotEmpty() ? selectedFontName(m_headerFontCombo) : uiName;
+                const auto monoName = selectedFontName(m_monoFontCombo).isNotEmpty() ? selectedFontName(m_monoFontCombo) : juce::Font::getDefaultMonospacedFontName();
+
+                const float uiScale = dialogStyle::fontScaleFactor(selectedScalePercent(m_uiFontScaleCombo, 80, 130));
+                const float headerScale = dialogStyle::fontScaleFactor(selectedScalePercent(m_headerFontScaleCombo, 80, 130));
+                const float monoScale = dialogStyle::fontScaleFactor(selectedScalePercent(m_monoFontScaleCombo, 80, 130));
+
+                const float subHeadingH = 11.5f * headerScale;
+                const float headerH = 20.0f * headerScale;
+                const float uiH = 13.5f * uiScale;
+                const float monoH = 12.5f * monoScale;
+
+                auto subHeadingOpts = juce::FontOptions{}.withHeight(subHeadingH);
+                auto headerOpts = juce::FontOptions{}.withHeight(headerH);
+                if (headerName.isNotEmpty())
+                {
+                    subHeadingOpts = subHeadingOpts.withName(headerName);
+                    headerOpts = headerOpts.withName(headerName);
+                }
+
+                auto uiOpts = juce::FontOptions{}.withHeight(uiH);
+                if (uiName.isNotEmpty())
+                {
+                    uiOpts = uiOpts.withName(uiName);
+                }
+
+                const auto monoF = juce::Font{juce::FontOptions{monoName, monoH, juce::Font::plain}};
+
+                // Card subsection heading preview (header font + scale, regular weight)
+                g.setColour(dialogStyle::mutedForegroundColour(*this));
+                g.setFont(juce::Font{subHeadingOpts});
+                g.drawText("LIVE PREVIEW",
+                    inner.removeFromTop(std::max(16, static_cast<int>(std::ceil(subHeadingH * 1.35f)))),
+                    juce::Justification::centredLeft,
+                    false);
+
+                inner.removeFromTop(4);
+                g.setColour(dialogStyle::foregroundColour(*this));
+                g.setFont(juce::Font{headerOpts}.boldened());
+                g.drawText(juce::String::fromUTF8("Scheduled Exports \xe2\x80\x94 JucyAudio"),
+                    inner.removeFromTop(std::max(24, static_cast<int>(std::ceil(headerH * 1.25f)))),
+                    juce::Justification::centredLeft,
+                    true);
+
+                inner.removeFromTop(4);
+                g.setFont(juce::Font{uiOpts});
+                g.drawText(juce::String::fromUTF8("The quick brown fox jumps over the lazy dog \xc2\xb7 0123456789"),
+                    inner.removeFromTop(std::max(20, static_cast<int>(std::ceil(uiH * 1.35f)))),
+                    juce::Justification::centredLeft,
+                    true);
+
+                inner.removeFromTop(4);
+                g.setColour(dialogStyle::mutedForegroundColour(*this));
+                g.setFont(monoF);
+                g.drawText("01:24:15  INFRAVISION - That Beat In My Heart.mp3",
+                    inner.removeFromTop(std::max(20, static_cast<int>(std::ceil(monoH * 1.35f)))),
+                    juce::Justification::centredLeft,
+                    true);
+            }
+        }
+
+        void FontSettingsTab::resized()
+        {
+            auto bounds = getLocalBounds().reduced(20);
+            m_headerLabel.setBounds(bounds.removeFromTop(28));
+            bounds.removeFromTop(10);
+
+            m_pickerCardBounds = bounds.removeFromTop(182);
+            {
+                auto inner = m_pickerCardBounds.reduced(14, 10);
+                inner.removeFromTop(20);
+                constexpr int labelW = 120;
+                constexpr int scaleW = 86;
+                constexpr int rowH = 28;
+                constexpr int gap = 8;
+
+                {
+                    auto row = inner.removeFromTop(rowH);
+                    m_globalScaleLabel.setBounds(row.removeFromLeft(labelW));
+                    row.removeFromLeft(10);
+                    m_globalScaleCombo.setBounds(row.removeFromLeft(scaleW));
+                    row.removeFromLeft(10);
+                    m_globalScaleHint.setBounds(row);
+                }
+                inner.removeFromTop(gap + 4);
+
+                auto placeRow = [&](juce::Label &lbl, juce::ComboBox &fontBox, juce::ComboBox &scaleBox)
+                {
+                    auto row = inner.removeFromTop(rowH);
+                    lbl.setBounds(row.removeFromLeft(labelW));
+                    row.removeFromLeft(10);
+                    scaleBox.setBounds(row.removeFromRight(scaleW));
+                    row.removeFromRight(8);
+                    fontBox.setBounds(row);
+                };
+
+                placeRow(m_uiFontLabel, m_uiFontCombo, m_uiFontScaleCombo);
+                inner.removeFromTop(gap);
+                placeRow(m_headerFontLabel, m_headerFontCombo, m_headerFontScaleCombo);
+                inner.removeFromTop(gap);
+                placeRow(m_monoFontLabel, m_monoFontCombo, m_monoFontScaleCombo);
+            }
+
+            bounds.removeFromTop(12);
+            m_previewCardBounds = bounds.removeFromTop(134);
+
+            bounds.removeFromTop(12);
+            auto bottomRow = bounds.removeFromTop(28);
+            m_resetButton.setBounds(bottomRow.removeFromRight(130));
+            bottomRow.removeFromRight(10);
+            m_noteLabel.setBounds(bottomRow);
+        }
+
+        void FontSettingsTab::loadSettings()
+        {
+            selectScaleInBox(m_globalScaleCombo, config::theSettings.uiSettings.globalUiScalePercent.get(), 75, 200);
+            selectFontInBox(m_uiFontCombo, config::theSettings.uiSettings.uiFontName.get());
+            selectFontInBox(m_headerFontCombo, config::theSettings.uiSettings.headerFontName.get());
+            selectFontInBox(m_monoFontCombo, config::theSettings.uiSettings.monoFontName.get());
+            selectScaleInBox(m_uiFontScaleCombo, config::theSettings.uiSettings.uiFontScalePercent.get(), 80, 130);
+            selectScaleInBox(m_headerFontScaleCombo, config::theSettings.uiSettings.headerFontScalePercent.get(), 80, 130);
+            selectScaleInBox(m_monoFontScaleCombo, config::theSettings.uiSettings.monoFontScalePercent.get(), 80, 130);
+            repaint(m_previewCardBounds);
+        }
+
+        void FontSettingsTab::saveSettings()
+        {
+            config::theSettings.uiSettings.globalUiScalePercent.set(selectedScalePercent(m_globalScaleCombo, 75, 200));
+            config::theSettings.uiSettings.uiFontName.set(selectedFontName(m_uiFontCombo).toStdString());
+            config::theSettings.uiSettings.headerFontName.set(selectedFontName(m_headerFontCombo).toStdString());
+            config::theSettings.uiSettings.monoFontName.set(selectedFontName(m_monoFontCombo).toStdString());
+            config::theSettings.uiSettings.uiFontScalePercent.set(selectedScalePercent(m_uiFontScaleCombo, 80, 130));
+            config::theSettings.uiSettings.headerFontScalePercent.set(selectedScalePercent(m_headerFontScaleCombo, 80, 130));
+            config::theSettings.uiSettings.monoFontScalePercent.set(selectedScalePercent(m_monoFontScaleCombo, 80, 130));
+
+            config::TomlBackend backend{g_strConfigFilename};
+            config::theSettings.save(backend);
+        }
+
+        // ===========================================================================
+        // SettingsDialog::SettingsComponent Implementation
+        // ===========================================================================
+
+        SettingsDialog::SettingsComponent::SettingsComponent(std::function<void()> onSettingsSaved)
+            : m_onSettingsSaved{std::move(onSettingsSaved)}
         {
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             // Create tabs
             m_generalTab = std::make_unique<GeneralSettingsTab>();
+            m_fontTab = std::make_unique<FontSettingsTab>();
             m_exportTab = std::make_unique<ExportSettingsTab>();
             m_pluginTab = std::make_unique<PluginSettingsTab>();
 
             const auto tabBg = dialogStyle::backgroundColour(*this);
+            m_tabbedComponent.setTabBarDepth(static_cast<int>(std::round(32.0f * dialogStyle::uiFontScale())));
             // Add tabs to tabbed component
             m_tabbedComponent.addTab("General", tabBg, m_generalTab.get(), false);
+            m_tabbedComponent.addTab("Fonts", tabBg, m_fontTab.get(), false);
             m_tabbedComponent.addTab("Export Settings", tabBg, m_exportTab.get(), false);
             m_tabbedComponent.addTab("Plugins", tabBg, m_pluginTab.get(), false);
 
@@ -400,7 +705,7 @@ namespace jucyaudio
             };
             addAndMakeVisible(m_cancelButton);
 
-            setSize(760, 520);
+            setSize(760, 560);
         }
 
         SettingsDialog::SettingsComponent::~SettingsComponent()
@@ -437,8 +742,13 @@ namespace jucyaudio
         void SettingsDialog::SettingsComponent::saveAllSettings()
         {
             m_generalTab->saveSettings();
+            m_fontTab->saveSettings();
             m_exportTab->saveSettings();
             m_pluginTab->saveSettings();
+            if (m_onSettingsSaved)
+            {
+                m_onSettingsSaved();
+            }
         }
 
         // ===========================================================================
@@ -454,16 +764,16 @@ namespace jucyaudio
             setResizable(true, true);
         }
 
-        void SettingsDialog::initializeContent()
+        void SettingsDialog::initializeContent(std::function<void()> onSettingsSaved)
         {
             // This should be called AFTER the L&F has been set by showSingletonDialog
             if (getContentComponent() == nullptr)
             {
-                setContentOwned(new SettingsComponent{}, true);
+                setContentOwned(new SettingsComponent{std::move(onSettingsSaved)}, true);
             }
         }
 
-        void SettingsDialog::showSettingsDialog(juce::Component *centreAroundComponent)
+        void SettingsDialog::showSettingsDialog(juce::Component *centreAroundComponent, std::function<void()> onSettingsSaved)
         {
             // Use the singleton management from the base class
             if (auto *existing = getCurrentInstance())
@@ -483,7 +793,7 @@ namespace jucyaudio
             }
 
             // Now create content with proper L&F. This will also set the dialog's size.
-            dialog->initializeContent();
+            dialog->initializeContent(std::move(onSettingsSaved));
 
             // Configure and show
             dialog->setAlwaysOnTop(true);

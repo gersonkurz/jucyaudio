@@ -18,7 +18,7 @@ namespace jucyaudio
                 m_pages.emplace_back("No details available.");
             }
 
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_titleLabel);
 
@@ -32,7 +32,7 @@ namespace jucyaudio
             m_text.setScrollbarsShown(true);
             m_text.setCaretVisible(false);
             m_text.setPopupMenuEnabled(true);  // right-click -> Copy
-            m_text.setFont(juce::Font{juce::FontOptions{juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain}});
+            m_text.setFont(dialogStyle::monoFont(13.0f));
             m_text.setColour(juce::TextEditor::textColourId, fg);
             m_text.setColour(juce::TextEditor::backgroundColourId, altBg.interpolatedWith(bg, 0.35f));
             m_text.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);

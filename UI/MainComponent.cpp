@@ -495,7 +495,11 @@ namespace jucyaudio
                         "Open application settings",
                         [&]()
                         {
-                            SettingsDialog::showSettingsDialog(this);
+                            SettingsDialog::showSettingsDialog(this,
+                                [this]()
+                                {
+                                    applyThemeLive(theThemeManager.getCurrentThemeIndex());
+                                });
                         },
                         ',',
                         juce::ModifierKeys::commandModifier),
@@ -833,6 +837,20 @@ namespace jucyaudio
 
             // This is important for clean shutdown. It tells all child components
             // to stop using our m_lookAndFeel object before it gets destroyed.
+            if (auto *docWin = findParentComponentOfClass<juce::DocumentWindow>())
+            {
+                if (auto *menuBar = docWin->getMenuBarComponent())
+                {
+                    if (&menuBar->getLookAndFeel() == &m_lookAndFeel)
+                    {
+                        menuBar->setLookAndFeel(nullptr);
+                    }
+                }
+                if (&docWin->getLookAndFeel() == &m_lookAndFeel)
+                {
+                    docWin->setLookAndFeel(nullptr);
+                }
+            }
             setLookAndFeel(nullptr);
             juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
             CheckboxLookAndFeel::releaseMemory();
@@ -2034,7 +2052,11 @@ namespace jucyaudio
                 onShowTrackEditor();
                 break;
             case DataAction::Settings:
-                SettingsDialog::showSettingsDialog(this);
+                SettingsDialog::showSettingsDialog(this,
+                    [this]()
+                    {
+                        applyThemeLive(theThemeManager.getCurrentThemeIndex());
+                    });
                 break;
             case DataAction::ScanFolders:
                 onShowScanDialog();
@@ -4330,13 +4352,37 @@ namespace jucyaudio
             // Apply a theme to the whole UI WITHOUT persisting it — used for live preview as well
             // as the persisting path below. Returns the applied theme's name.
             const auto selectedThemeName = theThemeManager.applyTheme(m_lookAndFeel, themeIndex, this, true);
+            const float globalScale = dialogStyle::globalUiScale();
+            if (std::abs(juce::Desktop::getInstance().getGlobalScaleFactor() - globalScale) > 0.001f)
+            {
+                juce::Desktop::getInstance().setGlobalScaleFactor(globalScale);
+            }
+            if (auto *docWin = findParentComponentOfClass<juce::DocumentWindow>())
+            {
+                docWin->setLookAndFeel(&m_lookAndFeel);
+                docWin->setMenuBar(this, static_cast<int>(std::round(24.0f * dialogStyle::uiFontScale())));
+                if (auto *menuBar = docWin->getMenuBarComponent())
+                {
+                    menuBar->setLookAndFeel(&m_lookAndFeel);
+                    menuBar->sendLookAndFeelChange();
+                    menuBar->repaint();
+                }
+                docWin->sendLookAndFeelChange();
+            }
             m_navigationPanel.sendLookAndFeelChange();
+            if (auto *rootItem = m_navigationPanel.getTreeView().getRootItem())
+            {
+                rootItem->treeHasChanged();
+            }
+            m_navigationPanel.getTreeView().repaint();
             m_dataViewComponent.sendLookAndFeelChange();
             m_mixEditorComponent.sendLookAndFeelChange();
             m_enhancedPlayer.sendLookAndFeelChange();
             m_statusPanel.sendLookAndFeelChange();
             m_dynamicToolbar.sendLookAndFeelChange();
             CheckboxLookAndFeel::getInstance()->setDefaultLookAndFeel(&m_lookAndFeel);
+            resized();
+            repaint();
             return selectedThemeName;
         }
 

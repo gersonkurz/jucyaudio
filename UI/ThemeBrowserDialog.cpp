@@ -1,5 +1,6 @@
 #include <UI/ThemeBrowserDialog.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <format>
 #include <spdlog/spdlog.h>
 
@@ -104,7 +105,7 @@ namespace jucyaudio
 
             // Theme name on the left.
             g.setColour(fg);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(13.5f)}.withStyle(rowIsSelected ? juce::Font::bold : juce::Font::plain));
+            g.setFont(dialogStyle::uiFont(13.5f, rowIsSelected ? juce::Font::bold : juce::Font::plain));
             g.drawText(juce::String::fromUTF8(theme.name.c_str()), pad + 2, 0, stripX - pad - 8, height, juce::Justification::centredLeft, true);
         }
 
@@ -172,7 +173,7 @@ namespace jucyaudio
                     close(true);
                 });
 
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_titleLabel);
 
@@ -315,14 +316,14 @@ namespace jucyaudio
                 inner.removeFromRight(12);
 
                 g.setColour(muted);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                 g.drawText(theme.isDark ? "PREVIEWING (DARK)" : "PREVIEWING (LIGHT)",
                     inner.removeFromTop(15),
                     juce::Justification::centredLeft,
                     false);
 
                 g.setColour(accent);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
+                g.setFont(dialogStyle::uiFont(17.0f, juce::Font::bold));
                 g.drawText(juce::String::fromUTF8(theme.name.c_str()), inner, juce::Justification::centredLeft, true);
             }
 

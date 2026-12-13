@@ -5,6 +5,7 @@
 #include <Database/Includes/IAlbumManager.h>
 #include <Database/Sqlite/SqliteFolderDatabase.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <UI/LibraryRootsComponent.h>
 #include <UI/TaskDialog.h>
 #include <UI/ThemeManager.h>
@@ -27,7 +28,8 @@ namespace jucyaudio
                 Status = 1,
                 Path = 2,
                 FileCount = 3,
-                LastScanned = 4
+                Change = 4,
+                LastScanned = 5
             };
         } // namespace RootFolderTableColumns
 
@@ -54,7 +56,7 @@ namespace jucyaudio
             const auto muted = resolveThemeColour(disabledForegroundColourId, juce::Label::textColourId);
 
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
 
             addAndMakeVisible(m_subtitleLabel);
@@ -111,10 +113,11 @@ namespace jucyaudio
             m_rootFoldersTable.setRowHeight(28);
             m_rootFoldersTable.setOutlineThickness(0);
             m_rootFoldersTable.getHeader().setSortColumnId(RootFolderTableColumns::Path, true);
-            m_rootFoldersTable.getHeader().addColumn("Status", RootFolderTableColumns::Status, 90, 70, 120);
-            m_rootFoldersTable.getHeader().addColumn("Folder Path", RootFolderTableColumns::Path, 430, 120, 2000);
-            m_rootFoldersTable.getHeader().addColumn("Files", RootFolderTableColumns::FileCount, 96, 60, 150);
-            m_rootFoldersTable.getHeader().addColumn("Last Scanned", RootFolderTableColumns::LastScanned, 150, 110, 220);
+            m_rootFoldersTable.getHeader().addColumn("Status", RootFolderTableColumns::Status, 86, 70, 110);
+            m_rootFoldersTable.getHeader().addColumn("Folder Path", RootFolderTableColumns::Path, 340, 120, 2000);
+            m_rootFoldersTable.getHeader().addColumn("Files", RootFolderTableColumns::FileCount, 88, 60, 140);
+            m_rootFoldersTable.getHeader().addColumn("Change Since Last Scan", RootFolderTableColumns::Change, 140, 90, 180);
+            m_rootFoldersTable.getHeader().addColumn("Last Scanned", RootFolderTableColumns::LastScanned, 134, 110, 200);
             m_rootFoldersTable.setMultipleSelectionEnabled(true);
 
             addAndMakeVisible(m_scanButton);
@@ -192,17 +195,17 @@ namespace jucyaudio
                     }
 
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                     g.drawText(label, cell.removeFromTop(15), juce::Justification::centredLeft, false);
 
                     g.setColour(emphasize ? accent : fg);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
+                    g.setFont(dialogStyle::uiFont(17.0f, juce::Font::bold));
                     g.drawText(value, cell.removeFromTop(22), juce::Justification::centredLeft, true);
 
                     if (sub.isNotEmpty())
                     {
                         g.setColour(muted);
-                        g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
+                        g.setFont(dialogStyle::uiFont(11.0f));
                         g.drawText(sub, cell, juce::Justification::centredLeft, true);
                     }
                 };
@@ -243,7 +246,7 @@ namespace jucyaudio
                 g.drawRoundedRectangle(f.reduced(0.5f), 6.0f, 1.0f);
 
                 g.setColour(muted);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                g.setFont(dialogStyle::uiFont(11.0f, juce::Font::bold));
                 g.drawText("SCAN OPTIONS",
                     m_optionsCardBounds.getX() + 14,
                     m_optionsCardBounds.getY() + 8,
@@ -513,7 +516,7 @@ namespace jucyaudio
                 ? resolveThemeColour(folderOnlineTextColourId, juce::ListBox::textColourId)
                 : resolveThemeColour(folderOfflineTextColourId, juce::ListBox::textColourId);
             g.setColour(textColour);
-            g.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)});
+            g.setFont(dialogStyle::uiFont(13.0f));
 
             if (columnId == RootFolderTableColumns::Status)
             {
@@ -535,6 +538,30 @@ namespace jucyaudio
             {
                 const auto fileCountStr = std::format("{:L}", rootInfo.folderInfo.trackCount);
                 g.drawText(fileCountStr, 6, 0, width - 12, height, juce::Justification::centredRight, true);
+            }
+            else if (columnId == RootFolderTableColumns::Change)
+            {
+                if (const auto it = m_scanDeltas.find(rootInfo.id); it != m_scanDeltas.end())
+                {
+                    const auto delta = it->second;
+                    juce::String deltaStr;
+                    if (delta > 0)
+                    {
+                        deltaStr = juce::String{std::format("+{:L}", delta)};
+                        g.setColour(juce::Colour::fromRGB(76, 187, 102));
+                    }
+                    else if (delta < 0)
+                    {
+                        deltaStr = juce::String{std::format("{:L}", delta)};
+                        g.setColour(juce::Colour::fromRGB(224, 108, 117));
+                    }
+                    else
+                    {
+                        deltaStr = "0";
+                        g.setColour(resolveThemeColour(disabledForegroundColourId, juce::ListBox::textColourId));
+                    }
+                    g.drawText(deltaStr, 6, 0, width - 12, height, juce::Justification::centredRight, true);
+                }
             }
             else if (columnId == RootFolderTableColumns::LastScanned)
             {
@@ -588,6 +615,27 @@ namespace jucyaudio
                         return b.folderInfo.trackCount < a.folderInfo.trackCount;
                     });
             }
+            else if (newSortColumnId == RootFolderTableColumns::Change)
+            {
+                std::sort(m_displayedRoots.begin(),
+                    m_displayedRoots.end(),
+                    [this, isForwards](const auto &a, const auto &b)
+                    {
+                        const auto itA = m_scanDeltas.find(a.id);
+                        const auto itB = m_scanDeltas.find(b.id);
+                        const bool hasA = itA != m_scanDeltas.end();
+                        const bool hasB = itB != m_scanDeltas.end();
+                        if (hasA != hasB)
+                        {
+                            return hasA; // Scanned rows with deltas sort first
+                        }
+                        if (!hasA)
+                        {
+                            return a.path < b.path;
+                        }
+                        return isForwards ? (itA->second < itB->second) : (itB->second < itA->second);
+                    });
+            }
             else if (newSortColumnId == RootFolderTableColumns::LastScanned)
             {
                 std::sort(m_displayedRoots.begin(),
@@ -631,6 +679,7 @@ namespace jucyaudio
 
             std::vector<FolderId> idsToScan;
             std::vector<LibraryRootId> rootIdsToScan;
+            std::unordered_map<LibraryRootId, int64_t> preScanCounts;
             auto &folderDb = m_db.getFolderDatabase();
 
             // FIXED: Correctly iterate over juce::SparseSet
@@ -641,12 +690,13 @@ namespace jucyaudio
                 {
                     // Find the FolderId associated with this root path.
                     // The path is guaranteed to exist in the roots table, so findOrCreate will find it.
-                    const auto &rootInfo = m_displayedRoots[row];
+                    const auto &rootInfo = m_displayedRoots[static_cast<size_t>(row)];
                     FolderId id = folderDb.findOrCreateFolderByPath(libraryRootFolderPath(rootInfo.path));
                     if (id != -1)
                     {
                         idsToScan.push_back(id);
                         rootIdsToScan.push_back(rootInfo.id);
+                        preScanCounts[rootInfo.id] = rootInfo.folderInfo.trackCount;
                     }
                 }
             }
@@ -654,15 +704,28 @@ namespace jucyaudio
             if (idsToScan.empty())
                 return;
 
+            auto scannedRootIds = std::make_shared<std::unordered_set<LibraryRootId>>();
+
             juce::Component::SafePointer<LibraryRootsComponent> safeThis = this;
-            auto onScanCompleteCallback = [safeThis]()
+            auto onScanCompleteCallback = [safeThis, preScanCounts = std::move(preScanCounts), scannedRootIds]()
             {
                 juce::MessageManager::callAsync(
-                    [safeThis]()
+                    [safeThis, preScanCounts, scannedRootIds]()
                     {
                         if (!safeThis)
                             return;
                         safeThis->loadRoots();
+                        for (const auto &root : safeThis->m_displayedRoots)
+                        {
+                            if (scannedRootIds->contains(root.id))
+                            {
+                                if (const auto it = preScanCounts.find(root.id); it != preScanCounts.end())
+                                {
+                                    safeThis->m_scanDeltas[root.id] = root.folderInfo.trackCount - it->second;
+                                }
+                            }
+                        }
+                        safeThis->m_rootFoldersTable.repaint();
                         if (safeThis->onScanCompleted)
                         {
                             safeThis->onScanCompleted();
@@ -678,7 +741,7 @@ namespace jucyaudio
 
             const bool force = m_forceRescanCheckbox.getToggleState();
             const bool shouldRemove = m_removeMissingFilesToggle.getToggleState();
-            auto *task = new ScanRootsTask{std::move(idsToScan), std::move(rootIdsToScan), force, shouldRemove, onScanCompleteCallback};
+            auto *task = new ScanRootsTask{std::move(idsToScan), std::move(rootIdsToScan), force, shouldRemove, onScanCompleteCallback, scannedRootIds};
 
             TaskDialog::launch("Scanning Library", task, TaskDialog::AutoCloseMode::NoAutoClose, 500, this);
 

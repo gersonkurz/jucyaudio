@@ -232,6 +232,9 @@ namespace jucyaudio
             m_tableListBox.setMouseClickGrabsKeyboardFocus(true);
 
             // Table will forward Ctrl+wheel events to us
+            m_fontScale = juce::jlimit(MIN_FONT_SCALE,
+                MAX_FONT_SCALE,
+                static_cast<float>(config::theSettings.uiSettings.dataViewFontScalePercent.get()) / 100.0f);
 
             updateFontSize();
             // startTimer(2000);
@@ -274,6 +277,7 @@ namespace jucyaudio
                 }
 
                 spdlog::info("DataView: Font scale changed to {:.1f}x", m_fontScale);
+                config::theSettings.uiSettings.dataViewFontScalePercent.set(static_cast<int>(std::round(m_fontScale * 100.0f)));
 
                 updateFontSize();
                 m_tableListBox.updateContent();

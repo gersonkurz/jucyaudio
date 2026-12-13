@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 
 // Standard library includes first
 #include <string>
@@ -123,7 +124,7 @@ namespace jucyaudio
                 theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
                 // Title Label
-                m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+                dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
                 m_titleLabel.setJustificationType(juce::Justification::centredLeft);
                 
                 // Name Editor
@@ -215,7 +216,7 @@ namespace jucyaudio
             OnDialogFinished m_onFinishedCallback;
 
             // UI Components
-            juce::LookAndFeel_V4 m_lookAndFeel;
+            JucyLookAndFeel m_lookAndFeel;
             juce::Rectangle<int> m_summaryBounds;
             juce::Rectangle<int> m_nameCardBounds;
             juce::Label m_titleLabel;

@@ -1,6 +1,7 @@
 #include <BinaryData.h>
 #include <UI/AboutDialog.h>
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
 #include <UI/ThemeManager.h>
 #include <spdlog/spdlog.h>
 
@@ -53,7 +54,7 @@ namespace jucyaudio
             const auto altBg = resolveThemeColour(alternateBackgroundColourId, juce::TextEditor::backgroundColourId);
 
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
+            dialogStyle::applyHeaderFont(m_titleLabel, 24.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             m_titleLabel.setColour(juce::Label::textColourId, fg);
 
@@ -83,7 +84,7 @@ namespace jucyaudio
             m_licenseEditor.setScrollbarsShown(true);
             m_licenseEditor.setCaretVisible(false);
             m_licenseEditor.setPopupMenuEnabled(true);
-            m_licenseEditor.setFont(juce::Font{juce::FontOptions{juce::Font::getDefaultMonospacedFontName(), 12.0f, juce::Font::plain}});
+            m_licenseEditor.setFont(dialogStyle::monoFont(12.0f));
             m_licenseEditor.setColour(juce::TextEditor::textColourId, fg);
             m_licenseEditor.setColour(juce::TextEditor::backgroundColourId, altBg.interpolatedWith(bg, 0.35f));
             m_licenseEditor.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);

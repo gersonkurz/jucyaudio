@@ -1,4 +1,5 @@
 #pragma once
+#include <UI/JucyLookAndFeel.h>
 
 #include <UI/ThemeManager.h>
 #include <functional>
@@ -81,7 +82,7 @@ namespace jucyaudio
             CommitFn m_onCommit;
             RestoreFn m_onRestore;
 
-            juce::LookAndFeel_V4 m_lookAndFeel;
+            JucyLookAndFeel m_lookAndFeel;
 
             // Cached layout bounds for card/frame painting
             juce::Rectangle<int> m_previewCardBounds;

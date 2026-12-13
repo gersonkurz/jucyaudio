@@ -163,6 +163,14 @@ namespace jucyaudio
                 {
                 }
                 TypedValue<std::string> theme{this, "Theme", "gruvbox-dark"};
+                TypedValue<std::string> uiFontName{this, "UiFontName", ""};         // Empty = system default sans-serif
+                TypedValue<std::string> headerFontName{this, "HeaderFontName", ""}; // Empty = same as UI font
+                TypedValue<std::string> monoFontName{this, "MonoFontName", ""};     // Empty = system default monospace
+                TypedValue<int> globalUiScalePercent{this, "GlobalUiScalePercent", 100};     // 75..200 (%) overall DPI/UI scale
+                TypedValue<int> uiFontScalePercent{this, "UiFontScalePercent", 100};         // 80..130 (%) fine-tune
+                TypedValue<int> headerFontScalePercent{this, "HeaderFontScalePercent", 100}; // 80..130 (%) fine-tune
+                TypedValue<int> monoFontScalePercent{this, "MonoFontScalePercent", 100};     // 80..130 (%) fine-tune
+                TypedValue<int> dataViewFontScalePercent{this, "DataViewFontScalePercent", 100}; // Ctrl+wheel library list scale (%)
                 TypedValue<bool> showOfflineTracks{this, "ShowOfflineTracks", false};  // Default to hiding offline tracks
                 TypedValue<int> maxTrackDetailsPages{this, "MaxTrackDetailsPages", 50}; // Cap on tracks shown (paged) in the Details dialog
                 TypedValue<int> visualizerPlacement{this, "VisualizerPlacement", 0};  // 0=Bottom, 1=Left, 2=Right

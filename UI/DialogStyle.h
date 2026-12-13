@@ -1,6 +1,7 @@
 #pragma once
 
 #include <UI/CustomColourIds.h>
+#include <UI/Settings.h>
 #include <algorithm>
 #include <cmath>
 #include <juce_graphics/juce_graphics.h>
@@ -12,6 +13,79 @@ namespace jucyaudio
     {
         namespace dialogStyle
         {
+            inline float globalUiScale()
+            {
+                return static_cast<float>(std::clamp(config::theSettings.uiSettings.globalUiScalePercent.get(), 75, 200)) / 100.0f;
+            }
+
+            inline float fontScaleFactor(int percent)
+            {
+                return static_cast<float>(std::clamp(percent, 80, 130)) / 100.0f;
+            }
+
+            inline float uiFontScale()
+            {
+                return fontScaleFactor(config::theSettings.uiSettings.uiFontScalePercent.get());
+            }
+
+            inline float headerFontScale()
+            {
+                return fontScaleFactor(config::theSettings.uiSettings.headerFontScalePercent.get());
+            }
+
+            inline float monoFontScale()
+            {
+                return fontScaleFactor(config::theSettings.uiSettings.monoFontScalePercent.get());
+            }
+
+            inline juce::Font uiFont(float height, int styleFlags = juce::Font::plain)
+            {
+                auto opts = juce::FontOptions{}.withHeight(height * uiFontScale());
+                const auto name = config::theSettings.uiSettings.uiFontName.get();
+                if (!name.empty())
+                {
+                    opts = opts.withName(juce::String::fromUTF8(name.c_str()));
+                }
+                auto font = juce::Font{opts};
+                if ((styleFlags & juce::Font::bold) != 0)
+                {
+                    font = font.boldened();
+                }
+                if ((styleFlags & juce::Font::italic) != 0)
+                {
+                    font = font.italicised();
+                }
+                return font;
+            }
+
+            inline juce::Font headerFont(float height, bool bold = true)
+            {
+                auto opts = juce::FontOptions{}.withHeight(height * headerFontScale());
+                auto name = config::theSettings.uiSettings.headerFontName.get();
+                if (name.empty())
+                {
+                    name = config::theSettings.uiSettings.uiFontName.get();
+                }
+                if (!name.empty())
+                {
+                    opts = opts.withName(juce::String::fromUTF8(name.c_str()));
+                }
+                auto font = juce::Font{opts};
+                return bold ? font.boldened() : font;
+            }
+
+            inline void applyHeaderFont(juce::Label &label, float baseHeight)
+            {
+                label.getProperties().set("jucyFontScaled", true);
+                label.setFont(headerFont(baseHeight));
+            }
+
+            inline juce::Font monoFont(float height, int styleFlags = juce::Font::plain)
+            {
+                const auto name = config::theSettings.uiSettings.monoFontName.get();
+                const auto fontName = name.empty() ? juce::Font::getDefaultMonospacedFontName() : juce::String::fromUTF8(name.c_str());
+                return juce::Font{juce::FontOptions{fontName, height * monoFontScale(), styleFlags}};
+            }
             inline juce::Colour resolveThemeColour(const juce::Component &component, int customColourId, int fallbackColourId)
             {
                 const auto &lf = component.getLookAndFeel();
@@ -73,12 +147,12 @@ namespace jucyaudio
                 if (sectionHeading.isNotEmpty())
                 {
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
+                    g.setFont(headerFont(11.5f, false));
                     g.drawText(sectionHeading,
                         bounds.getX() + 14,
                         bounds.getY() + 10,
                         bounds.getWidth() - 28,
-                        15,
+                        static_cast<int>(std::ceil(15.0f * headerFontScale())),
                         juce::Justification::centredLeft,
                         false);
                 }
@@ -127,17 +201,17 @@ namespace jucyaudio
                 }
 
                 g.setColour(muted);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)}.boldened());
-                g.drawText(label, cell.removeFromTop(15), juce::Justification::centredLeft, false);
+                g.setFont(uiFont(11.0f, juce::Font::bold));
+                g.drawText(label, cell.removeFromTop(std::max(15, static_cast<int>(std::ceil(15.0f * uiFontScale())))), juce::Justification::centredLeft, false);
 
                 g.setColour(emphasize ? accent : fg);
-                g.setFont(juce::Font{juce::FontOptions{}.withHeight(17.0f)}.boldened());
-                g.drawText(value, cell.removeFromTop(22), juce::Justification::centredLeft, true);
+                g.setFont(uiFont(17.0f, juce::Font::bold));
+                g.drawText(value, cell.removeFromTop(std::max(22, static_cast<int>(std::ceil(22.0f * uiFontScale())))), juce::Justification::centredLeft, true);
 
                 if (sub.isNotEmpty())
                 {
                     g.setColour(muted);
-                    g.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
+                    g.setFont(uiFont(11.0f));
                     g.drawText(sub, cell, juce::Justification::centredLeft, true);
                 }
             }
