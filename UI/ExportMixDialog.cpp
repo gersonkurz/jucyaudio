@@ -1,11 +1,15 @@
 #include <Config/toml_backend.h>
+#include <Database/Includes/IMixManager.h>
+#include <Database/TrackLibrary.h>
 #include <UI/ConfirmBox.h>
+#include <UI/DialogStyle.h>
 #include <UI/ExportMixDialog.h>
 #include <UI/Settings.h>
 #include <UI/ThemeManager.h>
-#include <Database/TrackLibrary.h>
-#include <Database/Includes/IMixManager.h>
+#include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
+#include <algorithm>
+#include <cmath>
 #include <format>
 #include <spdlog/spdlog.h>
 
@@ -184,9 +188,8 @@ namespace jucyaudio
             // Set initial visibility based on file extension
             updateTagFieldsVisibility();
 
-            // Set size after all components are created (increased for schedule checkbox, then again
-            // for the mix name row: 25 for the row plus 20 of spacing below it)
-            setSize(600, 625);
+            // Set size after all components are created
+            setSize(660, 670);
 
             // Set initial focus
             juce::Component::SafePointer<ExportMixDialog> safeThis = this;
@@ -207,96 +210,186 @@ namespace jucyaudio
 
         void ExportMixDialog::paint(juce::Graphics &g)
         {
-            g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
+            g.fillAll(dialogStyle::backgroundColour(*this));
+
+            const auto emDash = juce::String::fromUTF8("\xe2\x80\x94");
+            const auto currentFile = m_filenameComponent ? m_filenameComponent->getCurrentFile() : juce::File{};
+            const auto ext = currentFile.getFileExtension().toLowerCase();
+
+            // 4-column summary strip (Tracks | Length | Est. Size | Est. Time)
+            if (!m_summaryBounds.isEmpty())
+            {
+                dialogStyle::drawCard(g, *this, m_summaryBounds);
+
+                const auto tracks = std::max<int64_t>(0, m_mixInfo.numberOfTracks);
+                const juce::String tracksVal = tracks == 1 ? "1 track" : juce::String{std::format("{} tracks", tracks)};
+
+                const auto totalSec = std::max<int64_t>(0, m_mixInfo.totalDuration.count() / 1000);
+                juce::String lengthVal = emDash;
+                if (totalSec > 0)
+                {
+                    const auto h = totalSec / 3600;
+                    const auto m = (totalSec % 3600) / 60;
+                    const auto s = totalSec % 60;
+                    lengthVal = h > 0 ? juce::String{std::format("{}:{:02}:{:02}", h, m, s)} : juce::String{std::format("{}:{:02}", m, s)};
+                }
+
+                juce::String sizeVal = emDash;
+                juce::String timeVal = emDash;
+                juce::String fmtSub = ext.isNotEmpty() ? ext.substring(1).toUpperCase() : "Output";
+
+                const double durSec = static_cast<double>(std::max<int64_t>(0, m_mixInfo.totalDuration.count())) / 1000.0;
+                const auto formatSize = [](uint64_t bytes) -> juce::String
+                {
+                    constexpr double kMiB = 1024.0 * 1024.0;
+                    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+                    if (bytes < 1024 * 1024)
+                    {
+                        return juce::String{std::format("~{} KB", std::max<uint64_t>(1, bytes / 1024))};
+                    }
+                    if (static_cast<double>(bytes) < kGiB)
+                    {
+                        return juce::String{std::format("~{} MB", static_cast<uint64_t>(std::llround(static_cast<double>(bytes) / kMiB)))};
+                    }
+                    return juce::String{std::format("~{:.2f} GB", static_cast<double>(bytes) / kGiB)};
+                };
+                const auto formatEstTime = [](double sec) -> juce::String
+                {
+                    if (sec < 5.0)
+                    {
+                        return "< 5s";
+                    }
+                    if (sec < 60.0)
+                    {
+                        return juce::String{std::format("~{}s", std::max(5, static_cast<int>(std::llround(sec / 5.0) * 5)))};
+                    }
+                    const int mins = static_cast<int>(std::llround(sec / 60.0));
+                    if (mins < 60)
+                    {
+                        return juce::String{std::format("~{}m", mins)};
+                    }
+                    return juce::String{std::format("~{}h {}m", mins / 60, mins % 60)};
+                };
+
+                if (ext == ".mp3" && durSec > 0.0)
+                {
+                    sizeVal = formatSize(static_cast<uint64_t>(std::llround(durSec * 40000.0)));
+                    timeVal = formatEstTime(durSec / 20.0);
+                    fmtSub = "MP3 320 kbps";
+                }
+                else if (ext == ".wav" && durSec > 0.0)
+                {
+                    sizeVal = formatSize(44 + static_cast<uint64_t>(std::llround(durSec * 176400.0)));
+                    timeVal = formatEstTime(durSec / 40.0);
+                    fmtSub = "WAV 16-bit PCM";
+                }
+                else if (ext == ".m3u")
+                {
+                    sizeVal = formatSize(std::max<uint64_t>(256, static_cast<uint64_t>(tracks) * 160));
+                    timeVal = "< 1s";
+                    fmtSub = "M3U Playlist";
+                }
+
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 0, 4, "TRACKS", tracksVal, fmtSub, true);
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 1, 4, "LENGTH", lengthVal, "Mix duration", false);
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 2, 4, "EST. SIZE", sizeVal, "Approximate", false);
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 3, 4, "EST. TIME", timeVal, "Rough estimate", false);
+            }
+
+            dialogStyle::drawCard(g, *this, m_destCardBounds, "DESTINATION");
+            dialogStyle::drawCard(g, *this, m_tagsCardBounds, "ID3 TAGS (MP3 ONLY)", ext != ".mp3");
         }
 
         void ExportMixDialog::resized()
         {
-            auto area = getLocalBounds().reduced(20);
+            auto area = getLocalBounds().reduced(16);
 
             // Title
-            m_titleLabel.setBounds(area.removeFromTop(30));
+            m_titleLabel.setBounds(area.removeFromTop(28));
             area.removeFromTop(10);
 
-            // Export folder selection
-            m_exportFolderLabel.setBounds(area.removeFromTop(20));
-            area.removeFromTop(5);
-            auto folderRow = area.removeFromTop(25);
-            m_newFolderButton.setBounds(folderRow.removeFromRight(100));
-            folderRow.removeFromRight(10); // spacing
-            m_exportFolderCombo.setBounds(folderRow);
-            area.removeFromTop(15);
+            // Summary strip
+            m_summaryBounds = area.removeFromTop(62);
+            area.removeFromTop(12);
 
-            // File selection
-            m_fileLabel.setBounds(area.removeFromTop(20));
-            area.removeFromTop(5);
-            m_filenameComponent->setBounds(area.removeFromTop(25));
-            area.removeFromTop(20);
+            // Destination card
+            m_destCardBounds = area.removeFromTop(168);
+            {
+                auto inner = m_destCardBounds.reduced(14, 10);
+                inner.removeFromTop(18); // section heading
 
-            // Mix name
-            auto mixNameRow = area.removeFromTop(25);
-            m_mixNameLabel.setBounds(mixNameRow.removeFromLeft(80));
-            m_mixNameEditor.setBounds(mixNameRow.reduced(2, 0));
-            area.removeFromTop(20);
+                m_exportFolderLabel.setBounds(inner.removeFromTop(18));
+                inner.removeFromTop(3);
+                auto folderRow = inner.removeFromTop(26);
+                m_newFolderButton.setBounds(folderRow.removeFromRight(104));
+                folderRow.removeFromRight(8);
+                m_exportFolderCombo.setBounds(folderRow);
+                inner.removeFromTop(10);
 
-            // ID3 Tags section
-            m_tagsHeaderLabel.setBounds(area.removeFromTop(25));
-            area.removeFromTop(10);
+                m_fileLabel.setBounds(inner.removeFromTop(18));
+                inner.removeFromTop(3);
+                m_filenameComponent->setBounds(inner.removeFromTop(26));
+                inner.removeFromTop(10);
 
-            // Tag fields in two columns
-            auto tagArea = area.removeFromTop(200);
-            auto leftColumn = tagArea.removeFromLeft(tagArea.getWidth() / 2 - 5);
-            auto rightColumn = tagArea;
-            rightColumn.removeFromLeft(10); // spacing
+                auto mixNameRow = inner.removeFromTop(26);
+                m_mixNameLabel.setBounds(mixNameRow.removeFromLeft(76));
+                m_mixNameEditor.setBounds(mixNameRow);
+            }
+            area.removeFromTop(12);
 
-            // Left column: Artist, Album, Title, Track #
-            auto row = leftColumn.removeFromTop(25);
-            m_artistLabel.setBounds(row.removeFromLeft(60));
-            m_artistEditor.setBounds(row.reduced(2, 0));
-            leftColumn.removeFromTop(10);
+            // Footer: schedule checkbox on left, Export / Cancel on right
+            auto buttonArea = area.removeFromBottom(32);
+            area.removeFromBottom(12);
+            m_scheduleCheckbox.setBounds(buttonArea.removeFromLeft(180));
+            m_cancelButton.setBounds(buttonArea.removeFromRight(96));
+            buttonArea.removeFromRight(10);
+            m_exportButton.setBounds(buttonArea.removeFromRight(104));
 
-            row = leftColumn.removeFromTop(25);
-            m_albumLabel.setBounds(row.removeFromLeft(60));
-            m_albumEditor.setBounds(row.reduced(2, 0));
-            leftColumn.removeFromTop(10);
+            // ID3 Tags card fills remaining center area
+            m_tagsCardBounds = area;
+            m_tagsHeaderLabel.setBounds(0, 0, 0, 0); // heading painted by card
+            {
+                auto inner = m_tagsCardBounds.reduced(14, 10);
+                inner.removeFromTop(20); // section heading
 
-            row = leftColumn.removeFromTop(25);
-            m_trackTitleLabel.setBounds(row.removeFromLeft(60));
-            m_trackTitleEditor.setBounds(row.reduced(2, 0));
-            leftColumn.removeFromTop(10);
+                auto tagArea = inner.removeFromTop(136);
+                auto leftColumn = tagArea.removeFromLeft(tagArea.getWidth() / 2 - 6);
+                auto rightColumn = tagArea;
+                rightColumn.removeFromLeft(12);
 
-            row = leftColumn.removeFromTop(25);
-            m_trackNumberLabel.setBounds(row.removeFromLeft(60));
-            m_trackNumberEditor.setBounds(row.reduced(2, 0));
+                auto row = leftColumn.removeFromTop(26);
+                m_artistLabel.setBounds(row.removeFromLeft(62));
+                m_artistEditor.setBounds(row);
+                leftColumn.removeFromTop(8);
 
-            // Right column: Year, Genre
-            row = rightColumn.removeFromTop(25);
-            m_yearLabel.setBounds(row.removeFromLeft(60));
-            m_yearEditor.setBounds(row.reduced(2, 0));
-            rightColumn.removeFromTop(10);
+                row = leftColumn.removeFromTop(26);
+                m_albumLabel.setBounds(row.removeFromLeft(62));
+                m_albumEditor.setBounds(row);
+                leftColumn.removeFromTop(8);
 
-            row = rightColumn.removeFromTop(25);
-            m_genreLabel.setBounds(row.removeFromLeft(60));
-            m_genreEditor.setBounds(row.reduced(2, 0));
+                row = leftColumn.removeFromTop(26);
+                m_trackTitleLabel.setBounds(row.removeFromLeft(62));
+                m_trackTitleEditor.setBounds(row);
+                leftColumn.removeFromTop(8);
 
-            // Comment (full width)
-            area.removeFromTop(10);
-            row = area.removeFromTop(20);
-            m_commentLabel.setBounds(row);
-            m_commentEditor.setBounds(area.removeFromTop(60));
+                row = leftColumn.removeFromTop(26);
+                m_trackNumberLabel.setBounds(row.removeFromLeft(62));
+                m_trackNumberEditor.setBounds(row);
 
-            // Schedule checkbox
-            area.removeFromTop(10);
-            m_scheduleCheckbox.setBounds(area.removeFromTop(25));
+                row = rightColumn.removeFromTop(26);
+                m_yearLabel.setBounds(row.removeFromLeft(62));
+                m_yearEditor.setBounds(row);
+                rightColumn.removeFromTop(8);
 
-            // Buttons at bottom
-            auto buttonArea = getLocalBounds().removeFromBottom(40).reduced(20, 5);
-            const int buttonWidth = 100;
-            const int buttonSpacing = 10;
+                row = rightColumn.removeFromTop(26);
+                m_genreLabel.setBounds(row.removeFromLeft(62));
+                m_genreEditor.setBounds(row);
 
-            m_cancelButton.setBounds(buttonArea.removeFromRight(buttonWidth));
-            buttonArea.removeFromRight(buttonSpacing);
-            m_exportButton.setBounds(buttonArea.removeFromRight(buttonWidth));
+                inner.removeFromTop(8);
+                m_commentLabel.setBounds(inner.removeFromTop(18));
+                inner.removeFromTop(3);
+                m_commentEditor.setBounds(inner);
+            }
         }
 
         void ExportMixDialog::buttonClicked(juce::Button *button)
@@ -380,6 +473,7 @@ namespace jucyaudio
                 // The user has chosen where this goes, so renaming the mix no longer moves it.
                 m_outputFileEdited = true;
                 updateTagFieldsVisibility();
+                repaint();
             }
         }
 

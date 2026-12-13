@@ -18,7 +18,9 @@ namespace jucyaudio
         {
         public:
             explicit TrackDetailsDialog(std::vector<juce::String> pages);
+            ~TrackDetailsDialog() override;
 
+            void paint(juce::Graphics &g) override;
             void resized() override;
 
         private:
@@ -27,6 +29,9 @@ namespace jucyaudio
             std::vector<juce::String> m_pages;
             size_t m_index{0};
 
+            juce::LookAndFeel_V4 m_lookAndFeel;
+            juce::Rectangle<int> m_editorFrameBounds;
+            juce::Label m_titleLabel;
             juce::TextEditor m_text;
             juce::Label m_position;
             juce::TextButton m_prev{"< Prev"};

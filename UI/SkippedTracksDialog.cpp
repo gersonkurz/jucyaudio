@@ -19,6 +19,8 @@
 #include <UI/SkippedTracksDialog.h>
 
 #include <UI/CustomColourIds.h>
+#include <UI/DialogStyle.h>
+#include <UI/ThemeManager.h>
 #include <Utils/UiUtils.h>
 #include <spdlog/spdlog.h>
 
@@ -33,7 +35,10 @@ namespace jucyaudio
             OnChoice onChoice)
             : m_onChoice{std::move(onChoice)}
         {
+            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
+
             m_summaryLabel.setText(summary, juce::dontSendNotification);
+            m_summaryLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(13.5f)});
             m_summaryLabel.setJustificationType(juce::Justification::topLeft);
             addAndMakeVisible(m_summaryLabel);
 
@@ -70,6 +75,7 @@ namespace jucyaudio
             m_listEditor.setCaretVisible(false);
             m_listEditor.setPopupMenuEnabled(true); // so the list can be copied out
             m_listEditor.setFont(juce::Font{juce::FontOptions{juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain}});
+            m_listEditor.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
             m_listEditor.setText(text, false);
             addAndMakeVisible(m_listEditor);
 
@@ -97,6 +103,7 @@ namespace jucyaudio
 
         SkippedTracksDialog::~SkippedTracksDialog()
         {
+            setLookAndFeel(nullptr);
             // Escape and the title-bar close button destroy the window without going through either
             // button, so the caller would otherwise wait forever for an answer that never comes.
             reportChoice(false);
@@ -128,12 +135,18 @@ namespace jucyaudio
             }
         }
 
+        void SkippedTracksDialog::paint(juce::Graphics &g)
+        {
+            g.fillAll(dialogStyle::backgroundColour(*this));
+            dialogStyle::drawFrame(g, *this, m_editorFrameBounds);
+        }
+
         void SkippedTracksDialog::resized()
         {
             auto bounds = getLocalBounds().reduced(kMargin);
 
             m_summaryLabel.setBounds(bounds.removeFromTop(kSummaryHeight));
-            bounds.removeFromTop(kMargin / 2);
+            bounds.removeFromTop(10);
 
             auto buttonRow = bounds.removeFromBottom(kButtonHeight);
             m_cancelButton.setBounds(buttonRow.removeFromRight(juce::jmax(kButtonWidth, m_cancelButton.getBestWidthForHeight(kButtonHeight))));
@@ -142,9 +155,10 @@ namespace jucyaudio
                 buttonRow.removeFromRight(kButtonGap);
                 m_confirmButton.setBounds(buttonRow.removeFromRight(juce::jmax(kButtonWidth, m_confirmButton.getBestWidthForHeight(kButtonHeight))));
             }
-            bounds.removeFromBottom(kMargin / 2);
+            bounds.removeFromBottom(12);
 
-            m_listEditor.setBounds(bounds);
+            m_editorFrameBounds = bounds;
+            m_listEditor.setBounds(m_editorFrameBounds.reduced(1));
         }
 
         void SkippedTracksDialog::show(const juce::String &title,

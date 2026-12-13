@@ -1,6 +1,8 @@
 #include <UI/ColumnConfiguratorDialog.h>
+#include <UI/DialogStyle.h>
 #include <UI/MainComponent.h>
 #include <algorithm> // For std::sort, std::find_if
+#include <format>
 
 namespace jucyaudio
 {
@@ -10,18 +12,21 @@ namespace jucyaudio
         // Anonymous namespace for constants
         namespace
         {
-            const int dialogWidth = 500;
-            const int dialogHeight = 400;
-            const int buttonWidth = 100;
-            const int buttonHeight = 24;
-            const int margin = 10;
+            constexpr int dialogWidth = 580;
+            constexpr int dialogHeight = 480;
+            constexpr int buttonWidth = 104;
+            constexpr int buttonHeight = 30;
+            constexpr int margin = 16;
+            constexpr int summaryHeight = 62;
+            constexpr int rowHeight = 28;
         } // namespace
 
         ColumnConfigurationDialogComponent::ColumnConfigurationDialogComponent(const juce::String &viewName,
             const std::vector<database::DataColumn> &allAvailableColumnsFromNode,
             config::TypedValueVector<config::DataViewColumnSection> &columnsConfigToModify,
             ColumnsConfiguredCallback onConfiguredCallback)
-            : m_titleLabel{"title", "Configure Columns for " + viewName},
+            : m_titleLabel{"title", "Configure Columns"},
+              m_subtitleLabel{"subtitle", "Check columns to display and use Move Up / Move Down to set their order."},
               m_columnsListBox{"colsListBox", this},
               m_moveUpButton{"Move Up"},
               m_moveDownButton{"Move Down"},
@@ -36,11 +41,17 @@ namespace jucyaudio
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
-            m_titleLabel.setJustificationType(juce::Justification::left);
+            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            m_titleLabel.setJustificationType(juce::Justification::centredLeft);
+
+            addAndMakeVisible(m_subtitleLabel);
+            m_subtitleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)});
+            m_subtitleLabel.setJustificationType(juce::Justification::centredLeft);
+            m_subtitleLabel.setColour(juce::Label::textColourId, dialogStyle::mutedForegroundColour(*this));
 
             addAndMakeVisible(m_columnsListBox);
-            m_columnsListBox.setOutlineThickness(1);
+            m_columnsListBox.setRowHeight(rowHeight);
+            m_columnsListBox.setOutlineThickness(0);
 
             addAndMakeVisible(m_moveUpButton);
             m_moveUpButton.addListener(this);
@@ -136,43 +147,66 @@ namespace jucyaudio
 
         void ColumnConfigurationDialogComponent::paint(juce::Graphics &g)
         {
-            g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
+            g.fillAll(dialogStyle::backgroundColour(*this));
+
+            if (!m_summaryBounds.isEmpty())
+            {
+                dialogStyle::drawCard(g, *this, m_summaryBounds);
+                const auto visibleCount = static_cast<size_t>(std::count_if(m_dialogColumnStates.begin(),
+                    m_dialogColumnStates.end(),
+                    [](const ConfigurableColumn &c)
+                    {
+                        return c.isVisible;
+                    }));
+                dialogStyle::drawStatColumn(g,
+                    *this,
+                    m_summaryBounds,
+                    0,
+                    2,
+                    "VIEW",
+                    m_viewName,
+                    "Active table layout",
+                    false);
+                dialogStyle::drawStatColumn(g,
+                    *this,
+                    m_summaryBounds,
+                    1,
+                    2,
+                    "VISIBLE COLUMNS",
+                    juce::String{std::format("{} of {}", visibleCount, m_dialogColumnStates.size())},
+                    "Double-click a row to toggle",
+                    true);
+            }
+
+            dialogStyle::drawFrame(g, *this, m_listFrameBounds);
         }
 
         void ColumnConfigurationDialogComponent::resized()
         {
-            juce::FlexBox fb;
-            fb.flexDirection = juce::FlexBox::Direction::column;
-            fb.alignItems = juce::FlexBox::AlignItems::stretch;
+            auto area = getLocalBounds().reduced(margin);
 
-            fb.items.add(juce::FlexItem(m_titleLabel).withHeight(30.0f).withMargin(margin));
+            m_titleLabel.setBounds(area.removeFromTop(26));
+            m_subtitleLabel.setBounds(area.removeFromTop(18));
+            area.removeFromTop(12);
 
-            juce::FlexBox listAndButtonsBox;
-            listAndButtonsBox.flexDirection = juce::FlexBox::Direction::row;
-            listAndButtonsBox.items.add(juce::FlexItem(m_columnsListBox).withFlex(1.0)); // List takes most space
+            m_summaryBounds = area.removeFromTop(summaryHeight);
+            area.removeFromTop(12);
 
-            juce::FlexBox sideButtonsBox;
-            sideButtonsBox.flexDirection = juce::FlexBox::Direction::column;
-            sideButtonsBox.justifyContent = juce::FlexBox::JustifyContent::flexStart;
-            sideButtonsBox.items.add(
-                juce::FlexItem(m_moveUpButton).withHeight(buttonHeight).withWidth(buttonWidth).withMargin(juce::FlexItem::Margin(0, 0, 5, 5)));
-            sideButtonsBox.items.add(
-                juce::FlexItem(m_moveDownButton).withHeight(buttonHeight).withWidth(buttonWidth).withMargin(juce::FlexItem::Margin(0, 0, 0, 5)));
-            listAndButtonsBox.items.add(juce::FlexItem(sideButtonsBox).withWidth(buttonWidth + 10));
+            auto footer = area.removeFromBottom(buttonHeight);
+            area.removeFromBottom(12);
+            m_resetButton.setBounds(footer.removeFromLeft(130));
+            m_cancelButton.setBounds(footer.removeFromRight(96));
+            footer.removeFromRight(10);
+            m_okButton.setBounds(footer.removeFromRight(96));
 
-            fb.items.add(juce::FlexItem(listAndButtonsBox).withFlex(1.0).withMargin(juce::FlexItem::Margin(0, margin, margin, margin)));
+            auto sidePanel = area.removeFromRight(buttonWidth);
+            area.removeFromRight(10);
+            m_moveUpButton.setBounds(sidePanel.removeFromTop(buttonHeight));
+            sidePanel.removeFromTop(8);
+            m_moveDownButton.setBounds(sidePanel.removeFromTop(buttonHeight));
 
-            juce::FlexBox bottomButtonsBox;
-            bottomButtonsBox.justifyContent = juce::FlexBox::JustifyContent::flexEnd;
-            bottomButtonsBox.items.add(
-                juce::FlexItem(m_resetButton).withHeight(buttonHeight).withWidth(buttonWidth).withMargin(juce::FlexItem::Margin(0, 5, 0, 0)));
-            bottomButtonsBox.items.add(
-                juce::FlexItem(m_cancelButton).withHeight(buttonHeight).withWidth(buttonWidth).withMargin(juce::FlexItem::Margin(0, 5, 0, 0)));
-            bottomButtonsBox.items.add(
-                juce::FlexItem(m_okButton).withHeight(buttonHeight).withWidth(buttonWidth).withMargin(juce::FlexItem::Margin(0, 0, 0, 0))); // OK on far right
-            fb.items.add(juce::FlexItem(bottomButtonsBox).withHeight(buttonHeight).withMargin(juce::FlexItem::Margin(0, margin, margin, margin)));
-
-            fb.performLayout(getLocalBounds());
+            m_listFrameBounds = area;
+            m_columnsListBox.setBounds(m_listFrameBounds.reduced(1));
         }
 
         void ColumnConfigurationDialogComponent::buttonClicked(juce::Button *button)
@@ -229,15 +263,37 @@ namespace jucyaudio
                 return;
             }
 
+            const auto bg = dialogStyle::backgroundColour(*this);
+            const auto altBg = dialogStyle::alternateBackgroundColour(*this);
+            const auto fg = dialogStyle::foregroundColour(*this);
+            const auto muted = dialogStyle::mutedForegroundColour(*this);
+            const auto accent = dialogStyle::accentColour(*this);
+
             if (rowIsSelected)
             {
-                g.fillAll(getLookAndFeel().findColour(juce::ListBox::outlineColourId).withAlpha(0.4f)); // Or selectedItemBackgroundColourId
+                g.setColour(accent.withAlpha(0.18f));
+                g.fillRect(0, 0, width, height);
+                g.setColour(accent);
+                g.fillRect(0, 0, 3, height);
             }
+            else if (rowNumber % 2 == 1)
+            {
+                g.setColour(altBg.interpolatedWith(bg, 0.45f));
+                g.fillRect(0, 0, width, height);
+            }
+            else
+            {
+                g.setColour(bg);
+                g.fillRect(0, 0, width, height);
+            }
+
+            g.setColour(fg.withAlpha(0.06f));
+            g.drawHorizontalLine(height - 1, 0.0f, static_cast<float>(width));
 
             const auto &colState = m_dialogColumnStates[static_cast<size_t>(rowNumber)];
 
             // Checkbox for visibility
-            juce::Rectangle<int> checkboxBounds(5, (height - 15) / 2, 15, 15);
+            juce::Rectangle<int> checkboxBounds(10, (height - 16) / 2, 16, 16);
             getLookAndFeel().drawTickBox(g,
                 *this,
                 checkboxBounds.getX(),
@@ -249,12 +305,12 @@ namespace jucyaudio
                 false,  // isMouseOver
                 false); // isMouseDown
 
-            g.setColour(getLookAndFeel().findColour(juce::ListBox::textColourId));
-            g.setFont(height * 0.7f);
+            g.setColour(colState.isVisible ? fg : muted);
+            g.setFont(juce::Font{juce::FontOptions{}.withHeight(13.5f)}.withStyle(colState.isVisible ? juce::Font::plain : juce::Font::italic));
             g.drawText(juce::String::fromUTF8(colState.originalDataColumn.name.c_str()),
-                checkboxBounds.getRight() + 5,
+                checkboxBounds.getRight() + 10,
                 0,
-                width - (checkboxBounds.getRight() + 10),
+                width - (checkboxBounds.getRight() + 18),
                 height,
                 juce::Justification::centredLeft,
                 true);
@@ -268,15 +324,32 @@ namespace jucyaudio
             }
 
             // Toggle visibility if checkbox area is clicked
-            juce::Rectangle<int> checkboxBounds(5, (m_columnsListBox.getRowHeight() - 15) / 2, 15, 15);
+            juce::Rectangle<int> checkboxBounds(6, (m_columnsListBox.getRowHeight() - 22) / 2, 24, 22);
             if (checkboxBounds.contains(event.x, event.y))
             {
                 m_dialogColumnStates[static_cast<size_t>(rowNumber)].isVisible = !m_dialogColumnStates[static_cast<size_t>(rowNumber)].isVisible;
-                m_columnsListBox.repaintRow(rowNumber); // Repaint to show changed checkmark
+                m_columnsListBox.repaintRow(rowNumber);
+                repaint(m_summaryBounds);
             }
-            // Update enabled state of Up/Down buttons
             m_moveUpButton.setEnabled(rowNumber > 0);
             m_moveDownButton.setEnabled(rowNumber < getNumRows() - 1 && getNumRows() > 1);
+        }
+
+        void ColumnConfigurationDialogComponent::listBoxItemDoubleClicked(int rowNumber, const juce::MouseEvent & /*event*/)
+        {
+            if (rowNumber < 0 || rowNumber >= static_cast<int>(m_dialogColumnStates.size()))
+            {
+                return;
+            }
+            m_dialogColumnStates[static_cast<size_t>(rowNumber)].isVisible = !m_dialogColumnStates[static_cast<size_t>(rowNumber)].isVisible;
+            m_columnsListBox.repaintRow(rowNumber);
+            repaint(m_summaryBounds);
+        }
+
+        void ColumnConfigurationDialogComponent::selectedRowsChanged(int lastRowSelected)
+        {
+            m_moveUpButton.setEnabled(lastRowSelected > 0);
+            m_moveDownButton.setEnabled(lastRowSelected >= 0 && lastRowSelected < getNumRows() - 1 && getNumRows() > 1);
         }
 
         void ColumnConfigurationDialogComponent::applyChanges()
@@ -314,6 +387,7 @@ namespace jucyaudio
             }
             m_columnsListBox.updateContent();
             m_columnsListBox.repaint();
+            repaint(m_summaryBounds);
             // User still needs to click OK to save this reset state.
         }
 

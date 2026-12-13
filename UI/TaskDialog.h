@@ -2,6 +2,7 @@
 
 #include <Database/Includes/ILongRunningTask.h> // Your updated, IRefCounted interface
 #include <atomic>
+#include <chrono>
 #include <functional> // For std::function
 #include <juce_graphics/juce_graphics.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -146,9 +147,17 @@ namespace jucyaudio
             // UI Elements
             juce::Label m_titleLabel;
             juce::Label m_statusLabel;
-            double m_progressValue; // Used by ProgressBar
-            juce::ProgressBar m_progressBar;
+            double m_progressValue;
+            double m_sweepPhase{0.0};
             juce::TextButton m_actionButton;
+
+            // Cached layout bounds for card/bar painting
+            juce::Rectangle<int> m_summaryBounds;
+            juce::Rectangle<int> m_progressCardBounds;
+            juce::Rectangle<int> m_barBounds;
+
+            std::chrono::steady_clock::time_point m_startTime;
+            double m_frozenElapsedSeconds{0.0};
 
             // Task execution state
             std::atomic<bool> m_shouldCancel{false};

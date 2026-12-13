@@ -9,6 +9,8 @@
 
 // Project includes
 #include <Database/Includes/Constants.h>
+#include <UI/DialogStyle.h>
+#include <UI/ThemeManager.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
 
@@ -28,44 +30,55 @@ namespace jucyaudio
         public:
             using OnDialogFinished = std::function<void(bool nameChanged, std::string_view newName)>;
 
-            ~MetaDataEditorDialogBase() override = default;
+            ~MetaDataEditorDialogBase() override
+            {
+                stopTimer();
+                setLookAndFeel(nullptr);
+            }
 
             void paint(juce::Graphics &g) override
             {
-                g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
+                g.fillAll(dialogStyle::backgroundColour(*this));
+                if (!m_summaryBounds.isEmpty())
+                {
+                    dialogStyle::drawCard(g, *this, m_summaryBounds);
+                    dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 0, 3, "TRACKS", m_tracksValueLabel.getText(), "", true);
+                    dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 1, 3, "DURATION", m_durationValueLabel.getText(), "", false);
+                    dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 2, 3, "CREATED", m_timestampValueLabel.getText(), "", false);
+                }
+                dialogStyle::drawCard(g, *this, m_nameCardBounds, "DETAILS");
             }
 
             void resized() override
             {
-                auto bounds = getLocalBounds().reduced(10);
-                
-                // Title label at the top
-                m_titleLabel.setBounds(bounds.removeFromTop(30));
-                bounds.removeFromTop(10);  // Add spacing after title
-                
-                auto topArea = bounds.removeFromTop(120);  // Increased for 3 stats fields
-                auto buttonArea = bounds.removeFromBottom(30);
+                auto bounds = getLocalBounds().reduced(16);
 
-                auto nameArea = topArea.removeFromTop(30);
-                m_nameLabel.setBounds(nameArea.removeFromLeft(80));
+                m_titleLabel.setBounds(bounds.removeFromTop(28));
+                bounds.removeFromTop(10);
+
+                m_summaryBounds = bounds.removeFromTop(62);
+                bounds.removeFromTop(12);
+
+                auto buttonArea = bounds.removeFromBottom(32);
+                bounds.removeFromBottom(12);
+                m_cancelButton.setBounds(buttonArea.removeFromRight(96));
+                buttonArea.removeFromRight(10);
+                m_saveButton.setBounds(buttonArea.removeFromRight(96));
+
+                m_nameCardBounds = bounds;
+                auto inner = m_nameCardBounds.reduced(14, 10);
+                inner.removeFromTop(20); // section heading
+                auto nameArea = inner.removeFromTop(28);
+                m_nameLabel.setBounds(nameArea.removeFromLeft(64));
                 m_nameEditor.setBounds(nameArea);
 
-                // Three separate stats fields
-                auto tracksArea = topArea.removeFromTop(25);
-                m_tracksLabel.setBounds(tracksArea.removeFromLeft(80));
-                m_tracksValueLabel.setBounds(tracksArea);
-                
-                auto durationArea = topArea.removeFromTop(25);
-                m_durationLabel.setBounds(durationArea.removeFromLeft(80));
-                m_durationValueLabel.setBounds(durationArea);
-                
-                auto timestampArea = topArea.removeFromTop(25);
-                m_timestampLabel.setBounds(timestampArea.removeFromLeft(80));
-                m_timestampValueLabel.setBounds(timestampArea);
-
-                m_cancelButton.setBounds(buttonArea.removeFromRight(80));
-                buttonArea.removeFromRight(10);
-                m_saveButton.setBounds(buttonArea.removeFromRight(80));
+                // Stats are rendered inside m_summaryBounds
+                m_tracksLabel.setBounds(0, 0, 0, 0);
+                m_tracksValueLabel.setBounds(0, 0, 0, 0);
+                m_durationLabel.setBounds(0, 0, 0, 0);
+                m_durationValueLabel.setBounds(0, 0, 0, 0);
+                m_timestampLabel.setBounds(0, 0, 0, 0);
+                m_timestampValueLabel.setBounds(0, 0, 0, 0);
             }
 
             void parentHierarchyChanged() override
@@ -107,9 +120,11 @@ namespace jucyaudio
                   m_saveButton{"Save"},
                   m_cancelButton{"Cancel"}
             {
+                theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
+
                 // Title Label
                 m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
-                m_titleLabel.setJustificationType(juce::Justification::left);
+                m_titleLabel.setJustificationType(juce::Justification::centredLeft);
                 
                 // Name Editor
                 m_nameLabel.setText("Name:", juce::dontSendNotification);
@@ -146,7 +161,7 @@ namespace jucyaudio
                 m_nameEditor.onReturnKey = [this] { m_saveButton.triggerClick(); };
                 m_nameEditor.onEscapeKey = [this] { closeDialog(false); };
 
-                setSize(300, 260);  // Increased height for separate stats fields
+                setSize(520, 260);
             }
 
             // Pure virtual methods that derived classes must implement
@@ -200,6 +215,9 @@ namespace jucyaudio
             OnDialogFinished m_onFinishedCallback;
 
             // UI Components
+            juce::LookAndFeel_V4 m_lookAndFeel;
+            juce::Rectangle<int> m_summaryBounds;
+            juce::Rectangle<int> m_nameCardBounds;
             juce::Label m_titleLabel;
             juce::Label m_nameLabel;
             juce::TextEditor m_nameEditor;

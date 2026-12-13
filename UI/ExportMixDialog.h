@@ -122,6 +122,9 @@ namespace jucyaudio
             audio::ActiveExportSettings m_settings;
             
             // UI Components
+            juce::Rectangle<int> m_summaryBounds;
+            juce::Rectangle<int> m_destCardBounds;
+            juce::Rectangle<int> m_tagsCardBounds;
             juce::Label m_titleLabel;
             
             // File selection

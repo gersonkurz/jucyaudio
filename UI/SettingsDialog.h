@@ -131,12 +131,14 @@ namespace jucyaudio
             {
             public:
                 SettingsComponent();
-                ~SettingsComponent() override = default;
+                ~SettingsComponent() override;
 
+                void paint(juce::Graphics &g) override;
                 void resized() override;
                 void saveAllSettings();
 
             private:
+                juce::LookAndFeel_V4 m_lookAndFeel;
                 juce::TabbedComponent m_tabbedComponent{juce::TabbedButtonBar::TabsAtTop};
 
                 std::unique_ptr<GeneralSettingsTab> m_generalTab;

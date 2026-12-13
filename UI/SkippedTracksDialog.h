@@ -90,6 +90,7 @@ namespace jucyaudio
 
             ~SkippedTracksDialog() override;
 
+            void paint(juce::Graphics &g) override;
             void resized() override;
 
         private:
@@ -105,12 +106,14 @@ namespace jucyaudio
             void reportChoice(bool confirmed);
             void closeEnclosingWindow();
 
-            static constexpr int kMargin = 12;
-            static constexpr int kSummaryHeight = 58; // three lines: the BPM report's counts, marking note and question
-            static constexpr int kButtonHeight = 26;
-            static constexpr int kButtonWidth = 90;
-            static constexpr int kButtonGap = 8;
+            static constexpr int kMargin = 16;
+            static constexpr int kSummaryHeight = 60; // three lines: the BPM report's counts, marking note and question
+            static constexpr int kButtonHeight = 32;
+            static constexpr int kButtonWidth = 96;
+            static constexpr int kButtonGap = 10;
 
+            juce::LookAndFeel_V4 m_lookAndFeel;
+            juce::Rectangle<int> m_editorFrameBounds;
             juce::Label m_summaryLabel;
             juce::TextEditor m_listEditor;
             juce::TextButton m_confirmButton;

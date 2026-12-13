@@ -13,28 +13,33 @@ namespace jucyaudio
         {
         public:
             MarkerEditDialog();
-            ~MarkerEditDialog() override = default;
-            
-            void paint(juce::Graphics& g) override;
+            ~MarkerEditDialog() override;
+
+            void paint(juce::Graphics &g) override;
             void resized() override;
             void parentHierarchyChanged() override;
             void timerCallback() override;
-            
+
             // Set up for new marker
             void setupForNewMarker(std::chrono::milliseconds position);
-            
+
             // Set up for editing existing marker
-            void setupForExistingMarker(const database::TrackMarker& marker);
-            
+            void setupForExistingMarker(const database::TrackMarker &marker);
+
             // Get the edited comment
-            juce::String getComment() const { return m_commentEditor.getText(); }
-            
+            juce::String getComment() const
+            {
+                return m_commentEditor.getText();
+            }
+
             // Callbacks
             std::function<void()> onSave;
             std::function<void()> onDelete;
             std::function<void()> onCancel;
-            
+
         private:
+            juce::LookAndFeel_V4 m_lookAndFeel;
+            juce::Rectangle<int> m_editorFrameBounds;
             juce::Label m_titleLabel;
             juce::Label m_positionLabel;
             juce::TextEditor m_commentEditor;

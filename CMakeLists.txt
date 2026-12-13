@@ -745,6 +745,7 @@ target_sources(jucyaudio PRIVATE
     Database/Sqlite/SqliteLibraryRootManager.cpp
     UI/SplashScreenComponent.h
     UI/SplashScreenComponent.cpp
+    UI/DialogStyle.h
     UI/ExportMixDialog.h
     UI/ExportMixDialog.cpp
     UI/BatchExportDialog.h

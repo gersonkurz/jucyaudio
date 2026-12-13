@@ -1,7 +1,9 @@
 #include "SettingsDialog.h"
 #include <Config/toml_backend.h>
 #include <UI/CheckboxLookAndFeel.h>
+#include <UI/DialogStyle.h>
 #include <UI/Settings.h>
+#include <UI/ThemeManager.h>
 #include <Utils/LoggingUtils.h>
 #include <chrono>
 #include <spdlog/spdlog.h>
@@ -18,8 +20,8 @@ namespace jucyaudio
         ExportSettingsTab::ExportSettingsTab()
         {
             // Configure header
-            m_headerLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
-            m_headerLabel.setJustificationType(juce::Justification::centred);
+            m_headerLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(18.0f)}.boldened());
+            m_headerLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_headerLabel);
 
             // Configure labels
@@ -45,9 +47,9 @@ namespace jucyaudio
             m_yearEditor.setText(juce::String(1900 + tm->tm_year));
 
             // Configure note label
-            m_noteLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
-            m_noteLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
-            m_noteLabel.setJustificationType(juce::Justification::centred);
+            m_noteLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(12.0f)});
+            m_noteLabel.setColour(juce::Label::textColourId, dialogStyle::mutedForegroundColour(*this));
+            m_noteLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_noteLabel);
 
             // Load existing settings
@@ -320,11 +322,11 @@ namespace jucyaudio
             m_pathsEditor.setScrollbarsShown(true);
             m_pathsEditor.setTextToShowWhenEmpty(
                 "Example:\nC:\\Program Files\\Common Files\\VST3",
-                juce::Colours::grey);
+                dialogStyle::mutedForegroundColour(*this));
             addAndMakeVisible(m_pathsEditor);
 
-            m_noteLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(11.0f)});
-            m_noteLabel.setColour(juce::Label::textColourId, juce::Colours::grey);
+            m_noteLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(12.0f)});
+            m_noteLabel.setColour(juce::Label::textColourId, dialogStyle::mutedForegroundColour(*this));
             m_noteLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_noteLabel);
 
@@ -363,17 +365,18 @@ namespace jucyaudio
 
         SettingsDialog::SettingsComponent::SettingsComponent()
         {
+            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
+
             // Create tabs
             m_generalTab = std::make_unique<GeneralSettingsTab>();
             m_exportTab = std::make_unique<ExportSettingsTab>();
             m_pluginTab = std::make_unique<PluginSettingsTab>();
 
+            const auto tabBg = dialogStyle::backgroundColour(*this);
             // Add tabs to tabbed component
-            m_tabbedComponent.addTab("General", juce::Colours::transparentBlack, m_generalTab.get(),
-                false); // Don't delete component
-
-            m_tabbedComponent.addTab("Export Settings", juce::Colours::transparentBlack, m_exportTab.get(), false);
-            m_tabbedComponent.addTab("Plugins", juce::Colours::transparentBlack, m_pluginTab.get(), false);
+            m_tabbedComponent.addTab("General", tabBg, m_generalTab.get(), false);
+            m_tabbedComponent.addTab("Export Settings", tabBg, m_exportTab.get(), false);
+            m_tabbedComponent.addTab("Plugins", tabBg, m_pluginTab.get(), false);
 
             addAndMakeVisible(m_tabbedComponent);
 
@@ -397,7 +400,20 @@ namespace jucyaudio
             };
             addAndMakeVisible(m_cancelButton);
 
-            setSize(750, 500); // Increased width and height for new settings
+            setSize(760, 520);
+        }
+
+        SettingsDialog::SettingsComponent::~SettingsComponent()
+        {
+            setLookAndFeel(nullptr);
+        }
+
+        void SettingsDialog::SettingsComponent::paint(juce::Graphics &g)
+        {
+            g.fillAll(dialogStyle::backgroundColour(*this));
+            const auto fg = dialogStyle::foregroundColour(*this);
+            g.setColour(fg.withAlpha(0.10f));
+            g.drawHorizontalLine(getHeight() - 48, 12.0f, static_cast<float>(getWidth() - 12));
         }
 
         void SettingsDialog::SettingsComponent::resized()
@@ -405,19 +421,17 @@ namespace jucyaudio
             auto bounds = getLocalBounds();
 
             // Button bar at bottom
-            const int buttonBarHeight = 40;
-            auto buttonBar = bounds.removeFromBottom(buttonBarHeight);
-            buttonBar = buttonBar.reduced(10, 5);
+            auto buttonBar = bounds.removeFromBottom(48).reduced(16, 8);
 
-            const int buttonWidth = 80;
-            const int buttonSpacing = 10;
+            constexpr int buttonWidth = 96;
+            constexpr int buttonSpacing = 10;
 
             m_cancelButton.setBounds(buttonBar.removeFromRight(buttonWidth));
             buttonBar.removeFromRight(buttonSpacing);
             m_saveButton.setBounds(buttonBar.removeFromRight(buttonWidth));
 
             // Tabs fill remaining space
-            m_tabbedComponent.setBounds(bounds);
+            m_tabbedComponent.setBounds(bounds.reduced(12, 8));
         }
 
         void SettingsDialog::SettingsComponent::saveAllSettings()
@@ -433,11 +447,11 @@ namespace jucyaudio
 
         SettingsDialog::SettingsDialog()
             : SingletonDialog{"Settings",
-                  juce::LookAndFeel::getDefaultLookAndFeel().findColour(juce::DialogWindow::backgroundColourId),
+                  juce::LookAndFeel::getDefaultLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId),
                   true} // Has close button
         {
             // Don't create content here - it will be done after L&F is set
-            setResizable(false, false);
+            setResizable(true, true);
         }
 
         void SettingsDialog::initializeContent()

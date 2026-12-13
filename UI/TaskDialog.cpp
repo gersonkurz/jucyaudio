@@ -1,8 +1,11 @@
 #include "TaskDialog.h" // Assuming TaskDialog.h is in the same folder or path is set
 #include "ILongRunningTask.h"
+#include <UI/DialogStyle.h>
 #include <UI/MainComponent.h>
-#include <spdlog/spdlog.h> // For logging, if using spdlog
 #include <algorithm>
+#include <cmath>
+#include <format>
+#include <spdlog/spdlog.h> // For logging, if using spdlog
 #include <vector>
 
 using namespace jucyaudio::database; // For easier access to database types
@@ -14,9 +17,22 @@ namespace jucyaudio
 
         namespace
         { // Anonymous namespace for constants
-            const int TIMER_INTERVAL_MS = 100;
-            const int DEFAULT_DIALOG_WIDTH = 900;
-            const int DEFAULT_DIALOG_HEIGHT = 180;
+            constexpr int TIMER_INTERVAL_MS = 80;
+            constexpr int DEFAULT_DIALOG_WIDTH = 620;
+            constexpr int DEFAULT_DIALOG_HEIGHT = 270;
+
+            juce::String formatTaskClock(double seconds)
+            {
+                const auto total = std::max<int64_t>(0, static_cast<int64_t>(std::llround(seconds)));
+                const auto hours = total / 3600;
+                const auto minutes = (total % 3600) / 60;
+                const auto secs = total % 60;
+                if (hours > 0)
+                {
+                    return juce::String{std::format("{}:{:02}:{:02}", hours, minutes, secs)};
+                }
+                return juce::String{std::format("{:02}:{:02}", minutes, secs)};
+            }
         } // namespace
 
         namespace
@@ -84,9 +100,8 @@ namespace jucyaudio
               m_titleLabel{"title", task ? juce::String(task->m_taskName) : "Processing Task"},
               m_statusLabel{"status", "Initializing..."},
               m_progressValue{0.0},
-              m_progressBar{m_progressValue},
-              // Use isCancellable from the task object for the button text
-              m_actionButton{task && task->m_isCancellable ? "Cancel" : "Close"}
+              m_actionButton{task && task->m_isCancellable ? "Cancel" : "Close"},
+              m_startTime{std::chrono::steady_clock::now()}
         {
             theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
@@ -104,15 +119,13 @@ namespace jucyaudio
 
             // UI Element Setup (addAndMakeVisible, fonts, justifications)
             addAndMakeVisible(m_titleLabel);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
-            m_titleLabel.setJustificationType(juce::Justification::left);
+            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            m_titleLabel.setJustificationType(juce::Justification::centredLeft);
 
             addAndMakeVisible(m_statusLabel);
+            m_statusLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)});
             m_statusLabel.setJustificationType(juce::Justification::centredLeft);
             m_statusLabel.setMinimumHorizontalScale(0.5f);
-
-            addAndMakeVisible(m_progressBar);
-            m_progressBar.setPercentageDisplay(false); // Default to indeterminate look
 
             addAndMakeVisible(m_actionButton);
             m_actionButton.addListener(this);
@@ -151,7 +164,6 @@ namespace jucyaudio
             else
             {
                 m_statusLabel.setText("Critical Error: Task object is null.", juce::dontSendNotification);
-                m_progressBar.setVisible(false);
                 m_actionButton.setEnabled(true); // Ensure "Close" button is clickable
             }
             startTimer(TIMER_INTERVAL_MS); // Timer is mainly for UI responsiveness checks or indeterminate animation
@@ -202,34 +214,80 @@ namespace jucyaudio
 
         void TaskDialog::paint(juce::Graphics &g)
         {
-            g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
+            g.fillAll(dialogStyle::backgroundColour(*this));
+
+            const double elapsedSec = m_taskHasCompleted.load()
+                ? m_frozenElapsedSeconds
+                : std::chrono::duration<double>(std::chrono::steady_clock::now() - m_startTime).count();
+
+            if (!m_summaryBounds.isEmpty())
+            {
+                dialogStyle::drawCard(g, *this, m_summaryBounds);
+
+                juce::String progressVal;
+                juce::String progressSub;
+                if (m_taskHasCompleted.load())
+                {
+                    progressVal = m_finalTaskSuccessState.load() ? "100%" : "Stopped";
+                    progressSub = m_finalTaskSuccessState.load() ? "Completed" : "Finished with errors";
+                }
+                else if (m_isProgressBarDeterminate)
+                {
+                    const int pct = static_cast<int>(std::llround(juce::jlimit(0.0, 1.0, m_progressValue) * 100.0));
+                    progressVal = juce::String{std::format("{}%", pct)};
+                    progressSub = "In progress";
+                }
+                else
+                {
+                    progressVal = "Working...";
+                    progressSub = "In progress";
+                }
+
+                juce::String etaVal = juce::String::fromUTF8("\xe2\x80\x94");
+                juce::String etaSub;
+                if (m_taskHasCompleted.load())
+                {
+                    etaVal = "Done";
+                }
+                else if (m_isProgressBarDeterminate && m_progressValue >= 0.02 && elapsedSec >= 2.0)
+                {
+                    const double remaining = elapsedSec * (1.0 - m_progressValue) / m_progressValue;
+                    etaVal = "~" + formatTaskClock(remaining);
+                    etaSub = "live estimate";
+                }
+
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 0, 3, "PROGRESS", progressVal, progressSub, true);
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 1, 3, "ELAPSED", formatTaskClock(elapsedSec), "wall clock", false);
+                dialogStyle::drawStatColumn(g, *this, m_summaryBounds, 2, 3, "REMAINING", etaVal, etaSub, false);
+            }
+
+            if (!m_progressCardBounds.isEmpty())
+            {
+                dialogStyle::drawCard(g, *this, m_progressCardBounds);
+                const bool indeterminate = m_taskIsRunning.load() && !m_taskHasCompleted.load() && !m_isProgressBarDeterminate;
+                dialogStyle::drawRoundedProgressBar(g, *this, m_barBounds, m_progressValue, indeterminate, m_sweepPhase);
+            }
         }
 
         void TaskDialog::resized()
         {
-            juce::FlexBox fb;
-            fb.flexDirection = juce::FlexBox::Direction::column;
-            fb.justifyContent = juce::FlexBox::JustifyContent::spaceBetween; // Pushes button to bottom
-            fb.alignItems = juce::FlexBox::AlignItems::stretch;
+            auto area = getLocalBounds().reduced(16);
 
-            // Margins
-            const float mainMargin = 10.0f;
-            const float interElementMargin = 5.0f;
+            m_titleLabel.setBounds(area.removeFromTop(28));
+            area.removeFromTop(10);
 
-            fb.items.add(
-                juce::FlexItem(m_titleLabel).withHeight(30.0f).withMargin(juce::FlexItem::Margin(mainMargin, mainMargin, interElementMargin, mainMargin)));
-            fb.items.add(juce::FlexItem(m_statusLabel).withHeight(50.0f).withMargin(juce::FlexItem::Margin(0, mainMargin, interElementMargin, mainMargin)));
-            fb.items.add(juce::FlexItem(m_progressBar)
-                    .withHeight(20.0f)
-                    .withMargin(juce::FlexItem::Margin(0, mainMargin, mainMargin, mainMargin))); // More margin below progress bar
+            m_summaryBounds = area.removeFromTop(62);
+            area.removeFromTop(12);
 
-            juce::FlexBox buttonBoxFb;
-            buttonBoxFb.justifyContent = juce::FlexBox::JustifyContent::flexEnd; // Button to the right
-            buttonBoxFb.items.add(juce::FlexItem(m_actionButton).withWidth(100.0f).withHeight(30.0f));
+            auto footer = area.removeFromBottom(32);
+            area.removeFromBottom(12);
+            m_actionButton.setBounds(footer.removeFromRight(104));
 
-            fb.items.add(juce::FlexItem(buttonBoxFb).withHeight(30.0f).withMargin(juce::FlexItem::Margin(0, mainMargin, mainMargin, mainMargin)));
-
-            fb.performLayout(getLocalBounds().reduced(static_cast<int>(mainMargin / 2)).toFloat()); // Small overall margin
+            m_progressCardBounds = area;
+            auto inner = m_progressCardBounds.reduced(14, 12);
+            m_barBounds = inner.removeFromBottom(12);
+            inner.removeFromBottom(10);
+            m_statusLabel.setBounds(inner);
         }
 
         void TaskDialog::startTask()
@@ -373,15 +431,14 @@ namespace jucyaudio
                 {
                     m_progressValue = 0.0; // Reset progress for indeterminate state
                     m_isProgressBarDeterminate = false;
-                    m_progressBar.setPercentageDisplay(false);
                 }
             }
             else
             {
                 m_progressValue = static_cast<double>(progressPercent) / 100.0;
                 m_isProgressBarDeterminate = true;
-                m_progressBar.setPercentageDisplay(true);
             }
+            repaint();
         }
 
         void TaskDialog::handleTaskCompleted(bool success, const std::string &resultMessage)
@@ -392,6 +449,8 @@ namespace jucyaudio
                 spdlog::warn("TaskDialog: handleTaskCompleted already processed, ignoring this call");
                 return; // Already handled
             }
+            stopTimer();
+            m_frozenElapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_startTime).count();
             m_taskIsRunning = false; // Mark task as no longer running from UI perspective too
             m_finalTaskSuccessState = success;
 
@@ -405,13 +464,16 @@ namespace jucyaudio
             {
                 // Keep current progress or set to 0 if it was indeterminate
                 if (!m_isProgressBarDeterminate)
+                {
                     m_progressValue = 0.0;
+                }
             }
             spdlog::info("TaskDialog: Task completed, enabling action button");
             m_actionButton.setButtonText("Close");
             m_actionButton.setEnabled(true);
             m_actionButton.setVisible(true);
             m_actionButton.grabKeyboardFocus();
+            repaint();
 
             if (m_onCompletion)
             {
@@ -457,13 +519,18 @@ namespace jucyaudio
 
         void TaskDialog::timerCallback()
         {
-            // Could be used for indeterminate progress bar animation
-            // For example:
-            if (m_taskIsRunning && !m_taskHasCompleted && !m_isProgressBarDeterminate)
+            if (m_taskIsRunning.load() && !m_taskHasCompleted.load())
             {
-                m_progressValue += 0.1; // Adjust for desired speed of a "sweep"
-                if (m_progressValue > 1.0)
-                    m_progressValue = 0.0;
+                if (!m_isProgressBarDeterminate)
+                {
+                    m_sweepPhase += 0.06;
+                    if (m_sweepPhase >= 2.0)
+                    {
+                        m_sweepPhase -= 2.0;
+                    }
+                    repaint(m_barBounds);
+                }
+                repaint(m_summaryBounds);
             }
         }
 

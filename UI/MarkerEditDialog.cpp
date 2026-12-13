@@ -1,4 +1,6 @@
 #include <UI/MarkerEditDialog.h>
+#include <UI/DialogStyle.h>
+#include <UI/ThemeManager.h>
 #include <spdlog/spdlog.h>
 
 namespace jucyaudio
@@ -7,24 +9,27 @@ namespace jucyaudio
     {
         MarkerEditDialog::MarkerEditDialog()
         {
+            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
+
             // Title label
             m_titleLabel.setText("Marker", juce::dontSendNotification);
-            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(24.0f)}.boldened());
-            m_titleLabel.setJustificationType(juce::Justification::centred);
+            m_titleLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(20.0f)}.boldened());
+            m_titleLabel.setJustificationType(juce::Justification::centredLeft);
             addAndMakeVisible(m_titleLabel);
-            
+
             // Position label
-            m_positionLabel.setJustificationType(juce::Justification::centred);
-            m_positionLabel.setColour(juce::Label::textColourId, 
-                getLookAndFeel().findColour(juce::Label::textColourId).withAlpha(0.7f));
+            m_positionLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(13.0f)});
+            m_positionLabel.setJustificationType(juce::Justification::centredLeft);
+            m_positionLabel.setColour(juce::Label::textColourId, dialogStyle::mutedForegroundColour(*this));
             addAndMakeVisible(m_positionLabel);
-            
+
             // Comment editor
             m_commentEditor.setMultiLine(true);
             m_commentEditor.setReturnKeyStartsNewLine(true);
             m_commentEditor.setPopupMenuEnabled(true);
             m_commentEditor.setScrollbarsShown(true);
-            m_commentEditor.setFont(juce::Font{juce::FontOptions{}.withHeight(14.0f)});
+            m_commentEditor.setFont(juce::Font{juce::FontOptions{}.withHeight(13.5f)});
+            m_commentEditor.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);
             addAndMakeVisible(m_commentEditor);
             // Escape, while the caret is in this field. juce::TextEditor consumes the key
             // (consumeEscAndReturnKeys defaults to true, juce_TextEditor.h:825), so it never reaches
@@ -59,37 +64,39 @@ namespace jucyaudio
             };
             addAndMakeVisible(m_cancelButton);
             
-            setSize(400, 300);
+            setSize(460, 320);
         }
-        
-        void MarkerEditDialog::paint(juce::Graphics& g)
+
+        MarkerEditDialog::~MarkerEditDialog()
         {
-            g.fillAll(getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
-            
-            // Draw a border
-            g.setColour(getLookAndFeel().findColour(juce::ComboBox::outlineColourId));
-            g.drawRect(getLocalBounds(), 1);
+            stopTimer();
+            setLookAndFeel(nullptr);
         }
-        
+
+        void MarkerEditDialog::paint(juce::Graphics &g)
+        {
+            g.fillAll(dialogStyle::backgroundColour(*this));
+            dialogStyle::drawFrame(g, *this, m_editorFrameBounds);
+        }
+
         void MarkerEditDialog::resized()
         {
-            auto bounds = getLocalBounds().reduced(10);
-            
-            // Title
-            m_titleLabel.setBounds(bounds.removeFromTop(25));
-            
-            // Position label
+            auto bounds = getLocalBounds().reduced(16);
+
+            // Title & position
+            m_titleLabel.setBounds(bounds.removeFromTop(26));
             m_positionLabel.setBounds(bounds.removeFromTop(20));
-            
-            bounds.removeFromTop(10); // Spacing
-            
+            bounds.removeFromTop(10);
+
             // Button area at bottom
-            auto buttonArea = bounds.removeFromBottom(30);
-            const int buttonWidth = 80;
-            const int buttonSpacing = 10;
-            
+            auto buttonArea = bounds.removeFromBottom(32);
+            bounds.removeFromBottom(12);
+            constexpr int buttonWidth = 92;
+            constexpr int buttonSpacing = 10;
+
             // Comment editor takes remaining space
-            m_commentEditor.setBounds(bounds.reduced(0, 5));
+            m_editorFrameBounds = bounds;
+            m_commentEditor.setBounds(m_editorFrameBounds.reduced(1));
             
             // Layout buttons (right-aligned)
             if (m_isNewMarker)

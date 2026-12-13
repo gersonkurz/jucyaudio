@@ -32,6 +32,8 @@ namespace jucyaudio
             int getNumRows() override;
             void paintListBoxItem(int rowNumber, juce::Graphics &g, int width, int height, bool rowIsSelected) override;
             void listBoxItemClicked(int rowNumber, const juce::MouseEvent &event) override;
+            void listBoxItemDoubleClicked(int rowNumber, const juce::MouseEvent &event) override;
+            void selectedRowsChanged(int lastRowSelected) override;
             // Optional: for drag-and-drop reordering within the dialog's listbox
             // var getDragSourceDescription(const SparseSet<int>& selectedRows) override;
             // bool canDrop(const var& description, ListBox& targetListBox, int insertIndex) override;
@@ -60,7 +62,10 @@ namespace jucyaudio
             void resetToDefaults();
 
             // UI Elements
+            juce::Rectangle<int> m_summaryBounds;
+            juce::Rectangle<int> m_listFrameBounds;
             juce::Label m_titleLabel;
+            juce::Label m_subtitleLabel;
             juce::ListBox m_columnsListBox;
             juce::TextButton m_moveUpButton;
             juce::TextButton m_moveDownButton;

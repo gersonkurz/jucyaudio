@@ -3206,7 +3206,7 @@ namespace jucyaudio
             launchOptions.dialogTitle = "Export Mix";
             launchOptions.componentToCentreAround = this;
             launchOptions.escapeKeyTriggersCloseButton = true;
-            launchOptions.resizable = false;
+            launchOptions.resizable = true;
             launchOptions.launchAsync();
         }
 
