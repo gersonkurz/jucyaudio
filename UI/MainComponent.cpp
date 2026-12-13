@@ -3228,7 +3228,7 @@ namespace jucyaudio
             launchOptions.dialogTitle = "Export Scheduled Mixes";
             launchOptions.componentToCentreAround = this;
             launchOptions.escapeKeyTriggersCloseButton = true;
-            launchOptions.resizable = false;
+            launchOptions.resizable = true;
             launchOptions.launchAsync();
         }
 
