@@ -5,7 +5,7 @@
 #include <Database/Sqlite/SqliteTransaction.h>
 #include <Database/Sqlite/SqliteWorkingSetManager.h>
 #include <Database/TrackLibrary.h>
-#include <UI/Settings.h>
+#include <Config/DatabaseSettings.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/StringWriter.h>
 #include <algorithm>
@@ -158,7 +158,7 @@ namespace jucyaudio
         std::vector<WorkingSetInfo> SqliteWorkingSetManager::getWorkingSets(const TrackQueryArgs &args) const
         {
             // Check if we need to filter offline working sets
-            const bool filterOffline = !config::theSettings.uiSettings.showOfflineTracks;
+            const bool filterOffline = !config::showOfflineTracks();
             
             // Check if the temp table exists (only created when there are offline folders)
             bool tempTableExists = false;

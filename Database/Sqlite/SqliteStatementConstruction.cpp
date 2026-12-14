@@ -3,7 +3,7 @@
 #include <Database/Sqlite/SqliteDatabase.h>
 #include <Database/Sqlite/SqliteStatement.h>
 #include <Database/TrackLibrary.h>
-#include <UI/Settings.h>
+#include <Config/DatabaseSettings.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/FilterParser.h>
 #include <spdlog/spdlog.h>
@@ -143,7 +143,7 @@ namespace jucyaudio
             // so we don't add them to the WHERE clause here
             
             // Add offline filtering if enabled in settings
-            if (!args.includeOffline && !config::theSettings.uiSettings.showOfflineTracks)
+            if (!args.includeOffline && !config::showOfflineTracks())
             {
                 // Filter out tracks from offline folders
                 addCondition("folder_id NOT IN (SELECT folder_id FROM temp.OfflineFolders)");

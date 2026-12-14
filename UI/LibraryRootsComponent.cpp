@@ -314,7 +314,7 @@ namespace jucyaudio
             // backfill and duration-repair commands do: a snapshot taken before a destructive operation must not be
             // what pushes an older one out.
             database::DatabaseBackupManager backupManager;
-            const auto backup = backupManager.performBackupCheck(config::theSettings, m_backupSource, false, true, true);
+            const auto backup = backupManager.performBackupCheck(config::theSettings.backupSettings.numberOfBackups.get(), m_backupSource, false, true, true);
             if (!backup.succeeded)
             {
                 const auto reason = backup.errorMessage.empty() ? std::string{"No reason was reported."} : backup.errorMessage;

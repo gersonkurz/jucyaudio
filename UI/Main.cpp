@@ -310,7 +310,7 @@ namespace jucyaudio
                     database::DatabaseBackupManager backupManager;
                     // dryRunPruning is the inverse of enablePruning setting
                     const bool dryRunPruning = !config::theSettings.backupSettings.enablePruning.get();
-                    backupManager.performBackupCheck(config::theSettings, dbPath, false, dryRunPruning);
+                    backupManager.performBackupCheck(config::theSettings.backupSettings.numberOfBackups.get(), dbPath, false, dryRunPruning);
                 }
 
                 theThemeManager.initialize(ThemeManager::bundledThemesDirectory(), config::theSettings.uiSettings.theme.get());
@@ -458,7 +458,7 @@ namespace jucyaudio
                 // examined afterwards if the results are ever questioned - and pruning to the retention
                 // limit could delete exactly the older snapshots that question would need. Housekeeping
                 // is not this command's business.
-                const auto backup = backupManager.performBackupCheck(config::theSettings, dbPath, false, true, true);
+                const auto backup = backupManager.performBackupCheck(config::theSettings.backupSettings.numberOfBackups.get(), dbPath, false, true, true);
 
                 if (!backup.succeeded)
                 {
@@ -504,7 +504,7 @@ namespace jucyaudio
                 int result = 1;
 
                 database::DatabaseBackupManager backupManager;
-                const auto backup = backupManager.performBackupCheck(config::theSettings, dbPath, false, true, true);
+                const auto backup = backupManager.performBackupCheck(config::theSettings.backupSettings.numberOfBackups.get(), dbPath, false, true, true);
 
                 if (!backup.succeeded)
                 {

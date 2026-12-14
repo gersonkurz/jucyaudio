@@ -10,7 +10,6 @@
 
 #include <Audio/ExportMixToMp3.h>
 #include <Audio/Plugins/PluginChain.h>
-#include <UI/Settings.h>
 #include <format>
 
 namespace jucyaudio

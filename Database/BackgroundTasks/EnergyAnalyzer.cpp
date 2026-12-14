@@ -17,7 +17,7 @@
  */
 
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
-#include <UI/Settings.h>
+#include <Config/DatabaseSettings.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/UiUtils.h>
 #include <algorithm>
@@ -221,7 +221,7 @@ namespace jucyaudio::database::background_tasks
 
         // Search in the first 25% of the track, capped by config
         const int64_t maxSearchMs = static_cast<int64_t>(
-            config::theSettings.mixEditingSettings.smartAutomixMaxSearchSeconds.get()) * 1000;
+            config::smartAutomixMaxSearchSeconds()) * 1000;
         const int64_t percentSearchMs = static_cast<int64_t>(trackDuration.count() * INTRO_SEARCH_RANGE);
         const int64_t searchRangeMs = std::min(maxSearchMs, percentSearchMs);
         const size_t searchLimit = std::min(
@@ -259,7 +259,7 @@ namespace jucyaudio::database::background_tasks
 
         // Search forward from the capped start of the last 25% of the track
         const int64_t maxSearchMs = static_cast<int64_t>(
-            config::theSettings.mixEditingSettings.smartAutomixMaxSearchSeconds.get()) * 1000;
+            config::smartAutomixMaxSearchSeconds()) * 1000;
         const int64_t percentSearchMs = static_cast<int64_t>(trackDuration.count() * OUTRO_SEARCH_RANGE);
         const int64_t searchRangeMs = std::min(maxSearchMs, percentSearchMs);
         const size_t searchWindows = std::min(

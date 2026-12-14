@@ -1,6 +1,5 @@
 #include "DatabaseBackupManager.h"
 #include <Database/Sqlite/sqlite3.h>
-#include <UI/Settings.h>
 #include <Utils/AssortedUtils.h>
 #include <spdlog/spdlog.h>
 #include <regex>
@@ -103,7 +102,7 @@ namespace jucyaudio
             return true;
         }
 
-        BackupOutcome DatabaseBackupManager::performBackupCheck(const config::RootSettings& appSettings, const std::filesystem::path& databaseFile, bool dryRunCreation, bool dryRunPruning, bool forceCreation)
+        BackupOutcome DatabaseBackupManager::performBackupCheck(int numberOfBackups, const std::filesystem::path& databaseFile, bool dryRunCreation, bool dryRunPruning, bool forceCreation)
         {
             spdlog::info("[Backup Manager] Starting backup check. Creation Dry Run: {}, Pruning Dry Run: {}, Force Creation: {}", dryRunCreation, dryRunPruning, forceCreation);
 
@@ -139,7 +138,7 @@ namespace jucyaudio
                     spdlog::info("[Backup Manager] No new backup needed at this time.");
                 }
 
-                pruneOldBackups(existingBackups, appSettings.backupSettings.numberOfBackups, dryRunPruning);
+                pruneOldBackups(existingBackups, numberOfBackups, dryRunPruning);
             }
             catch (const std::exception& e)
             {

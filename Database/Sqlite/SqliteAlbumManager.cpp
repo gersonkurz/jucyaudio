@@ -2,7 +2,7 @@
 #include <Database/Sqlite/SqliteStatement.h>
 #include <Database/Sqlite/SqliteTransaction.h>
 #include <Database/TrackLibrary.h>
-#include <UI/Settings.h>
+#include <Config/DatabaseSettings.h>
 #include <Utils/AssortedUtils.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -106,7 +106,7 @@ namespace jucyaudio
             
             // Check if we should filter offline albums
             std::string sql;
-            if (!config::theSettings.uiSettings.showOfflineTracks)
+            if (!config::showOfflineTracks())
             {
                 // Filter out albums from offline folders
                 sql = R"SQL(

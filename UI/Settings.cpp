@@ -1,3 +1,4 @@
+#include <Config/DatabaseSettings.h>
 #include <Database/Includes/INavigationNode.h>
 #include <Database/Nodes/RootNode.h>
 #include <UI/Settings.h>
@@ -10,6 +11,26 @@ namespace jucyaudio
     namespace config
     {
         RootSettings theSettings; // Global instance
+
+        bool showOfflineTracks()
+        {
+            return theSettings.uiSettings.showOfflineTracks.get();
+        }
+
+        bool useSmartAutomix()
+        {
+            return theSettings.mixEditingSettings.useSmartAutomix.get();
+        }
+
+        bool linkEnvelopePointsToAttachPoints()
+        {
+            return theSettings.mixEditingSettings.linkEnvelopePointsToAttachPoints.get();
+        }
+
+        int smartAutomixMaxSearchSeconds()
+        {
+            return theSettings.mixEditingSettings.smartAutomixMaxSearchSeconds.get();
+        }
 
         using namespace jucyaudio::database;
         TypedValueVector<DataViewColumnSection> *getSectionFor(INavigationNode *node)

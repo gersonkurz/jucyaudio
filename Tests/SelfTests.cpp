@@ -12888,7 +12888,7 @@ namespace jucyaudio
                 // about the mechanism rather than the schedule.
                 config::RootSettings settings;
                 DatabaseBackupManager manager;
-                const auto outcome = manager.performBackupCheck(settings, dbPath, false, true, true);
+                const auto outcome = manager.performBackupCheck(settings.backupSettings.numberOfBackups.get(), dbPath, false, true, true);
 
                 report.check(outcome.attempted, "the backup manager attempted a backup when forced");
                 report.check(outcome.succeeded, std::format("the backup reports success (error: '{}')", outcome.errorMessage));
@@ -12975,7 +12975,7 @@ namespace jucyaudio
                 const bool opened = library.initialise(libraryPath) && addMix(library, "before");
                 config::RootSettings settings;
                 DatabaseBackupManager manager;
-                const auto backup = opened ? manager.performBackupCheck(settings, libraryPath, false, true, true) : BackupOutcome{};
+                const auto backup = opened ? manager.performBackupCheck(settings.backupSettings.numberOfBackups.get(), libraryPath, false, true, true) : BackupOutcome{};
                 const bool prepared = opened && backup.succeeded && addMix(library, "after");
                 report.check(prepared, "#113: a scratch library with mix 'before', backed up, then given mix 'after'");
                 if (prepared)

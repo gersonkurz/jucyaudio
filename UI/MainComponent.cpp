@@ -4439,7 +4439,7 @@ namespace jucyaudio
                             // Force create a backup (user explicitly requested it)
                             // dryRunPruning is the inverse of enablePruning setting
                             const bool dryRunPruning = !config::theSettings.backupSettings.enablePruning.get();
-                            backupManager.performBackupCheck(config::theSettings, dbPath, false, dryRunPruning, true);
+                            backupManager.performBackupCheck(config::theSettings.backupSettings.numberOfBackups.get(), dbPath, false, dryRunPruning, true);
 
                             if (shouldCancel)
                             {

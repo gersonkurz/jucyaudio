@@ -9,7 +9,7 @@
 #include <Database/BackgroundTasks/EnergyAnalyzer.h>
 #include <Database/BackgroundTasks/TransitionCalculator.h>
 #include <Database/TrackLibrary.h>
-#include <UI/Settings.h>
+#include <Config/DatabaseSettings.h>
 #include <Utils/AssortedUtils.h>
 #include <Utils/StringWriter.h>
 #include <nlohmann/json.hpp>
@@ -147,7 +147,7 @@ namespace
     {
         using namespace jucyaudio::database::background_tasks;
 
-        if (!config::theSettings.mixEditingSettings.useSmartAutomix.get())
+        if (!config::useSmartAutomix())
         {
             return true;
         }
@@ -214,7 +214,7 @@ namespace
             return trackOpt;
         };
 
-        const bool linkEnvelopePoints = config::theSettings.mixEditingSettings.linkEnvelopePointsToAttachPoints.get();
+        const bool linkEnvelopePoints = config::linkEnvelopePointsToAttachPoints();
         std::set<size_t> changedTrackIndices;
 
         for (const auto boundaryIndex : newBoundaryIndices)
@@ -355,7 +355,7 @@ namespace jucyaudio
         std::vector<MixInfo> SqliteMixManager::getMixes(const TrackQueryArgs &args) const
         {
             // Check if we need to filter offline mixes
-            const bool filterOffline = !config::theSettings.uiSettings.showOfflineTracks;
+            const bool filterOffline = !config::showOfflineTracks();
             
             // Check if the temp table exists (only created when there are offline folders)
             bool tempTableExists = false;
@@ -2077,7 +2077,7 @@ WHERE m.export_folder IS NULL
             std::vector<EnergyAnalysisResult> energyData;
             energyData.reserve(trackInfos.size());
 
-            const bool useSmartAutomix = config::theSettings.mixEditingSettings.useSmartAutomix.get();
+            const bool useSmartAutomix = config::useSmartAutomix();
             if (!useSmartAutomix)
             {
                 spdlog::info("Smart automix disabled: using fixed crossfade heuristics");
