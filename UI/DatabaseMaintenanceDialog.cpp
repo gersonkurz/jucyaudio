@@ -53,7 +53,6 @@ namespace jucyaudio
               m_titleLabel{"titleLabel", "Database Maintenance"},
               m_subtitleLabel{"subtitleLabel", "Optimize the SQLite library database or restore from a previous backup."}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             // Inspect current database file size once for the summary strip
             const auto dbPath = database::theTrackLibrary.getDatabaseFilePath();
@@ -147,7 +146,6 @@ namespace jucyaudio
             m_backupCheckbox.setLookAndFeel(nullptr);
             m_performanceCheckbox.setLookAndFeel(nullptr);
             m_restoreCheckbox.setLookAndFeel(nullptr);
-            setLookAndFeel(nullptr);
         }
 
         void DatabaseMaintenanceDialog::parentHierarchyChanged()

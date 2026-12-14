@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 // Standard library includes first
 #include <string>
@@ -34,7 +33,6 @@ namespace jucyaudio
             ~MetaDataEditorDialogBase() override
             {
                 stopTimer();
-                setLookAndFeel(nullptr);
             }
 
             void paint(juce::Graphics &g) override
@@ -121,7 +119,6 @@ namespace jucyaudio
                   m_saveButton{"Save"},
                   m_cancelButton{"Cancel"}
             {
-                theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
                 // Title Label
                 dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
@@ -216,7 +213,6 @@ namespace jucyaudio
             OnDialogFinished m_onFinishedCallback;
 
             // UI Components
-            JucyLookAndFeel m_lookAndFeel;
             juce::Rectangle<int> m_summaryBounds;
             juce::Rectangle<int> m_nameCardBounds;
             juce::Label m_titleLabel;

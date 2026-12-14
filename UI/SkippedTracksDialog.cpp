@@ -35,7 +35,6 @@ namespace jucyaudio
             OnChoice onChoice)
             : m_onChoice{std::move(onChoice)}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             m_summaryLabel.setText(summary, juce::dontSendNotification);
             m_summaryLabel.setFont(juce::Font{juce::FontOptions{}.withHeight(13.5f)});
@@ -103,7 +102,6 @@ namespace jucyaudio
 
         SkippedTracksDialog::~SkippedTracksDialog()
         {
-            setLookAndFeel(nullptr);
             // Escape and the title-bar close button destroy the window without going through either
             // button, so the caller would otherwise wait forever for an answer that never comes.
             reportChoice(false);

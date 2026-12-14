@@ -17,7 +17,6 @@
  */
 
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/Constants.h>
 #include <filesystem>
@@ -113,7 +112,6 @@ namespace jucyaudio
             static constexpr int kButtonWidth = 96;
             static constexpr int kButtonGap = 10;
 
-            JucyLookAndFeel m_lookAndFeel;
             juce::Rectangle<int> m_editorFrameBounds;
             juce::Label m_summaryLabel;
             juce::TextEditor m_listEditor;

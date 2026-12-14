@@ -667,7 +667,6 @@ namespace jucyaudio
         SettingsDialog::SettingsComponent::SettingsComponent(std::function<void()> onSettingsSaved)
             : m_onSettingsSaved{std::move(onSettingsSaved)}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             // Create tabs
             m_generalTab = std::make_unique<GeneralSettingsTab>();
@@ -710,7 +709,6 @@ namespace jucyaudio
 
         SettingsDialog::SettingsComponent::~SettingsComponent()
         {
-            setLookAndFeel(nullptr);
         }
 
         void SettingsDialog::SettingsComponent::paint(juce::Graphics &g)

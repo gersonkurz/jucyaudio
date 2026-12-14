@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/INavigationNode.h> // For INavigationNode and DataColumn
 #include <UI/Settings.h>                       // Assuming this brings in DataViewColumnSection, TypedValueVector
@@ -73,7 +72,6 @@ namespace jucyaudio
             juce::TextButton m_okButton;
             juce::TextButton m_cancelButton;
             juce::TextButton m_resetButton;
-            JucyLookAndFeel m_lookAndFeel; // Custom LookAndFeel instance
 
             const juce::String m_viewName;
             const std::vector<database::DataColumn> m_allAvailableColumns;                       // Owned copy

@@ -364,16 +364,36 @@ namespace jucyaudio
             }
         }
 
-        std::string ThemeManager::applyTheme(juce::LookAndFeel_V4 &lookAndFeel, size_t themeIndex, juce::Component *pComponent, bool setAsDefault)
+        JucyLookAndFeel &ThemeManager::getLookAndFeel()
         {
-            // TODO: rework logging here
+            if (!m_lookAndFeel)
+            {
+                m_lookAndFeel = std::make_unique<JucyLookAndFeel>();
+            }
+            return *m_lookAndFeel;
+        }
+
+        void ThemeManager::shutdown()
+        {
+            if (m_lookAndFeel)
+            {
+                if (&juce::LookAndFeel::getDefaultLookAndFeel() == m_lookAndFeel.get())
+                {
+                    juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
+                }
+                m_lookAndFeel.reset();
+            }
+        }
+
+        std::string ThemeManager::applyTheme(size_t themeIndex)
+        {
             if (themeIndex < m_availableThemes.size())
             {
                 const auto &theme = m_availableThemes[themeIndex];
-                m_currentThemeIndex = themeIndex; // Update current theme index
-                // spdlog::info("Applying theme: {}", theme.name);
+                m_currentThemeIndex = themeIndex;
+                auto &lookAndFeel = getLookAndFeel();
 
-                // also apply semantic colours
+                // Apply semantic colours
                 for (const auto &[nameOfColour, setOfColourIds] : semanticColourMap)
                 {
                     for (const auto intColourId : setOfColourIds)
@@ -381,9 +401,7 @@ namespace jucyaudio
                         const auto it = theme.colours.find(intColourId);
                         if (it != theme.colours.end())
                         {
-                            const auto colorToSet = it->second;
-                            lookAndFeel.setColour(intColourId, colorToSet);
-                            // spdlog::info("Set colour '{}' to '#{}'", nameOfColour, colorToSet.toString().toStdString());
+                            lookAndFeel.setColour(intColourId, it->second);
                         }
                     }
                 }
@@ -393,28 +411,26 @@ namespace jucyaudio
                     const auto it = theme.colours.find(intColourId);
                     if (it != theme.colours.end())
                     {
-                        const auto colorToSet = it->second;
-                        lookAndFeel.setColour(intColourId, colorToSet);
-                        // spdlog::info("Set colour '{}' to '#{}'", nameOfColour, colorToSet.toString().toStdString());
+                        lookAndFeel.setColour(intColourId, it->second);
                     }
                 }
+
                 // Apply configured UI sans-serif font (empty = system default)
                 const auto configuredUiFont = config::theSettings.uiSettings.uiFontName.get();
                 lookAndFeel.setDefaultSansSerifTypefaceName(
                     configuredUiFont.empty() ? juce::String{} : juce::String::fromUTF8(configuredUiFont.c_str()));
 
-                if (pComponent)
+                // Install the single shared LookAndFeel as JUCE's global default and notify all open
+                // top-level windows/dialogs so theme and font changes apply live everywhere (#252).
+                juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel);
+                auto &desktop = juce::Desktop::getInstance();
+                for (int i = 0; i < desktop.getNumComponents(); ++i)
                 {
-                    pComponent->setLookAndFeel(&lookAndFeel);
-                    // Only the application's long-lived LookAndFeel should be installed as the global
-                    // default; dialog-local LookAndFeel instances are destroyed when the dialog closes,
-                    // which would reset the default LookAndFeel to nullptr (JUCE's built-in dark theme).
-                    if (setAsDefault)
+                    if (auto *comp = desktop.getComponent(i))
                     {
-                        juce::LookAndFeel::setDefaultLookAndFeel(&lookAndFeel);
+                        comp->sendLookAndFeelChange();
+                        comp->repaint();
                     }
-                    // Force all child components to update their colors
-                    pComponent->sendLookAndFeelChange();
                 }
                 return theme.name;
             }

@@ -9,7 +9,6 @@ namespace jucyaudio
     {
         MarkerEditDialog::MarkerEditDialog()
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             // Title label
             m_titleLabel.setText("Marker", juce::dontSendNotification);
@@ -70,7 +69,6 @@ namespace jucyaudio
         MarkerEditDialog::~MarkerEditDialog()
         {
             stopTimer();
-            setLookAndFeel(nullptr);
         }
 
         void MarkerEditDialog::paint(juce::Graphics &g)

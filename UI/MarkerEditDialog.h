@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/TrackMarker.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -39,7 +38,6 @@ namespace jucyaudio
             std::function<void()> onCancel;
 
         private:
-            JucyLookAndFeel m_lookAndFeel;
             juce::Rectangle<int> m_editorFrameBounds;
             juce::Label m_titleLabel;
             juce::Label m_positionLabel;

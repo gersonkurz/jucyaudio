@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 #include <UI/Settings.h>
 #include <UI/SingletonDialog.h>
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -181,7 +180,6 @@ namespace jucyaudio
                 void saveAllSettings();
 
             private:
-                JucyLookAndFeel m_lookAndFeel;
                 juce::TabbedComponent m_tabbedComponent{juce::TabbedButtonBar::TabsAtTop};
                 std::function<void()> m_onSettingsSaved;
 

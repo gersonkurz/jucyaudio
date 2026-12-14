@@ -99,6 +99,7 @@ namespace jucyaudio
                 PluginWindow::closeAllWindows();
                 audio::theMasterPluginChain.clear();
                 mainWindow = nullptr;
+                theThemeManager.shutdown();
             }
 
             //==============================================================================
@@ -116,8 +117,6 @@ namespace jucyaudio
                 // the other instance's command-line arguments were.
             }
 
-            JucyLookAndFeel m_lookAndFeel; // Custom LookAndFeel for the app
-
             //==============================================================================
             /*
                 This class implements the desktop window that contains an instance of
@@ -126,8 +125,10 @@ namespace jucyaudio
             class MainWindow : public juce::DocumentWindow
             { // Or whatever your main window class is
             public:
-                MainWindow(const juce::String &name, juce::ApplicationCommandManager &commandManager, JucyLookAndFeel &lookAndFeel)
-                    : DocumentWindow(name, lookAndFeel.findColour(ResizableWindow::backgroundColourId), DocumentWindow::allButtons)
+                MainWindow(const juce::String &name, juce::ApplicationCommandManager &commandManager)
+                    : DocumentWindow(name,
+                          theThemeManager.getLookAndFeel().findColour(ResizableWindow::backgroundColourId),
+                          DocumentWindow::allButtons)
                 {
                     // Start with window hidden and small
                     setVisible(false); //-V1053
@@ -135,13 +136,11 @@ namespace jucyaudio
                     setTopLeftPosition(-100, -100); // Position off-screen
                     
                     setUsingNativeTitleBar(true);
-                    theThemeManager.applyCurrentTheme(lookAndFeel, this, true);
+                    theThemeManager.applyCurrentTheme();
                     m_pMainComponent = new jucyaudio::ui::MainComponent{commandManager}; // Create MainComponent
                     setContentOwned(m_pMainComponent, true);                             // Set as content
                     setMenuBar(m_pMainComponent, static_cast<int>(std::round(24.0f * dialogStyle::uiFontScale())));
-                    theThemeManager.applyCurrentTheme(lookAndFeel, getMenuBarComponent());
-                    // Apply theme to MainComponent after creation so all child components get the accent color
-                    theThemeManager.applyCurrentTheme(lookAndFeel, m_pMainComponent);
+                    theThemeManager.applyCurrentTheme();
                     setResizable(true, true);
                     jucyaudio::ui::MainComponent::applyMinimumWindowSize(*this); // #176
 
@@ -329,7 +328,7 @@ namespace jucyaudio
                 // Create main window but DON'T add to desktop yet
                 spdlog::info("Creating main window...");
                 juce::String windowTitle = getApplicationName() + " " + getApplicationVersion();
-                mainWindow = std::make_unique<MainWindow>(windowTitle, commandManager, m_lookAndFeel);
+                mainWindow = std::make_unique<MainWindow>(windowTitle, commandManager);
                 
                 if (auto *mainComp = mainWindow->getMainComponent())
                 {

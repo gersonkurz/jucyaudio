@@ -38,7 +38,6 @@ namespace jucyaudio
               m_columnsConfigToModifyRef{columnsConfigToModify},
               m_onConfiguredCallback{std::move(onConfiguredCallback)}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             addAndMakeVisible(m_titleLabel);
             dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
@@ -79,7 +78,6 @@ namespace jucyaudio
         ColumnConfigurationDialogComponent::~ColumnConfigurationDialogComponent()
         {
             m_columnsListBox.setModel(nullptr);
-            setLookAndFeel(nullptr);
         }
 
         void ColumnConfigurationDialogComponent::populateInternalColumnList()

@@ -103,7 +103,6 @@ namespace jucyaudio
               m_actionButton{task && task->m_isCancellable ? "Cancel" : "Close"},
               m_startTime{std::chrono::steady_clock::now()}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             if (m_task)
             {
@@ -171,7 +170,6 @@ namespace jucyaudio
 
         TaskDialog::~TaskDialog()
         {
-            setLookAndFeel(nullptr);
             spdlog::info("TaskDialog destructor called for task: {}", m_task ? m_task->m_taskName : "UNKNOWN_OR_NULL");
             stopTimer(); // Stop any JUCE timers associated with this component
 

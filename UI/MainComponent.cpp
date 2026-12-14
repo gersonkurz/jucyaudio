@@ -228,7 +228,7 @@ namespace jucyaudio
             reverbSettings.isActive = m_reverbEnabled;
             m_playbackController.updateMasterReverb(reverbSettings);
 
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this, true);
+            theThemeManager.applyCurrentTheme();
 
             // Register audio formats
             m_audioFormatManager.registerBasicFormats();
@@ -835,24 +835,6 @@ namespace jucyaudio
             m_timerMultiplexer.unregisterComponent(&m_enhancedPlayer);
             m_timerMultiplexer.unregisterComponent(&m_mixEditorComponent);
 
-            // This is important for clean shutdown. It tells all child components
-            // to stop using our m_lookAndFeel object before it gets destroyed.
-            if (auto *docWin = findParentComponentOfClass<juce::DocumentWindow>())
-            {
-                if (auto *menuBar = docWin->getMenuBarComponent())
-                {
-                    if (&menuBar->getLookAndFeel() == &m_lookAndFeel)
-                    {
-                        menuBar->setLookAndFeel(nullptr);
-                    }
-                }
-                if (&docWin->getLookAndFeel() == &m_lookAndFeel)
-                {
-                    docWin->setLookAndFeel(nullptr);
-                }
-            }
-            setLookAndFeel(nullptr);
-            juce::LookAndFeel::setDefaultLookAndFeel(nullptr);
             CheckboxLookAndFeel::releaseMemory();
 
             m_navigationPanel.releaseRootNode();
@@ -4351,7 +4333,7 @@ namespace jucyaudio
         {
             // Apply a theme to the whole UI WITHOUT persisting it — used for live preview as well
             // as the persisting path below. Returns the applied theme's name.
-            const auto selectedThemeName = theThemeManager.applyTheme(m_lookAndFeel, themeIndex, this, true);
+            const auto selectedThemeName = theThemeManager.applyTheme(themeIndex);
             const float globalScale = dialogStyle::globalUiScale();
             if (std::abs(juce::Desktop::getInstance().getGlobalScaleFactor() - globalScale) > 0.001f)
             {
@@ -4359,15 +4341,12 @@ namespace jucyaudio
             }
             if (auto *docWin = findParentComponentOfClass<juce::DocumentWindow>())
             {
-                docWin->setLookAndFeel(&m_lookAndFeel);
                 docWin->setMenuBar(this, static_cast<int>(std::round(24.0f * dialogStyle::uiFontScale())));
                 if (auto *menuBar = docWin->getMenuBarComponent())
                 {
-                    menuBar->setLookAndFeel(&m_lookAndFeel);
                     menuBar->sendLookAndFeelChange();
                     menuBar->repaint();
                 }
-                docWin->sendLookAndFeelChange();
             }
             m_navigationPanel.sendLookAndFeelChange();
             if (auto *rootItem = m_navigationPanel.getTreeView().getRootItem())
@@ -4380,7 +4359,7 @@ namespace jucyaudio
             m_enhancedPlayer.sendLookAndFeelChange();
             m_statusPanel.sendLookAndFeelChange();
             m_dynamicToolbar.sendLookAndFeelChange();
-            CheckboxLookAndFeel::getInstance()->setDefaultLookAndFeel(&m_lookAndFeel);
+            CheckboxLookAndFeel::getInstance()->setDefaultLookAndFeel(&theThemeManager.getLookAndFeel());
             resized();
             repaint();
             return selectedThemeName;

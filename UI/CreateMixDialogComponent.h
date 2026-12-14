@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Audio/AudioLibrary.h>
 #include <Audio/Includes/ActiveExportSettings.h>
@@ -81,7 +80,6 @@ namespace jucyaudio
             juce::TextEditor m_nameEditor;
             juce::TextButton m_okButton;
             juce::TextButton m_cancelButton;
-            JucyLookAndFeel m_lookAndFeel;
 
             // Store available mixes
             std::vector<database::MixInfo> m_availableMixes;

@@ -193,7 +193,6 @@ namespace jucyaudio
               m_subtitleLabel{"subtitleLabel", "Review queued mixes before starting batch export."},
               m_estimateNoteLabel{"estimateNoteLabel", "Size and time are rough estimates (plugins and disk speed affect export time)."}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             dialogStyle::applyHeaderFont(m_titleLabel, 20.0f);
             m_titleLabel.setJustificationType(juce::Justification::centredLeft);
@@ -233,7 +232,6 @@ namespace jucyaudio
         BatchExportDialog::~BatchExportDialog()
         {
             m_listBox.setModel(nullptr);
-            setLookAndFeel(nullptr);
         }
 
         juce::Colour BatchExportDialog::resolveThemeColour(int customColourId, int fallbackColourId) const

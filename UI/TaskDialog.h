@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/ILongRunningTask.h> // Your updated, IRefCounted interface
 #include <atomic>
@@ -141,7 +140,6 @@ namespace jucyaudio
             std::function<void(bool success)> m_onCompletion;
             std::optional<int> m_autoCloseOnSuccessDelayMs;
             bool m_waitingForAutoClose = false;
-            JucyLookAndFeel m_lookAndFeel; // Custom LookAndFeel instance
             int m_lastProgressInPercent;
             std::string m_lastStatusMessage;
 

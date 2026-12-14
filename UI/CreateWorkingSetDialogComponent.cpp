@@ -23,7 +23,6 @@ namespace jucyaudio
               m_okButton{"OK"},
               m_cancelButton{"Cancel"}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
             setSize(400, 240); // Increased height for the combo box
 
             // Title label
@@ -98,7 +97,6 @@ namespace jucyaudio
 
         CreateWorkingSetDialogComponent::~CreateWorkingSetDialogComponent()
         {
-            setLookAndFeel(nullptr);
             // Listeners are automatically removed by JUCE
         }
 

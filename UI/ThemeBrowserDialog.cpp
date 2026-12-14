@@ -232,7 +232,6 @@ namespace jucyaudio
             // Detach models before they are destroyed while the ListBoxes still reference them.
             m_lightList.setModel(nullptr);
             m_darkList.setModel(nullptr);
-            setLookAndFeel(nullptr);
 
             // Any close path that isn't an explicit OK restores the opening theme. This covers the
             // Cancel button, Esc, and the window close button (all of which destroy the dialog).
@@ -254,7 +253,7 @@ namespace jucyaudio
 
         void ThemeBrowserDialog::applyThemeToDialog(size_t themeIndex)
         {
-            theThemeManager.applyTheme(m_lookAndFeel, themeIndex, this, false);
+            theThemeManager.applyTheme(themeIndex);
 
             const auto bg = resolveThemeColour(mainBackgroundColourId, juce::ResizableWindow::backgroundColourId);
             const auto fg = resolveThemeColour(mainForegroundColourId, juce::Label::textColourId);

@@ -121,7 +121,6 @@ namespace jucyaudio
               m_actionButton{"Cancel"},
               m_startTime{std::chrono::steady_clock::now()}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             m_queueItems.reserve(m_mixes.size());
             for (const auto &entry : m_mixes)
@@ -182,7 +181,6 @@ namespace jucyaudio
         {
             stopTimer();
             m_queueListBox.setModel(nullptr);
-            setLookAndFeel(nullptr);
 
             if (m_taskIsRunning.load() || m_taskThread.joinable())
             {

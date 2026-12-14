@@ -112,7 +112,6 @@ namespace jucyaudio
               m_okButton{"Create"},
               m_cancelButton{"Cancel"}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
             setSize(450, 280); // Made taller to accommodate combo box
 
             // Title label
@@ -187,7 +186,6 @@ namespace jucyaudio
 
         CreateMixDialogComponent::~CreateMixDialogComponent()
         {
-            setLookAndFeel(nullptr);
             // Listeners are automatically removed by JUCE
         }
 

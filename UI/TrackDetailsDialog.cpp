@@ -11,7 +11,6 @@ namespace jucyaudio
             : m_pages{std::move(pages)},
               m_titleLabel{"titleLabel", "Track Details"}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             if (m_pages.empty())
             {
@@ -87,7 +86,6 @@ namespace jucyaudio
 
         TrackDetailsDialog::~TrackDetailsDialog()
         {
-            setLookAndFeel(nullptr);
         }
 
         void TrackDetailsDialog::showPage()

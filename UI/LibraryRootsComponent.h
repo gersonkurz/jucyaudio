@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Database/Includes/LibraryRootInfo.h> // Corrected include
 #include <Database/TrackLibrary.h>
@@ -176,7 +175,6 @@ namespace jucyaudio
             database::ITrackDatabase &m_db;
             database::ILibraryRootManager &m_rootManager;
 
-            JucyLookAndFeel m_lookAndFeel;
 
             // Cached layout bounds for card/frame painting
             juce::Rectangle<int> m_summaryBounds;

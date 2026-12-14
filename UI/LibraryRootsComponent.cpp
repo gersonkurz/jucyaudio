@@ -51,7 +51,6 @@ namespace jucyaudio
               m_titleLabel{"titleLabel", "Scan Folders"},
               m_subtitleLabel{"subtitleLabel", "Add or select library folders to scan for audio tracks."}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             const auto muted = resolveThemeColour(disabledForegroundColourId, juce::Label::textColourId);
 
@@ -140,7 +139,6 @@ namespace jucyaudio
             m_forceRescanCheckbox.setLookAndFeel(nullptr);
             m_removeMissingFilesToggle.setLookAndFeel(nullptr);
             m_backupFirstToggle.setLookAndFeel(nullptr);
-            setLookAndFeel(nullptr);
             if (onDialogClosed)
             {
                 juce::MessageManager::callAsync(onDialogClosed);

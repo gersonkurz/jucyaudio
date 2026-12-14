@@ -1,7 +1,9 @@
 #pragma once
 
+#include <UI/JucyLookAndFeel.h>
 #include <array>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <toml++/toml.h>
@@ -30,12 +32,18 @@ namespace jucyaudio
             
             void initialize(const std::filesystem::path &themesFolderPath, const std::string& currentThemeName);
 
+            /// @brief Releases the shared LookAndFeel before JUCE tears down its MessageManager/LeakDetector.
+            void shutdown();
+
+            /// @brief Returns the single application-wide JucyLookAndFeel instance (created lazily).
+            JucyLookAndFeel &getLookAndFeel();
+
             // Where the themes shipped with the app are: inside the bundle on macOS, next to the executable elsewhere.
             static std::filesystem::path bundledThemesDirectory();
 
-            void applyCurrentTheme(juce::LookAndFeel_V4& lookAndFeel, juce::Component* pComponent, bool setAsDefault = false)
+            void applyCurrentTheme()
             {
-                applyTheme(lookAndFeel, m_currentThemeIndex, pComponent, setAsDefault);
+                applyTheme(m_currentThemeIndex);
             }
 
             bool isCurrentIndex(size_t index) const
@@ -48,7 +56,9 @@ namespace jucyaudio
                 return m_currentThemeIndex;
             }
 
-            std::string applyTheme(juce::LookAndFeel_V4& lookAndFeel, size_t themeIndex, juce::Component* pComponent, bool setAsDefault = false);
+            /// @brief Applies @p themeIndex to the single shared JucyLookAndFeel, installs it as JUCE's global
+            ///        default, and notifies every open desktop window/dialog so themes and fonts update live (#252).
+            std::string applyTheme(size_t themeIndex);
 
             const auto& getAvailableThemes() const
             {
@@ -82,6 +92,7 @@ namespace jucyaudio
             std::vector<JucyTheme> m_availableThemes;
             const size_t INVALID_THEME_INDEX = static_cast<size_t>(-1); // Sentinel value for invalid index
             size_t m_currentThemeIndex{INVALID_THEME_INDEX}; // Index of the currently applied theme (initial: not registered at all)
+            std::unique_ptr<JucyLookAndFeel> m_lookAndFeel;
         };
 
         extern ThemeManager theThemeManager;

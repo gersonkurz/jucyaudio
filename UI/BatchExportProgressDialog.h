@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <Audio/Includes/IMixExporter.h>
 #include <Database/Includes/IMixManager.h>
@@ -96,7 +95,6 @@ namespace jucyaudio
             std::function<void(bool success)> m_onCompletion;
             std::function<void()> m_onMixExported;
 
-            JucyLookAndFeel m_lookAndFeel;
 
             // Cached layout bounds for card/bar painting
             juce::Rectangle<int> m_summaryBounds;

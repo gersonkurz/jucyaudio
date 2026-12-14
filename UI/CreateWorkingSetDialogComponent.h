@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 #include <Database/Includes/WorkingSetInfo.h>
 #include <functional>
 #include <juce_graphics/juce_graphics.h>
@@ -55,7 +54,6 @@ namespace jucyaudio
             juce::TextEditor m_nameEditor;
             juce::TextButton m_okButton;
             juce::TextButton m_cancelButton;
-            JucyLookAndFeel m_lookAndFeel; // Custom LookAndFeel instance
 
             // Store available working sets
             std::vector<database::WorkingSetInfo> m_availableWorkingSets;

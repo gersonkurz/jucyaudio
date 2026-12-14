@@ -272,7 +272,6 @@ namespace jucyaudio
             PlaybackController m_playbackController;
             EnhancedPlayerComponent m_enhancedPlayer; // Direct member object
             MainPlaybackAndStatusComponent m_statusPanel;
-            JucyLookAndFeel m_lookAndFeel;
 
             // Visualizer components
             audio::AudioVisualizerFIFO m_visualizerFIFO;

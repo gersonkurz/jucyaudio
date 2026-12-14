@@ -1,5 +1,4 @@
 #pragma once
-#include <UI/JucyLookAndFeel.h>
 
 #include <juce_gui_basics/juce_gui_basics.h>
 #include <vector>
@@ -30,7 +29,6 @@ namespace jucyaudio
             std::vector<juce::String> m_pages;
             size_t m_index{0};
 
-            JucyLookAndFeel m_lookAndFeel;
             juce::Rectangle<int> m_editorFrameBounds;
             juce::Label m_titleLabel;
             juce::TextEditor m_text;

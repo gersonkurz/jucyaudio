@@ -43,7 +43,6 @@ namespace jucyaudio
               m_websiteButton{"https://www.jucyaudio.com", juce::URL("https://www.jucyaudio.com")},
               m_closeButton{"Close"}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             m_logoImage = juce::ImageCache::getFromMemory(BinaryData::orangejucyaudiosmall_png, BinaryData::orangejucyaudiosmall_pngSize);
 
@@ -117,7 +116,6 @@ namespace jucyaudio
 
         AboutDialog::~AboutDialog()
         {
-            setLookAndFeel(nullptr);
         }
 
         juce::Colour AboutDialog::resolveThemeColour(int customColourId, int fallbackColourId) const

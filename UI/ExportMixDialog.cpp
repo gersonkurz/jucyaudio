@@ -38,7 +38,6 @@ namespace jucyaudio
               m_exportButton{"Export"},
               m_cancelButton{"Cancel"}
         {
-            theThemeManager.applyCurrentTheme(m_lookAndFeel, this);
 
             // Title
             addAndMakeVisible(m_titleLabel);
@@ -205,7 +204,6 @@ namespace jucyaudio
 
         ExportMixDialog::~ExportMixDialog()
         {
-            setLookAndFeel(nullptr);
         }
 
         void ExportMixDialog::paint(juce::Graphics &g)
