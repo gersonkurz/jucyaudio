@@ -5,6 +5,22 @@ All notable changes to JucyAudio will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Font & Display Scale settings** (**Settings → Fonts**): configure **Global UI Scale** (`75%`–`200%` for HiDPI / 8K displays), custom **Regular (UI)**, **Header**, and **Monospace** typefaces from installed system fonts, and per-font `80%`–`130%` fine-tuning scales with a live preview card, Reset to Defaults, and immediate application on Save across dialogs, tabs, menus, and the navigation pane
+- **Folder scan throughput and delta tracking**: the scan progress dialog reports live and average throughput (`songs/s` and `songs/min`), and **Scan Folders** adds a session-only **Change Since Last Scan** column showing `+N` / `-N` / `0` deltas after a scan runs
+- **Human-readable mix M3U timestamps** (recovery format v3): exported `.m3u` files now include `# Total Duration: H:MM:SS` and per-track `# Duration: MM:SS, From Start: H:MM:SS - <title>` comments alongside the machine-readable `#JA*` tags
+- **Library list zoom persistence**: adjusting the track list font size with `Ctrl+Mousewheel` (or `Cmd+Mousewheel` on macOS) is now saved under `[UI]` (`DataViewFontScalePercent`) and restored on startup
+
+### Changed
+- **Unified dialog UI & live theming**: introduced shared themed styling (`UI/DialogStyle.h`) and modernized **Export Scheduled Mixes** (with summary strip, format badges, size/time estimates, and overwrite detection), **Batch Export Progress**, **Scan Folders** (fixing the title mismatch from "Library Roots"), **About**, **Database Maintenance**, **Select Theme** (now live-theming itself), **Task Progress**, **Export Mix**, **Settings**, **Column Configurator**, **Track Details**, **Marker Edit**, **Skipped Tracks**, and metadata editor dialogs
+
+### Fixed
+- **Column Configurator crash**: fixed an out-of-bounds crash in `ColumnConfigurationDialogComponent` `ListBox` callbacks and disabled **View → Configure Columns...** while in the Mix Editor view
+- **Mix Editor envelope point trapping**: shortening a track via cue points now keeps fade-in/fade-out envelope points inside the trimmed range with a selectable minimum spread, and dragging an attach point from a collapsed boundary unstacks the envelope points
+- **Dialog LookAndFeel teardown**: closing a themed dialog no longer resets JUCE's global default `LookAndFeel`
+
 ## [2.3.0] - 2026-12-09
 
 ### Added
