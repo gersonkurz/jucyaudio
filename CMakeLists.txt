@@ -649,12 +649,18 @@ target_sources(jucyaudio PRIVATE
     Tests/MixDurationRepair.cpp
     Tests/MixRecoveryBackfill.cpp
     Tests/SelfTests.cpp
+    Tests/SelfTestsScan.cpp
+    Tests/SelfTestsMixRecovery.cpp
+    Tests/SelfTestsTimeline.cpp
+    Tests/SelfTestsDatabase.cpp
     Tests/SelfTestsWindows.cpp
     UI/JucyLookAndFeel.cpp
     UI/JucyLookAndFeel.h
     UI/TaskDialog.cpp
     UI/Main.cpp
     UI/MainComponent.cpp
+    UI/MainComponentActions.cpp
+    UI/MainComponentDialogs.cpp
     UI/GenreCloudComponent.cpp
     UI/MainPlaybackAndStatusComponent.cpp
     UI/TimerMultiplexer.cpp
