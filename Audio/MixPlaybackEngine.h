@@ -384,7 +384,16 @@ namespace jucyaudio
             std::atomic<bool> m_isPaused{false};
 
             // Lock-free seek support
-            std::atomic<bool> m_pendingSeek{false};
+            // Monotonic seek sequence: setPosition() increments m_seekGeneration; getNextAudioBlock() updates
+            // m_currentPositionSamples BEFORE storing m_appliedSeekGeneration = seekGen, so clockToRenderFrom()
+            // never observes "no pending seek" together with the stale pre-seek clock (#232).
+            std::atomic<std::uint64_t> m_seekGeneration{0};
+            std::atomic<std::uint64_t> m_appliedSeekGeneration{0};
+            bool hasPendingSeek() const
+            {
+                const auto applied = m_appliedSeekGeneration.load(std::memory_order_acquire);
+                return m_seekGeneration.load(std::memory_order_acquire) != applied;
+            }
             std::atomic<int64_t> m_targetPositionMs{0};
 
             // Audio format management

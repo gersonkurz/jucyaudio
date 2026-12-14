@@ -718,7 +718,7 @@ namespace jucyaudio
             // not: it may be published while this turn runs, and the audio thread places them itself at its first
             // block. (Preparing and releasing are safe either way: the audio thread reads no source whose
             // bufferReady is false.)
-            const bool placing = m_pendingSeek.load() || !state.positioned.load();
+            const bool placing = hasPendingSeek() || !state.positioned.load();
             const bool mayMove = published && m_isPaused.load();
             for (auto &source : state.trackSources)
             {
@@ -851,12 +851,12 @@ namespace jucyaudio
 
         juce::int64 MixPlaybackEngine::clockToRenderFrom(const PlaybackState &state) const
         {
-            if (m_pendingSeek.load())
+            if (hasPendingSeek())
             {
-                const auto target = std::clamp(Duration_t{m_targetPositionMs.load()}, Duration_t{0}, state.totalDuration);
+                const auto target = std::clamp(Duration_t{m_targetPositionMs.load(std::memory_order_relaxed)}, Duration_t{0}, state.totalDuration);
                 return static_cast<juce::int64>((target.count() / 1000.0) * m_sampleRate);
             }
-            return m_currentPositionSamples.load();
+            return m_currentPositionSamples.load(std::memory_order_acquire);
         }
 
         bool MixPlaybackEngine::loadMix(MixProjectLoader *mixLoader)
@@ -985,9 +985,10 @@ namespace jucyaudio
         
         void MixPlaybackEngine::setPosition(Duration_t positionMs)
         {
-            // Lock-free seek: just set atomic flags, audio thread will apply the seek
-            m_targetPositionMs = positionMs.count();
-            m_pendingSeek = true;
+            // Lock-free seek: store target then bump m_seekGeneration (release) so readers seeing the new
+            // generation also see the new target.
+            m_targetPositionMs.store(positionMs.count(), std::memory_order_relaxed);
+            m_seekGeneration.fetch_add(1, std::memory_order_release);
             // The window keeper runs now rather than at its next turn, to prepare the sources around the target.
             m_readAheadThread.moveToFrontOfQueue(&m_windowKeeper);
         }
@@ -1134,18 +1135,25 @@ namespace jucyaudio
             // Only this thread moves the sources of a published state, so this takes no lock. A state rendered for
             // the first time is placed at the clock, or at a pending seek's target if there is one: placed once, so
             // a buffer filled at the target (setPaused, a rebuild) is not first moved away from it.
-            // exchange, not load-then-store, so a seek requested while this one is applied is not lost.
-            const bool seek = m_pendingSeek.exchange(false);
+            // m_appliedSeekGeneration is updated AFTER setPositionInternal writes m_currentPositionSamples so the
+            // keeper thread's clockToRenderFrom() never sees "no pending seek" with the stale pre-seek clock (#232),
+            // and any concurrent setPosition() that bumped m_seekGeneration meanwhile is not lost.
+            const auto seekGen = m_seekGeneration.load(std::memory_order_acquire);
+            const bool seek = seekGen != m_appliedSeekGeneration.load(std::memory_order_relaxed);
             if (!state->positioned.load() || seek)
             {
                 state->positioned.store(true);
                 auto clock = m_currentPositionSamples.load();
                 if (seek)
                 {
-                    const auto target = std::clamp(Duration_t{m_targetPositionMs.load()}, Duration_t{0}, state->totalDuration);
+                    const auto target = std::clamp(Duration_t{m_targetPositionMs.load(std::memory_order_relaxed)}, Duration_t{0}, state->totalDuration);
                     clock = static_cast<juce::int64>((target.count() / 1000.0) * m_sampleRate);
                 }
                 setPositionInternal(*state, clock);
+                if (seek)
+                {
+                    m_appliedSeekGeneration.store(seekGen, std::memory_order_release);
+                }
             }
 
             juce::int64 startSample = m_currentPositionSamples.load();

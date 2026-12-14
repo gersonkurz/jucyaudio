@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Column Configurator crash**: fixed an out-of-bounds crash in `ColumnConfigurationDialogComponent` `ListBox` callbacks and disabled **View → Configure Columns...** while in the Mix Editor view
 - **Mix Editor envelope point trapping**: shortening a track via cue points now keeps fade-in/fade-out envelope points inside the trimmed range with a selectable minimum spread, and dragging an attach point from a collapsed boundary unstacks the envelope points
 - **Dialog LookAndFeel teardown**: closing a themed dialog no longer resets JUCE's global default `LookAndFeel`
+- **Paused-seek resume silence**: fixed an intermittent race where resuming playback after seeking while paused could clear the pending-seek flag before updating the playback clock, letting the read-ahead keeper release the target track's buffer before the first block rendered (#232)
 
 ## [2.3.0] - 2026-12-09
 
