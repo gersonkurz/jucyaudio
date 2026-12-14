@@ -37,7 +37,7 @@ namespace jucyaudio::database::background_tasks
      * waveform cache data so the mix editor avoids a second decode pass later.
      * It shows progress to the user and can be cancelled.
      *
-     * Several tracks are analyzed at once, on up to four worker threads (#195). The database writes and
+     * Several tracks are analyzed at once, on up to sixteen worker threads (#195, #251). The database writes and
      * the progress reports stay on the thread that runs the task, in the order of the tracks.
      */
     class EnergyAnalysisTask final : public database::ILongRunningTask

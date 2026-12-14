@@ -96,9 +96,12 @@ namespace jucyaudio::database::background_tasks
         int waveformsCachedCount = 0;
         const int totalToProcess = static_cast<int>(tracksToProcess.size());
 
-        // Measured in #195: six files took 3.4 s one after another, 0.94 s on four workers. Each worker
-        // decodes one file a block at a time, so four need four blocks of memory, not four files.
-        const unsigned int workersWanted = m_workerCount > 0 ? m_workerCount : std::clamp(std::thread::hardware_concurrency(), 1u, 4u);
+        // Measured in #251 on 32 MP3s (290 MB, 32 logical cores, warm cache): 4 workers = 4.46 s, 8 = 3.12 s,
+        // 12 = 2.82 s, 16 = 2.49 s, 24 = 2.35 s, 32 = 2.08 s. Cap at 16 (and leave at least one logical thread
+        // free when hardware_concurrency > 1) so UI progress/cancel stays responsive and in-flight waveforms stay bounded.
+        const unsigned int hw = std::thread::hardware_concurrency();
+        const unsigned int defaultWorkers = std::clamp(hw > 1u ? hw - 1u : 1u, 1u, 16u);
+        const unsigned int workersWanted = m_workerCount > 0 ? m_workerCount : defaultWorkers;
         const size_t workerCount = std::min<size_t>(workersWanted, tracksToProcess.size());
         spdlog::info("EnergyAnalysisTask: Need to process {} of {} tracks, on {} worker thread(s)",
                      tracksToProcess.size(), m_tracks.size(), workerCount);

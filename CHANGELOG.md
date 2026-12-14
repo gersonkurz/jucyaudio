@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Unified dialog UI & live theming**: introduced shared themed styling (`UI/DialogStyle.h`) and modernized **Export Scheduled Mixes** (with summary strip, format badges, size/time estimates, and overwrite detection), **Batch Export Progress**, **Scan Folders** (fixing the title mismatch from "Library Roots"), **About**, **Database Maintenance**, **Select Theme** (now live-theming itself), **Task Progress**, **Export Mix**, **Settings**, **Column Configurator**, **Track Details**, **Marker Edit**, **Skipped Tracks**, and metadata editor dialogs
+- **Faster Smart Automix energy analysis**: raised the `EnergyAnalysisTask` worker cap from 4 to 16 (leaving at least one logical thread free when `hardware_concurrency > 1`), cutting analysis of 32 never-analyzed MP3s from 4.46 s to 2.49 s on a 32-core machine (#251)
 
 ### Fixed
 - **Column Configurator crash**: fixed an out-of-bounds crash in `ColumnConfigurationDialogComponent` `ListBox` callbacks and disabled **View → Configure Columns...** while in the Mix Editor view
