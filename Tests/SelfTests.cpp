@@ -17739,8 +17739,9 @@ namespace jucyaudio
 
                     // At a device rate below the file's, a block takes more samples from the buffer than it plays:
                     // 4096 at 44.1 kHz take 8919 of a 96 kHz file, more than the keeper reads in one turn. Starting
-                    // playback waits until the buffer holds them. Here the keeper's second read is held a tenth of a
-                    // second, and the first block must still play to its end.
+                    // playback waits until the buffer holds them. Here the keeper's second read is held 25 ms
+                    // (well over a single callback, while leaving ample headroom under kWindowWaitMs = 250 ms on
+                    // loaded CI runners, #256), and the first block must still play to its end.
                     if (ramp96Folder > 0)
                     {
                         constexpr int kBigBlock = 4096;
@@ -17766,7 +17767,7 @@ namespace jucyaudio
                                 {
                                     if (reads.fetch_add(1) == 1)
                                     {
-                                        std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                                        std::this_thread::sleep_for(std::chrono::milliseconds{25});
                                     }
                                 });
                             engine96k.setPaused(false);
