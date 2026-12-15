@@ -58,11 +58,32 @@ namespace jucyaudio
         juce::Font JucyLookAndFeel::getLabelFont(juce::Label &label)
         {
             const auto f = label.getFont();
-            if (label.getProperties().contains("jucyFontScaled"))
+            // Skip labels already scaled via applyHeaderFont() as well as ComboBox's internal child
+            // Label, whose font already comes from getComboBoxFont() (avoids scale*scale double-scaling, #258).
+            if (label.getProperties().contains("jucyFontScaled") || dynamic_cast<juce::ComboBox *>(label.getParentComponent()) != nullptr)
             {
                 return f;
             }
             return dialogStyle::uiFont(f.getHeight(), f.getStyleFlags());
+        }
+
+        juce::CaretComponent *JucyLookAndFeel::createCaretComponent(juce::Component *keyFocusOwner)
+        {
+            // TextEditor has no getTextEditorFont() hook in LookAndFeel, but lookAndFeelChanged() and
+            // parentHierarchyChanged() always call createCaretComponent(this). Apply the configured UI
+            // font + scale to non-monospace TextEditors so they match Labels and ComboBoxes (#258).
+            if (auto *editor = dynamic_cast<juce::TextEditor *>(keyFocusOwner))
+            {
+                if (!editor->getProperties().contains("jucyMonoFont"))
+                {
+                    const auto targetFont = dialogStyle::uiFont(15.0f);
+                    if (editor->getFont() != targetFont)
+                    {
+                        editor->applyFontToAllText(targetFont, true);
+                    }
+                }
+            }
+            return LookAndFeel_V4::createCaretComponent(keyFocusOwner);
         }
 
         juce::Font JucyLookAndFeel::getTextButtonFont(juce::TextButton &, int buttonHeight)

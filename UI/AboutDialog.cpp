@@ -83,7 +83,7 @@ namespace jucyaudio
             m_licenseEditor.setScrollbarsShown(true);
             m_licenseEditor.setCaretVisible(false);
             m_licenseEditor.setPopupMenuEnabled(true);
-            m_licenseEditor.setFont(dialogStyle::monoFont(12.0f));
+            dialogStyle::applyMonoFont(m_licenseEditor, 12.0f);
             m_licenseEditor.setColour(juce::TextEditor::textColourId, fg);
             m_licenseEditor.setColour(juce::TextEditor::backgroundColourId, altBg.interpolatedWith(bg, 0.35f));
             m_licenseEditor.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);

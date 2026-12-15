@@ -17,6 +17,7 @@ namespace jucyaudio
 
             // Apply configured baseline UI / header font scales to standard JUCE widgets
             juce::Font getLabelFont(juce::Label &label) override;
+            juce::CaretComponent *createCaretComponent(juce::Component *keyFocusOwner) override;
             juce::Font getTextButtonFont(juce::TextButton &button, int buttonHeight) override;
             juce::Font getComboBoxFont(juce::ComboBox &box) override;
             juce::Font getPopupMenuFont() override;

@@ -31,7 +31,7 @@ namespace jucyaudio
             m_text.setScrollbarsShown(true);
             m_text.setCaretVisible(false);
             m_text.setPopupMenuEnabled(true);  // right-click -> Copy
-            m_text.setFont(dialogStyle::monoFont(13.0f));
+            dialogStyle::applyMonoFont(m_text, 13.0f);
             m_text.setColour(juce::TextEditor::textColourId, fg);
             m_text.setColour(juce::TextEditor::backgroundColourId, altBg.interpolatedWith(bg, 0.35f));
             m_text.setColour(juce::TextEditor::outlineColourId, juce::Colours::transparentBlack);

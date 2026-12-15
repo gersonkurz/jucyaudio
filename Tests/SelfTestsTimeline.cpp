@@ -2955,6 +2955,11 @@ namespace jucyaudio
                                 }};
                             juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
 
+                            report.check(!Access::isScheduled(dialog) && Access::exportButtonText(dialog) == "Export",
+                                std::format("#257: with no mixes scheduled, Schedule for later defaults unchecked (scheduled={}, button='{}')",
+                                    Access::isScheduled(dialog),
+                                    Access::exportButtonText(dialog).toStdString()));
+
                             const bool folderSelected = Access::selectAnExportFolder(dialog);
                             report.check(folderSelected, "an export folder could be selected");
                             if (folderSelected)
@@ -2997,6 +3002,25 @@ namespace jucyaudio
                                 config::theSettings.exportSettings.lastUsedExportFolder.set(submitted.exportFolder);
                                 config::TomlBackend backend{ui::g_strConfigFilename};
                                 config::theSettings.save(backend);
+                            }
+                        }
+
+                        // #257: once another mix is scheduled for export, opening ExportMixDialog for a new
+                        // unscheduled mix defaults "Schedule for later" to checked and the button to "Schedule".
+                        if (scheduledInDatabase)
+                        {
+                            MixInfo otherMix{};
+                            otherMix.name = "Unscheduled Followup Mix";
+                            std::vector<MixTrack> noTracksOther;
+                            const bool otherCreated = theTrackLibrary.getMixManager().createOrUpdateMix(otherMix, noTracksOther) && otherMix.mixId > 0;
+                            if (otherCreated)
+                            {
+                                ExportMixDialog otherDialog{otherMix, nullptr};
+                                juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
+                                report.check(Access::isScheduled(otherDialog) && Access::exportButtonText(otherDialog) == "Schedule",
+                                    std::format("#257: with another mix already scheduled, Schedule for later defaults checked (scheduled={}, button='{}')",
+                                        Access::isScheduled(otherDialog),
+                                        Access::exportButtonText(otherDialog).toStdString()));
                             }
                         }
 

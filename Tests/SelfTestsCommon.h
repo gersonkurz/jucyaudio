@@ -1420,6 +1420,16 @@ namespace jucyaudio
                 d.m_scheduleCheckbox.setToggleState(scheduled, juce::dontSendNotification);
             }
 
+            static bool isScheduled(const ExportMixDialog &d)
+            {
+                return d.m_scheduleCheckbox.getToggleState();
+            }
+
+            static juce::String exportButtonText(const ExportMixDialog &d)
+            {
+                return d.m_exportButton.getButtonText();
+            }
+
             /// @brief Picks the first export folder, which handleExport refuses to proceed without.
             static bool selectAnExportFolder(ExportMixDialog &d)
             {

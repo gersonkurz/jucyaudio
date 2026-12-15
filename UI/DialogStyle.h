@@ -86,6 +86,12 @@ namespace jucyaudio
                 const auto fontName = name.empty() ? juce::Font::getDefaultMonospacedFontName() : juce::String::fromUTF8(name.c_str());
                 return juce::Font{juce::FontOptions{fontName, height * monoFontScale(), styleFlags}};
             }
+
+            inline void applyMonoFont(juce::TextEditor &editor, float baseHeight)
+            {
+                editor.getProperties().set("jucyMonoFont", true);
+                editor.setFont(monoFont(baseHeight));
+            }
             inline juce::Colour resolveThemeColour(const juce::Component &component, int customColourId, int fallbackColourId)
             {
                 const auto &lf = component.getLookAndFeel();

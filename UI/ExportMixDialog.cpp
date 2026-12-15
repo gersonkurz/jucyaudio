@@ -183,6 +183,13 @@ namespace jucyaudio
                     }
                 }
             }
+            else if (!database::theTrackLibrary.getMixManager().getMixesScheduledForExport().empty())
+            {
+                // Default to scheduling when other mixes are already queued for batch export (#257),
+                // so a newer mix is not exported out of order ahead of already-scheduled mixes.
+                m_scheduleCheckbox.setToggleState(true, juce::dontSendNotification);
+                m_exportButton.setButtonText("Schedule");
+            }
 
             // Set initial visibility based on file extension
             updateTagFieldsVisibility();
