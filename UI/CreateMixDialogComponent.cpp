@@ -40,22 +40,30 @@ namespace
         return track.filename;
     }
 
-    /// @brief Stats a list of files on a background thread and reports which of them are gone.
+    struct PrepareMixResult
+    {
+        std::vector<size_t> missingIndices;
+        bool fileCheckCompleted{false};
+        bool analysisCompleted{false};
+    };
+
+    /// @brief Combined mix-preparation task (#259): checks that all selected files exist on disk and,
+    ///        when none are missing and smart-automix analysis is needed, runs EnergyAnalysisTask in the
+    ///        same progress dialog so two TaskDialogs do not pop up back-to-back.
     ///
-    /// A task rather than an inline loop because an unavailable drive is exactly the case this check
-    /// exists to catch, and a single std::filesystem::exists() against a disconnected network path can
-    /// block for an OS-level timeout. On the message thread that freezes the window, and takes the
-    /// cancel button with it.
-    ///
-    /// Results are indices into the caller's list, not paths or track ids: the caller erases from its
-    /// own vector, and a mix may legitimately contain the same track id twice.
-    class MissingFileScanTask final : public jucyaudio::database::ILongRunningTask
+    /// Paths are resolved on the message thread before launching so the worker never touches the
+    /// library's folder cache. Results are indices into the caller's list (a mix may legitimately
+    /// contain the same track id twice).
+    class PrepareMixTracksTask final : public jucyaudio::database::ILongRunningTask
     {
     public:
-        MissingFileScanTask(std::vector<std::filesystem::path> paths, std::shared_ptr<std::vector<size_t>> missingIndices)
-            : ILongRunningTask{"Checking Files", true},
+        PrepareMixTracksTask(std::vector<std::filesystem::path> paths,
+            std::vector<TrackInfo> tracksToAnalyze,
+            std::shared_ptr<PrepareMixResult> result)
+            : ILongRunningTask{"Preparing Mix", true},
               m_paths{std::move(paths)},
-              m_missingIndices{std::move(missingIndices)}
+              m_tracksToAnalyze{std::move(tracksToAnalyze)},
+              m_result{std::move(result)}
         {
         }
 
@@ -63,6 +71,10 @@ namespace
             jucyaudio::database::CompletionCallback completionCb,
             std::atomic<bool> &shouldCancel) override
         {
+            const bool hasAnalysisPhase = !m_tracksToAnalyze.empty();
+            constexpr int kFileCheckWeight = 15;
+            const int fileCheckMaxPct = hasAnalysisPhase ? kFileCheckWeight : 100;
+
             for (size_t i = 0; i < m_paths.size(); ++i)
             {
                 if (shouldCancel.load())
@@ -71,26 +83,56 @@ namespace
                     return;
                 }
 
-                // Named, not just counted: if one lookup does hang, the user needs to see on what.
-                // pathToString, not path::string(): the narrow form of a Windows path is not UTF-8 and
-                // throws outright on characters the active code page cannot represent.
-                progressCb(static_cast<int>((i * 100) / m_paths.size()), std::format("Checking {}", pathToString(m_paths[i].filename())));
+                const int pct = static_cast<int>((i * static_cast<size_t>(fileCheckMaxPct)) / m_paths.size());
+                const auto fileLabel = pathToString(m_paths[i].filename());
+                progressCb(pct,
+                    hasAnalysisPhase ? std::format("Step 1/2: Checking {}", fileLabel) : std::format("Checking {}", fileLabel));
 
-                // The error_code overload: the throwing one would abort mix creation over a malformed
-                // path, which is precisely the case we are here to report politely.
                 std::error_code ec;
                 if (!std::filesystem::exists(m_paths[i], ec))
                 {
-                    m_missingIndices->push_back(i);
+                    m_result->missingIndices.push_back(i);
                 }
             }
 
-            completionCb(true, std::format("Checked {} file(s), {} missing.", m_paths.size(), m_missingIndices->size()));
+            m_result->fileCheckCompleted = true;
+
+            // If any files are missing, stop here so the UI can ask the user whether to drop them
+            // before spending time analyzing tracks.
+            if (!m_result->missingIndices.empty() || !hasAnalysisPhase)
+            {
+                completionCb(true, std::format("Checked {} file(s), {} missing.", m_paths.size(), m_result->missingIndices.size()));
+                return;
+            }
+
+            // Step 2: Run smart-transition energy analysis inside the same progress dialog.
+            progressCb(kFileCheckWeight, "Step 2/2: Analyzing tracks for smart transitions...");
+            auto *analysisTask = new jucyaudio::database::background_tasks::EnergyAnalysisTask{m_tracksToAnalyze};
+            bool analysisSuccess = false;
+            std::string analysisMessage;
+            analysisTask->run(
+                [&progressCb](int pct, const std::string &status)
+                {
+                    const int clamped = std::clamp(pct, 0, 100);
+                    const int combinedPct = kFileCheckWeight + ((100 - kFileCheckWeight) * clamped) / 100;
+                    progressCb(combinedPct, std::format("Step 2/2: {}", status));
+                },
+                [&analysisSuccess, &analysisMessage](bool ok, const std::string &msg)
+                {
+                    analysisSuccess = ok;
+                    analysisMessage = msg;
+                },
+                shouldCancel);
+            analysisTask->release(REFCOUNT_DEBUG_ARGS);
+
+            m_result->analysisCompleted = analysisSuccess;
+            completionCb(analysisSuccess, analysisMessage);
         }
 
     private:
         std::vector<std::filesystem::path> m_paths;
-        std::shared_ptr<std::vector<size_t>> m_missingIndices;
+        std::vector<TrackInfo> m_tracksToAnalyze;
+        std::shared_ptr<PrepareMixResult> m_result;
     };
 } // namespace
 
@@ -290,16 +332,54 @@ namespace jucyaudio
                 paths.push_back(track.reconstructFullPath());
             }
 
-            auto missingIndices = std::make_shared<std::vector<size_t>>();
-            auto *scanTask = new MissingFileScanTask{std::move(paths), missingIndices};
+            // Determine on the message thread whether smart-automix energy analysis is needed so both
+            // the file existence check and energy analysis run inside a single progress dialog (#259).
+            std::vector<database::TrackInfo> tracksToAnalyze;
+            if (config::theSettings.mixEditingSettings.useSmartAutomix.get())
+            {
+                auto candidates = m_tracksForMix;
+                const int selectedId = m_mixSelectCombo.getSelectedId();
+                if (selectedId > 1)
+                {
+                    const int mixIndex = selectedId - 2;
+                    if (mixIndex < static_cast<int>(m_availableMixes.size()))
+                    {
+                        const auto existingTracks = theTrackLibrary.getMixManager().getMixTracks(m_availableMixes[mixIndex].mixId);
+                        if (!existingTracks.empty())
+                        {
+                            if (const auto lastTrackInfo = database::theTrackLibrary.getTrackById(existingTracks.back().trackId))
+                            {
+                                candidates.push_back(*lastTrackInfo);
+                            }
+                        }
+                    }
+                }
+
+                bool needsAnalysis = false;
+                for (const auto &track : candidates)
+                {
+                    if (!database::background_tasks::EnergyAnalyzer::hasValidCachedData(track))
+                    {
+                        needsAnalysis = true;
+                        break;
+                    }
+                }
+                if (needsAnalysis)
+                {
+                    tracksToAnalyze = std::move(candidates);
+                }
+            }
+
+            auto prepareResult = std::make_shared<PrepareMixResult>();
+            auto *prepareTask = new PrepareMixTracksTask{std::move(paths), std::move(tracksToAnalyze), prepareResult};
 
             juce::Component::SafePointer<CreateMixDialogComponent> safeThis{this};
-            TaskDialog::launch("Checking Files",
-                scanTask,
+            TaskDialog::launch("Preparing Mix",
+                prepareTask,
                 TaskDialog::AutoCloseMode::Immediate,
                 0,
                 this,
-                [safeThis, missingIndices](bool success)
+                [safeThis, prepareResult](bool success)
                 {
                     if (safeThis == nullptr)
                     {
@@ -309,22 +389,28 @@ namespace jucyaudio
                     auto *self = safeThis.getComponent();
                     if (!success)
                     {
-                        // Cancelled part-way, so the list is not a verdict on anything and going ahead
-                        // would be a guess about the files we never reached. That is a reason not to
-                        // continue, not a reason to throw away the mix: nothing has been written yet, so
-                        // leaving this dialog open keeps the typed name and the target selection and lets
-                        // the user simply press Create again. Closing the task dialog with its title-bar
-                        // button lands here too - by discarding the callback rather than by running it -
-                        // so both gestures now end in the same place.
-                        spdlog::info("Missing-file check did not complete; returning to Create Mix.");
+                        if (!prepareResult->fileCheckCompleted)
+                        {
+                            // Cancelled part-way through file check: keep Create Mix open with the typed name.
+                            spdlog::info("Missing-file check did not complete; returning to Create Mix.");
+                            return;
+                        }
+                        spdlog::info("Energy analysis cancelled or failed, mix creation aborted");
+                        self->closeThisDialog(false);
                         return;
                     }
 
-                    self->onMissingFilesKnown(*missingIndices);
+                    if (!prepareResult->missingIndices.empty())
+                    {
+                        self->onMissingFilesKnown(prepareResult->missingIndices);
+                        return;
+                    }
+
+                    self->proceedWithSelectedTarget(prepareResult->analysisCompleted);
                 });
 
             // Balances the reference ILongRunningTask starts with; TaskDialog took its own in its ctor.
-            scanTask->release(REFCOUNT_DEBUG_ARGS);
+            prepareTask->release(REFCOUNT_DEBUG_ARGS);
         }
 
         void CreateMixDialogComponent::onMissingFilesKnown(const std::vector<size_t> &missingIndices)
@@ -398,7 +484,7 @@ namespace jucyaudio
                 });
         }
 
-        void CreateMixDialogComponent::proceedWithSelectedTarget()
+        void CreateMixDialogComponent::proceedWithSelectedTarget(bool analysisAlreadyDone)
         {
             int selectedId = m_mixSelectCombo.getSelectedId();
 
@@ -408,7 +494,7 @@ namespace jucyaudio
                 std::string mixNameStd = m_nameEditor.getText().trim().toStdString();
                 spdlog::info("Attempting to create auto-mix with name: '{}' from {} tracks.", mixNameStd, m_tracksForMix.size());
 
-                const bool useSmartAutomix = config::theSettings.mixEditingSettings.useSmartAutomix.get();
+                const bool useSmartAutomix = !analysisAlreadyDone && config::theSettings.mixEditingSettings.useSmartAutomix.get();
 
                 // Check if any tracks need energy analysis
                 bool needsAnalysis = false;
@@ -477,7 +563,7 @@ namespace jucyaudio
                 database::MixInfo targetMix = m_availableMixes[mixIndex];
                 spdlog::info("Attempting to append {} tracks to existing mix '{}' (ID: {})", m_tracksForMix.size(), targetMix.name, targetMix.mixId);
 
-                const bool useSmartAutomix = config::theSettings.mixEditingSettings.useSmartAutomix.get();
+                const bool useSmartAutomix = !analysisAlreadyDone && config::theSettings.mixEditingSettings.useSmartAutomix.get();
                 bool needsAnalysis = false;
 
                 if (useSmartAutomix)

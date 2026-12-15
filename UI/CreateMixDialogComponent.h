@@ -57,7 +57,8 @@ namespace jucyaudio
             /// @brief Everything handleCreateMix() does once the track list is settled.
             /// Split out so the missing-file check can run first and, if the user chooses to go ahead
             /// without them, re-enter here with those tracks already dropped from m_tracksForMix.
-            void proceedWithSelectedTarget();
+            /// @param analysisAlreadyDone True when the combined preparation task already ran energy analysis (#259).
+            void proceedWithSelectedTarget(bool analysisAlreadyDone = false);
 
             void handleCancel();
             void finishMixCreation(const std::string& mixName);
